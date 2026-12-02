@@ -31,7 +31,17 @@ from .niftiVoxels import nifti_voxels  # stored-dtype voxel loads without get_fd
 from .ALPACA import ALPACA
 from .atlas_paths import resolve_atlas_dir
 from .batch_flag_filter import apply_flag_filter, load_flagged_subject_names, normalize_flag_filter_value
-from .linkedScans import filter_out_linked_children, has_link_partners
+from .linkedScans import filter_out_linked_children, has_link_partners, linked_replay_view
+from .landmarkSchemes import (  # Landmark schemes: several landmark sets per project
+    MAIN_SCHEME_ID,
+    LandmarkSchemeError,
+    all_scheme_ids,
+    distances_filename,
+    landmarks_filename,
+    landmarks_metadata_key,
+    resolve_request_scheme,
+    scheme_error_response,
+)
 # Crash-safe protocol (atomic writes, read-only mask loads, subject transactions): see crashSafety.py.
 from .crashSafety import (
     crash_safe_view,
@@ -520,8 +530,20 @@ class MeshEditMixin:
             "is_watertight": bool(mesh.is_watertight),
         }
 
-    def _load_landmark_rows_for_stem(self, subject_dir, stem):
-        landmarks_path = os.path.join(subject_dir, f"{stem}_landmarks.json")
+    def _scheme_ids_for_subject_dir(self, subject_dir):
+        """Every landmark scheme of the project that owns ``subject_dir`` (main first).
+
+        Mesh edits carry every scheme's landmarks forward (landmarkSchemes.py); the
+        project folder is derived from the subject folder (``<project>/extracted/<name>``
+        or ``<project>/atlas``) so the edit helpers need no extra ``directory`` argument.
+        """
+        parent = os.path.dirname(os.path.abspath(subject_dir))
+        project = os.path.dirname(parent) if os.path.basename(parent) == "extracted" else parent
+        return all_scheme_ids(project)
+
+    def _load_landmark_rows_for_stem(self, subject_dir, stem, scheme_id=MAIN_SCHEME_ID):
+        # scheme_id: landmark scheme whose file is read (main = legacy `<stem>_landmarks.json`).
+        landmarks_path = os.path.join(subject_dir, landmarks_filename(stem, scheme_id))
         if not os.path.exists(landmarks_path):
             return None, None
 
@@ -555,8 +577,8 @@ class MeshEditMixin:
     # an atomic_* helper, so a crash never leaves a half-written file. Subject data written
     # here is covered by the transaction that the calling view or batch loop opens. Adding a
     # new derivative file? Use an atomic_* helper and keep it inside that transaction.
-    def _write_landmarks_for_edit(self, subject_dir, edit_stem, landmarks, mesh):
-        landmarks_path = os.path.join(subject_dir, f"{edit_stem}_landmarks.json")
+    def _write_landmarks_for_edit(self, subject_dir, edit_stem, landmarks, mesh, scheme_id=MAIN_SCHEME_ID):
+        landmarks_path = os.path.join(subject_dir, landmarks_filename(edit_stem, scheme_id))
         atomic_write_json(landmarks_path, landmarks, indent=4)
 
         if not landmarks:
@@ -568,7 +590,7 @@ class MeshEditMixin:
             np.asarray(mesh.vertices, dtype=np.float64),
             np.asarray(mesh.faces, dtype=np.int64),
         )
-        distances_path = os.path.join(subject_dir, f"{edit_stem}_landmark_distances.json")
+        distances_path = os.path.join(subject_dir, distances_filename(edit_stem, scheme_id))
         atomic_write_json(distances_path, {
                 "distances": distances.tolist(),
                 "snap_distance": None,
@@ -580,8 +602,8 @@ class MeshEditMixin:
     # an atomic_* helper, so a crash never leaves a half-written file. Subject data written
     # here is covered by the transaction that the calling view or batch loop opens. Adding a
     # new derivative file? Use an atomic_* helper and keep it inside that transaction.
-    def _write_landmark_rows_for_edit(self, subject_dir, edit_stem, landmarks):
-        landmarks_path = os.path.join(subject_dir, f"{edit_stem}_landmarks.json")
+    def _write_landmark_rows_for_edit(self, subject_dir, edit_stem, landmarks, scheme_id=MAIN_SCHEME_ID):
+        landmarks_path = os.path.join(subject_dir, landmarks_filename(edit_stem, scheme_id))
         atomic_write_json(landmarks_path, landmarks, indent=4)
         return landmarks_path
 
@@ -589,12 +611,13 @@ class MeshEditMixin:
     # an atomic_* helper, so a crash never leaves a half-written file. Subject data written
     # here is covered by the transaction that the calling view or batch loop opens. Adding a
     # new derivative file? Use an atomic_* helper and keep it inside that transaction.
-    def _copy_landmark_distances_for_edit(self, subject_dir, source_stem, edit_stem, kept_indices=None):
-        source_path = os.path.join(subject_dir, f"{source_stem}_landmark_distances.json")
+    def _copy_landmark_distances_for_edit(self, subject_dir, source_stem, edit_stem, kept_indices=None,
+                                          scheme_id=MAIN_SCHEME_ID):
+        source_path = os.path.join(subject_dir, distances_filename(source_stem, scheme_id))
         if not os.path.isfile(source_path):
             return None
 
-        destination_path = os.path.join(subject_dir, f"{edit_stem}_landmark_distances.json")
+        destination_path = os.path.join(subject_dir, distances_filename(edit_stem, scheme_id))
         if kept_indices is None:
             atomic_copy(source_path, destination_path)
             return destination_path
@@ -646,7 +669,7 @@ class MeshEditMixin:
         Remove disconnected mesh components from a preserved PLY subject.
         Returns a dict with status ('success' | 'skipped' | 'error'), message, and optional edit.
         """
-        min_island_volume_percent = max(0.1, min(30.0, float(min_island_volume_percent or 1.0)))
+        min_island_volume_percent = max(0.01, min(30.0, float(min_island_volume_percent or 1.0)))
         subject_dir = self._subject_dir(directory, filename)
         json_path, metadata = self._load_metadata(directory, filename)
 
@@ -772,41 +795,46 @@ class MeshEditMixin:
 
         removed_components = len(component_stats) - len(keep_indices)
         landmark_details = {}
-        source_landmarks_path, source_landmarks = self._load_landmark_rows_for_stem(subject_dir, source_stem)
-        if source_landmarks is not None:
-            kept_landmarks = []
-            kept_landmark_indices = []
-            face_centers = np.asarray(mesh.triangles_center, dtype=np.float64)
-            face_tree = cKDTree(face_centers) if len(face_centers) > 0 else None
+        # Landmark schemes: carry every scheme forward (main keeps the legacy names), else a
+        # custom scheme would lose its points on this edit.
+        for scheme_id in self._scheme_ids_for_subject_dir(subject_dir):
+            source_landmarks_path, source_landmarks = self._load_landmark_rows_for_stem(subject_dir, source_stem, scheme_id=scheme_id)
+            if source_landmarks is not None:
+                kept_landmarks = []
+                kept_landmark_indices = []
+                face_centers = np.asarray(mesh.triangles_center, dtype=np.float64)
+                face_tree = cKDTree(face_centers) if len(face_centers) > 0 else None
 
-            for landmark_index, landmark in enumerate(source_landmarks):
-                try:
-                    position = np.asarray(landmark.get("position"), dtype=np.float64)
-                except (TypeError, ValueError):
-                    continue
-                if position.shape != (3,) or not np.all(np.isfinite(position)) or face_tree is None:
-                    continue
-                _, nearest_face_index = face_tree.query(position)
-                if keep_mask[int(nearest_face_index)]:
-                    kept_landmark_indices.append(landmark_index)
-                    kept_landmarks.append({
-                        **landmark,
-                        "position": position.tolist(),
-                    })
+                for landmark_index, landmark in enumerate(source_landmarks):
+                    try:
+                        position = np.asarray(landmark.get("position"), dtype=np.float64)
+                    except (TypeError, ValueError):
+                        continue
+                    if position.shape != (3,) or not np.all(np.isfinite(position)) or face_tree is None:
+                        continue
+                    _, nearest_face_index = face_tree.query(position)
+                    if keep_mask[int(nearest_face_index)]:
+                        kept_landmark_indices.append(landmark_index)
+                        kept_landmarks.append({
+                            **landmark,
+                            "position": position.tolist(),
+                        })
 
-            landmarks_path = self._write_landmark_rows_for_edit(subject_dir, edit_stem, kept_landmarks)
-            distances_path = self._copy_landmark_distances_for_edit(
-                subject_dir,
-                source_stem,
-                edit_stem,
-                kept_indices=kept_landmark_indices,
-            )
-            landmark_details = {
-                "source_landmarks": os.path.basename(source_landmarks_path),
-                "landmarks_file": os.path.basename(landmarks_path),
-                "landmark_distances_file": os.path.basename(distances_path) if distances_path else None,
-                "landmark_count": len(kept_landmarks),
-            }
+                landmarks_path = self._write_landmark_rows_for_edit(subject_dir, edit_stem, kept_landmarks, scheme_id=scheme_id)
+                distances_path = self._copy_landmark_distances_for_edit(
+                    subject_dir,
+                    source_stem,
+                    edit_stem,
+                    kept_indices=kept_landmark_indices,
+                    scheme_id=scheme_id,
+                )
+                if scheme_id == MAIN_SCHEME_ID:  # edit metadata keeps describing main
+                    landmark_details = {
+                        "source_landmarks": os.path.basename(source_landmarks_path),
+                        "landmarks_file": os.path.basename(landmarks_path),
+                        "landmark_distances_file": os.path.basename(distances_path) if distances_path else None,
+                        "landmark_count": len(kept_landmarks),
+                    }
 
         self._append_edit_metadata(json_path, metadata, edit_filename, "cleaned", {
             "source": os.path.basename(source_path),
@@ -1022,19 +1050,23 @@ class MeshEditMixin:
         source_stem = self._mesh_stem(source_path)
 
         landmark_details = {}
-        source_landmarks_path, source_landmarks = self._load_landmark_rows_for_stem(subject_dir, source_stem)
-        if source_landmarks is not None:
-            try:
-                landmarks_path = self._write_landmark_rows_for_edit(subject_dir, edit_stem, source_landmarks)
-                distances_path = self._copy_landmark_distances_for_edit(subject_dir, source_stem, edit_stem)
-                landmark_details = {
-                    "source_landmarks": os.path.basename(source_landmarks_path),
-                    "landmarks_file": os.path.basename(landmarks_path),
-                    "landmark_distances_file": os.path.basename(distances_path) if distances_path else None,
-                    "landmark_count": len(source_landmarks),
-                }
-            except Exception as landmark_err:
-                print(f"Warning: could not copy landmarks after weld for {filename}: {landmark_err}", flush=True)
+        # Landmark schemes: carry every scheme forward (main keeps the legacy names), else a
+        # custom scheme would lose its points on this edit.
+        for scheme_id in self._scheme_ids_for_subject_dir(subject_dir):
+            source_landmarks_path, source_landmarks = self._load_landmark_rows_for_stem(subject_dir, source_stem, scheme_id=scheme_id)
+            if source_landmarks is not None:
+                try:
+                    landmarks_path = self._write_landmark_rows_for_edit(subject_dir, edit_stem, source_landmarks, scheme_id=scheme_id)
+                    distances_path = self._copy_landmark_distances_for_edit(subject_dir, source_stem, edit_stem, scheme_id=scheme_id)
+                    if scheme_id == MAIN_SCHEME_ID:  # edit metadata keeps describing main
+                        landmark_details = {
+                            "source_landmarks": os.path.basename(source_landmarks_path),
+                            "landmarks_file": os.path.basename(landmarks_path),
+                            "landmark_distances_file": os.path.basename(distances_path) if distances_path else None,
+                            "landmark_count": len(source_landmarks),
+                        }
+                except Exception as landmark_err:
+                    print(f"Warning: could not copy landmarks after weld for {filename}: {landmark_err}", flush=True)
 
         try:
             self._append_edit_metadata(json_path, metadata, edit_filename, "welded", {
@@ -3471,27 +3503,32 @@ class MeshElasticRegistrationMixin(MeshEditMixin):
 
         edit_stem = self._mesh_stem(edit_filename)
         source_stem = self._mesh_stem(source_path)
-        _, source_landmarks = self._load_landmark_rows_for_stem(subject_dir, source_stem)
         landmark_details = {}
-        if source_landmarks is not None:
-            shell_landmarks, kept_landmark_indices = _filter_landmarks_to_shell_mesh(
-                source_landmarks, shell_mesh,
-            )
-            landmarks_path = self._write_landmark_rows_for_edit(subject_dir, edit_stem, shell_landmarks)
-            distances_path = self._copy_landmark_distances_for_edit(
-                subject_dir,
-                source_stem,
-                edit_stem,
-                kept_indices=kept_landmark_indices,
-            )
-            landmark_details = {
-                "source_landmarks": os.path.basename(
-                    os.path.join(subject_dir, f"{source_stem}_landmarks.json")
-                ),
-                "landmarks_file": os.path.basename(landmarks_path),
-                "landmark_distances_file": os.path.basename(distances_path) if distances_path else None,
-                "landmark_count": len(shell_landmarks),
-            }
+        # Landmark schemes: carry every scheme forward (main keeps the legacy names), else a
+        # custom scheme would lose its points on this edit.
+        for scheme_id in self._scheme_ids_for_subject_dir(subject_dir):
+            _, source_landmarks = self._load_landmark_rows_for_stem(subject_dir, source_stem, scheme_id=scheme_id)
+            if source_landmarks is not None:
+                shell_landmarks, kept_landmark_indices = _filter_landmarks_to_shell_mesh(
+                    source_landmarks, shell_mesh,
+                )
+                landmarks_path = self._write_landmark_rows_for_edit(subject_dir, edit_stem, shell_landmarks, scheme_id=scheme_id)
+                distances_path = self._copy_landmark_distances_for_edit(
+                    subject_dir,
+                    source_stem,
+                    edit_stem,
+                    kept_indices=kept_landmark_indices,
+                    scheme_id=scheme_id,
+                )
+                if scheme_id == MAIN_SCHEME_ID:  # edit metadata keeps describing main
+                    landmark_details = {
+                        "source_landmarks": os.path.basename(
+                            os.path.join(subject_dir, landmarks_filename(source_stem, scheme_id))
+                        ),
+                        "landmarks_file": os.path.basename(landmarks_path),
+                        "landmark_distances_file": os.path.basename(distances_path) if distances_path else None,
+                        "landmark_count": len(shell_landmarks),
+                    }
 
         self._append_edit_metadata(json_path, metadata, edit_filename, "shell", {
             "source": os.path.basename(source_path),
@@ -3740,13 +3777,16 @@ class MeshElasticRegistrationMixin(MeshEditMixin):
         matches = glob.glob(os.path.join(subject_dir, f"{filename}_edit_{edit_number}_*.ply"))
         return matches[0] if matches else None
 
-    def _load_latest_mesh_landmarks(self, directory, filename):
-        """Landmark rows (list of {position, landmark_type}) for a preserved-mesh subject's latest edit, or None."""
+    def _load_latest_mesh_landmarks(self, directory, filename, scheme_id=MAIN_SCHEME_ID):
+        """Landmark rows (list of {position, landmark_type}) for a preserved-mesh subject's latest edit, or None.
+
+        scheme_id: landmark scheme to read (the caller's active scheme; main by default).
+        """
         _, metadata = self._load_metadata(directory, filename)
         subject_dir = self._subject_dir(directory, filename)
         mesh_path = self._source_mesh_path(directory, filename, "latest", metadata)
         stem = self._mesh_stem(mesh_path)
-        _, landmarks = self._load_landmark_rows_for_stem(subject_dir, stem)
+        _, landmarks = self._load_landmark_rows_for_stem(subject_dir, stem, scheme_id=scheme_id)
         return landmarks
 
     def _resolve_pre_elastic_mesh_path(self, subject_dir, filename, elastic_edit_path, metadata=None):
@@ -3824,6 +3864,7 @@ class MeshElasticRegistrationMixin(MeshEditMixin):
     # new derivative file? Use an atomic_* helper and keep it inside that transaction.
     def transfer_reference_landmarks_to_mesh_subject(
         self, directory, filename, reference, reference_landmarks, overwrite_existing=True,
+        scheme_id=MAIN_SCHEME_ID,
     ):
         """
         Nearest-vertex landmark transfer for preserved-mesh subjects:
@@ -3838,6 +3879,8 @@ class MeshElasticRegistrationMixin(MeshEditMixin):
 
         Returns the edit stem the landmarks were written to, or None if the subject has no
         elastic mesh edit yet.
+
+        scheme_id: landmark scheme the transfer reads/writes (the request's active scheme).
         """
         subject_dir = self._subject_dir(directory, filename)
         elastic_edit = self._latest_elastic_mesh_edit(subject_dir, filename)
@@ -3854,7 +3897,7 @@ class MeshElasticRegistrationMixin(MeshEditMixin):
 
         edit_stem = self._mesh_stem(pre_elastic_path)
         if not overwrite_existing:
-            landmarks_check_path = os.path.join(subject_dir, f"{edit_stem}_landmarks.json")
+            landmarks_check_path = os.path.join(subject_dir, landmarks_filename(edit_stem, scheme_id))
             if os.path.exists(landmarks_check_path):
                 return edit_stem
 
@@ -3908,7 +3951,7 @@ class MeshElasticRegistrationMixin(MeshEditMixin):
             for lm, idx in zip(reference_landmarks, nearest_vertex)
         ]
 
-        self._write_landmark_rows_for_edit(subject_dir, edit_stem, new_landmarks)
+        self._write_landmark_rows_for_edit(subject_dir, edit_stem, new_landmarks, scheme_id=scheme_id)
 
         elastic_stem = self._mesh_stem(elastic_edit)
         if elastic_stem != edit_stem:
@@ -3916,9 +3959,9 @@ class MeshElasticRegistrationMixin(MeshEditMixin):
                 transferred_landmark_row(lm, elastic_mesh.vertices[int(idx)])
                 for lm, idx in zip(reference_landmarks, nearest_vertex)
             ]
-            self._write_landmark_rows_for_edit(subject_dir, elastic_stem, elastic_landmarks)
+            self._write_landmark_rows_for_edit(subject_dir, elastic_stem, elastic_landmarks, scheme_id=scheme_id)
 
-        distances_path = os.path.join(subject_dir, f"{edit_stem}_landmark_distances.json")
+        distances_path = os.path.join(subject_dir, distances_filename(edit_stem, scheme_id))
         atomic_write_json(distances_path, {
                     "distances": transfer_distances.tolist(),
                     "snap_distance": None,
@@ -3929,7 +3972,7 @@ class MeshElasticRegistrationMixin(MeshEditMixin):
         return edit_stem
 
     def transfer_mesh_subject_landmarks_to_reference(
-        self, directory, filename, reference,
+        self, directory, filename, reference, scheme_id=MAIN_SCHEME_ID,
     ):
         """
         Inverse of :meth:`transfer_reference_landmarks_to_mesh_subject`.
@@ -3945,6 +3988,8 @@ class MeshElasticRegistrationMixin(MeshEditMixin):
         ``(None, None)`` when the subject has no elastic mesh edit or missing
         pre-elastic mesh. Raises ``ValueError`` when pre-elastic landmarks are
         missing or landmark positions are malformed.
+
+        scheme_id: landmark scheme read from the subject (the request's active scheme).
         """
         subject_dir = self._subject_dir(directory, filename)
         elastic_edit = self._latest_elastic_mesh_edit(subject_dir, filename)
@@ -3960,11 +4005,11 @@ class MeshElasticRegistrationMixin(MeshEditMixin):
             return None, None
 
         edit_stem = self._mesh_stem(pre_elastic_path)
-        _, subject_landmarks = self._load_landmark_rows_for_stem(subject_dir, edit_stem)
+        _, subject_landmarks = self._load_landmark_rows_for_stem(subject_dir, edit_stem, scheme_id=scheme_id)
         if not subject_landmarks:
             raise ValueError(
                 f"No landmarks on pre-elastic edit for {filename} "
-                f"(expected {edit_stem}_landmarks.json). "
+                f"(expected {landmarks_filename(edit_stem, scheme_id)}). "
                 f"Place or transfer landmarks onto the pre-elastic edit before "
                 f"subject→reference transfer."
             )
@@ -4242,28 +4287,33 @@ class MeshElasticRegistrationView(MeshElasticRegistrationMixin, APIView):
 
                         source_stem = self._mesh_stem(pre_mask_source_path)
                         mask_stem = self._mesh_stem(mask_edit_filename)
-                        _, source_landmarks = self._load_landmark_rows_for_stem(subject_dir, source_stem)
-                        if source_landmarks is not None:
-                            # Keep landmarks whose nearest pre-mask vertex survived the crop.
-                            pre_mask_vertices = np.asarray(pre_mask_subject.vertices, dtype=np.float64)
-                            orig_tree = cKDTree(pre_mask_vertices)
-                            crop_tree = cKDTree(np.asarray(registration_subject.vertices, dtype=np.float64))
-                            kept_landmarks = []
-                            for landmark in source_landmarks:
-                                position = np.asarray(landmark.get("position"), dtype=np.float64)
-                                if position.shape != (3,):
-                                    continue
-                                _, orig_idx = orig_tree.query(position)
-                                d_crop, _ = crop_tree.query(pre_mask_vertices[int(orig_idx)])
-                                if d_crop <= 1e-6:
-                                    kept_landmarks.append({
-                                        "position": position.tolist(),
-                                        "landmark_type": landmark.get("landmark_type", "main"),
-                                    })
-                            self._write_landmark_rows_for_edit(subject_dir, mask_stem, kept_landmarks)
-                            mask_details["landmark_count"] = len(kept_landmarks)
-                        else:
-                            mask_details["landmark_count"] = 0
+                        # Landmark schemes: carry every scheme forward (main keeps the legacy names), else a
+                        # custom scheme would lose its points on this edit.
+                        for scheme_id in self._scheme_ids_for_subject_dir(subject_dir):
+                            _, source_landmarks = self._load_landmark_rows_for_stem(subject_dir, source_stem, scheme_id=scheme_id)
+                            if source_landmarks is not None:
+                                # Keep landmarks whose nearest pre-mask vertex survived the crop.
+                                pre_mask_vertices = np.asarray(pre_mask_subject.vertices, dtype=np.float64)
+                                orig_tree = cKDTree(pre_mask_vertices)
+                                crop_tree = cKDTree(np.asarray(registration_subject.vertices, dtype=np.float64))
+                                kept_landmarks = []
+                                for landmark in source_landmarks:
+                                    position = np.asarray(landmark.get("position"), dtype=np.float64)
+                                    if position.shape != (3,):
+                                        continue
+                                    _, orig_idx = orig_tree.query(position)
+                                    d_crop, _ = crop_tree.query(pre_mask_vertices[int(orig_idx)])
+                                    if d_crop <= 1e-6:
+                                        kept_landmarks.append({
+                                            "position": position.tolist(),
+                                            "landmark_type": landmark.get("landmark_type", "main"),
+                                        })
+                                self._write_landmark_rows_for_edit(subject_dir, mask_stem, kept_landmarks, scheme_id=scheme_id)
+                                if scheme_id == MAIN_SCHEME_ID:  # edit metadata keeps describing main
+                                    mask_details["landmark_count"] = len(kept_landmarks)
+                            else:
+                                if scheme_id == MAIN_SCHEME_ID:  # edit metadata keeps describing main
+                                    mask_details["landmark_count"] = 0
 
                         self._append_edit_metadata(json_path, metadata, mask_edit_filename, "masked", {
                             "reference": reference,
@@ -4399,6 +4449,7 @@ class ApplyMeshCropView(MeshEditMixin, APIView):
     # with an atomic_* helper; if it lands in another subject, add that subject to
     # the list the decorator resolves.
     @crash_safe_view('apply_mesh_crop', lambda request: request_subjects(request, 'filename'))
+    @linked_replay_view  # linked sync check + provenance (linkedScans.py)
     def post(self, request):
         directory = request.data.get("directory")
         filename = request.data.get("filename")
@@ -4436,42 +4487,49 @@ class ApplyMeshCropView(MeshEditMixin, APIView):
             )
             edit_stem = self._mesh_stem(edit_filename)
 
-            source_landmarks_path, source_landmarks = self._load_landmark_rows_for_stem(
-                subject_dir,
-                self._mesh_stem(source_path),
-            )
             landmark_details = {}
-            if source_landmarks is not None:
-                cropped_landmarks = []
-                kept_landmark_indices = []
-                for landmark_index, landmark in enumerate(source_landmarks):
-                    position = np.asarray(landmark.get("position"), dtype=np.float64)
-                    if position.shape == (3,) and np.all((position >= mins) & (position <= maxs)):
-                        kept_landmark_indices.append(landmark_index)
-                        cropped_landmarks.append({
-                            **landmark,
-                            "position": reorigin_mesh_coords_after_mm_crop(
-                                position, mins, padding,
-                            ).tolist(),
-                        })
-
-                landmarks_path = self._write_landmark_rows_for_edit(
-                    subject_dir,
-                    edit_stem,
-                    cropped_landmarks,
-                )
-                distances_path = self._copy_landmark_distances_for_edit(
+            # Landmark schemes: carry every scheme forward (main keeps the legacy names), else a
+            # custom scheme would lose its points on this edit.
+            for scheme_id in self._scheme_ids_for_subject_dir(subject_dir):
+                source_landmarks_path, source_landmarks = self._load_landmark_rows_for_stem(
                     subject_dir,
                     self._mesh_stem(source_path),
-                    edit_stem,
-                    kept_indices=kept_landmark_indices,
+                    scheme_id=scheme_id,
                 )
-                landmark_details = {
-                    "source_landmarks": os.path.basename(source_landmarks_path),
-                    "landmarks_file": os.path.basename(landmarks_path),
-                    "landmark_distances_file": os.path.basename(distances_path) if distances_path else None,
-                    "landmark_count": len(cropped_landmarks),
-                }
+                if source_landmarks is not None:
+                    cropped_landmarks = []
+                    kept_landmark_indices = []
+                    for landmark_index, landmark in enumerate(source_landmarks):
+                        position = np.asarray(landmark.get("position"), dtype=np.float64)
+                        if position.shape == (3,) and np.all((position >= mins) & (position <= maxs)):
+                            kept_landmark_indices.append(landmark_index)
+                            cropped_landmarks.append({
+                                **landmark,
+                                "position": reorigin_mesh_coords_after_mm_crop(
+                                    position, mins, padding,
+                                ).tolist(),
+                            })
+
+                    landmarks_path = self._write_landmark_rows_for_edit(
+                        subject_dir,
+                        edit_stem,
+                        cropped_landmarks,
+                        scheme_id=scheme_id,
+                    )
+                    distances_path = self._copy_landmark_distances_for_edit(
+                        subject_dir,
+                        self._mesh_stem(source_path),
+                        edit_stem,
+                        kept_indices=kept_landmark_indices,
+                        scheme_id=scheme_id,
+                    )
+                    if scheme_id == MAIN_SCHEME_ID:  # edit metadata keeps describing main
+                        landmark_details = {
+                            "source_landmarks": os.path.basename(source_landmarks_path),
+                            "landmarks_file": os.path.basename(landmarks_path),
+                            "landmark_distances_file": os.path.basename(distances_path) if distances_path else None,
+                            "landmark_count": len(cropped_landmarks),
+                        }
 
             self._append_edit_metadata(json_path, metadata, edit_filename, "cropped", {
                 "mesh_summary": self._mesh_summary(cropped_mesh),
@@ -4536,6 +4594,7 @@ class ApplyMeshSliceView(MeshEditMixin, APIView):
     # with an atomic_* helper; if it lands in another subject, add that subject to
     # the list the decorator resolves.
     @crash_safe_view('apply_mesh_slice', lambda request: request_subjects(request, 'filename'))
+    @linked_replay_view  # linked sync check + provenance (linkedScans.py)
     def post(self, request):
         directory = request.data.get("directory")
         filename = request.data.get("filename")
@@ -4614,23 +4673,28 @@ class ApplyMeshSliceView(MeshEditMixin, APIView):
         edit_stem = self._mesh_stem(edit_filename)
         source_stem = self._mesh_stem(source_path)
 
-        source_landmarks_path, source_landmarks = self._load_landmark_rows_for_stem(subject_dir, source_stem)
         landmark_details = {}
-        if source_landmarks is not None:
-            sliced_landmarks, kept_landmark_indices = self._apply_slice_operations_to_landmarks(source_landmarks, operations)
-            landmarks_path = self._write_landmark_rows_for_edit(subject_dir, edit_stem, sliced_landmarks)
-            distances_path = self._copy_landmark_distances_for_edit(
-                subject_dir,
-                source_stem,
-                edit_stem,
-                kept_indices=kept_landmark_indices,
-            )
-            landmark_details = {
-                "source_landmarks": os.path.basename(source_landmarks_path),
-                "landmarks_file": os.path.basename(landmarks_path),
-                "landmark_distances_file": os.path.basename(distances_path) if distances_path else None,
-                "landmark_count": len(sliced_landmarks),
-            }
+        # Landmark schemes: carry every scheme forward (main keeps the legacy names), else a
+        # custom scheme would lose its points on this edit.
+        for scheme_id in self._scheme_ids_for_subject_dir(subject_dir):
+            source_landmarks_path, source_landmarks = self._load_landmark_rows_for_stem(subject_dir, source_stem, scheme_id=scheme_id)
+            if source_landmarks is not None:
+                sliced_landmarks, kept_landmark_indices = self._apply_slice_operations_to_landmarks(source_landmarks, operations)
+                landmarks_path = self._write_landmark_rows_for_edit(subject_dir, edit_stem, sliced_landmarks, scheme_id=scheme_id)
+                distances_path = self._copy_landmark_distances_for_edit(
+                    subject_dir,
+                    source_stem,
+                    edit_stem,
+                    kept_indices=kept_landmark_indices,
+                    scheme_id=scheme_id,
+                )
+                if scheme_id == MAIN_SCHEME_ID:  # edit metadata keeps describing main
+                    landmark_details = {
+                        "source_landmarks": os.path.basename(source_landmarks_path),
+                        "landmarks_file": os.path.basename(landmarks_path),
+                        "landmark_distances_file": os.path.basename(distances_path) if distances_path else None,
+                        "landmark_count": len(sliced_landmarks),
+                    }
 
         operation_summary = self._slice_operation_summary(operations)
         self._append_edit_metadata(json_path, metadata, edit_filename, "sliced", {
@@ -4670,8 +4734,20 @@ class ApplyMeshSliceView(MeshEditMixin, APIView):
         nifti_img = nib.load(source_path)
         original_dtype = nifti_img.get_data_dtype()
         nifti_data = nifti_voxels(nifti_img, original_dtype)
-        voxel_size = float(metadata.get("voxel_size", 1.0))
-        threshold = metadata.get("threshold")
+        # Voxel size of the edit being sliced, the same spacing the quick-mesh load used to
+        # build the mesh the outline was drawn on (views.MarchingCubesView). The global
+        # voxel_size is the reference spacing after a rigid alignment, while the raw scan and
+        # pre-alignment edits stay at alignment_previous_voxel_size; using the global value
+        # here scaled the drawn wedge about voxel (0, 0, 0) and cropped the kept region.
+        # (lazy import: rigidAlignment imports this module)
+        from .rigidAlignment import voxel_size_for_edit_stem
+        voxel_size = float(voxel_size_for_edit_stem(
+            metadata, edit, filename, scan_dir=subject_dir
+        ))
+        print(f"[apply-mesh-slice] edit voxel size: {voxel_size} mm", flush=True)
+        # Threshold of this edit (per-edit thresholds; editThresholds.resolve_edit_threshold).
+        from .editThresholds import resolve_edit_threshold
+        threshold = resolve_edit_threshold(metadata, subject_dir, filename, edit)
         background_value = registration_tools.get_background_value(
             nifti_data,
             mode="border",
@@ -4741,23 +4817,28 @@ class ApplyMeshSliceView(MeshEditMixin, APIView):
             print(f"[apply-mesh-slice] mask propagation failed: {mask_error}", flush=True)
 
         edit_stem = self._nifti_stem(edit_filename)
-        source_landmarks_path, source_landmarks = self._load_landmark_rows_for_stem(subject_dir, source_stem)
         landmark_details = {}
-        if source_landmarks is not None:
-            sliced_landmarks, kept_landmark_indices = self._apply_slice_operations_to_landmarks(source_landmarks, operations)
-            landmarks_path = self._write_landmark_rows_for_edit(subject_dir, edit_stem, sliced_landmarks)
-            distances_path = self._copy_landmark_distances_for_edit(
-                subject_dir,
-                source_stem,
-                edit_stem,
-                kept_indices=kept_landmark_indices,
-            )
-            landmark_details = {
-                "source_landmarks": os.path.basename(source_landmarks_path),
-                "landmarks_file": os.path.basename(landmarks_path),
-                "landmark_distances_file": os.path.basename(distances_path) if distances_path else None,
-                "landmark_count": len(sliced_landmarks),
-            }
+        # Landmark schemes: carry every scheme forward (main keeps the legacy names), else a
+        # custom scheme would lose its points on this edit.
+        for scheme_id in self._scheme_ids_for_subject_dir(subject_dir):
+            source_landmarks_path, source_landmarks = self._load_landmark_rows_for_stem(subject_dir, source_stem, scheme_id=scheme_id)
+            if source_landmarks is not None:
+                sliced_landmarks, kept_landmark_indices = self._apply_slice_operations_to_landmarks(source_landmarks, operations)
+                landmarks_path = self._write_landmark_rows_for_edit(subject_dir, edit_stem, sliced_landmarks, scheme_id=scheme_id)
+                distances_path = self._copy_landmark_distances_for_edit(
+                    subject_dir,
+                    source_stem,
+                    edit_stem,
+                    kept_indices=kept_landmark_indices,
+                    scheme_id=scheme_id,
+                )
+                if scheme_id == MAIN_SCHEME_ID:  # edit metadata keeps describing main
+                    landmark_details = {
+                        "source_landmarks": os.path.basename(source_landmarks_path),
+                        "landmarks_file": os.path.basename(landmarks_path),
+                        "landmark_distances_file": os.path.basename(distances_path) if distances_path else None,
+                        "landmark_count": len(sliced_landmarks),
+                    }
 
         operation_summary = self._slice_operation_summary(operations)
         volume_summary = self._volume_summary(sliced_data)
@@ -4858,6 +4939,7 @@ class ApplyMeshRotationView(MeshEditMixin, APIView):
     # with an atomic_* helper; if it lands in another subject, add that subject to
     # the list the decorator resolves.
     @crash_safe_view('apply_mesh_rotation', lambda request: request_subjects(request, 'filename'))
+    @linked_replay_view  # linked sync check + provenance (linkedScans.py)
     def post(self, request):
         directory = request.data.get("directory")
         filename = request.data.get("filename")
@@ -4891,34 +4973,40 @@ class ApplyMeshRotationView(MeshEditMixin, APIView):
             edit_stem = self._mesh_stem(edit_filename)
 
             source_stem = self._mesh_stem(source_path)
-            source_landmarks_path, source_landmarks = self._load_landmark_rows_for_stem(
-                subject_dir,
-                source_stem,
-            )
             landmark_details = {}
-            if source_landmarks is not None:
-                rotated_landmarks = []
-                for landmark in source_landmarks:
-                    position = np.asarray(landmark.get("position"), dtype=np.float64)
-                    if position.shape == (3,):
-                        rotated_position = (position - center) @ rotation_matrix + center
-                        rotated_landmarks.append({
-                            **landmark,
-                            "position": rotated_position.tolist(),
-                        })
-
-                landmarks_path = self._write_landmark_rows_for_edit(
+            # Landmark schemes: carry every scheme forward (main keeps the legacy names), else a
+            # custom scheme would lose its points on this edit.
+            for scheme_id in self._scheme_ids_for_subject_dir(subject_dir):
+                source_landmarks_path, source_landmarks = self._load_landmark_rows_for_stem(
                     subject_dir,
-                    edit_stem,
-                    rotated_landmarks,
+                    source_stem,
+                    scheme_id=scheme_id,
                 )
-                distances_path = self._copy_landmark_distances_for_edit(subject_dir, source_stem, edit_stem)
-                landmark_details = {
-                    "source_landmarks": os.path.basename(source_landmarks_path),
-                    "landmarks_file": os.path.basename(landmarks_path),
-                    "landmark_distances_file": os.path.basename(distances_path) if distances_path else None,
-                    "landmark_count": len(rotated_landmarks),
-                }
+                if source_landmarks is not None:
+                    rotated_landmarks = []
+                    for landmark in source_landmarks:
+                        position = np.asarray(landmark.get("position"), dtype=np.float64)
+                        if position.shape == (3,):
+                            rotated_position = (position - center) @ rotation_matrix + center
+                            rotated_landmarks.append({
+                                **landmark,
+                                "position": rotated_position.tolist(),
+                            })
+
+                    landmarks_path = self._write_landmark_rows_for_edit(
+                        subject_dir,
+                        edit_stem,
+                        rotated_landmarks,
+                        scheme_id=scheme_id,
+                    )
+                    distances_path = self._copy_landmark_distances_for_edit(subject_dir, source_stem, edit_stem, scheme_id=scheme_id)
+                    if scheme_id == MAIN_SCHEME_ID:  # edit metadata keeps describing main
+                        landmark_details = {
+                            "source_landmarks": os.path.basename(source_landmarks_path),
+                            "landmarks_file": os.path.basename(landmarks_path),
+                            "landmark_distances_file": os.path.basename(distances_path) if distances_path else None,
+                            "landmark_count": len(rotated_landmarks),
+                        }
 
             self._append_edit_metadata(json_path, metadata, edit_filename, "rotated", {
                 "source": os.path.basename(source_path),
@@ -5042,25 +5130,31 @@ class ApplyMeshScaleView(MeshEditMixin, APIView):
             edit_stem = self._mesh_stem(edit_filename)
 
             source_stem = self._mesh_stem(source_path)
-            source_landmarks_path, source_landmarks = self._load_landmark_rows_for_stem(
-                subject_dir,
-                source_stem,
-            )
             landmark_details = {}
-            if source_landmarks is not None:
-                scaled_landmarks = _scale_landmark_positions(source_landmarks, center, scale_ratio)
-                landmarks_path = self._write_landmark_rows_for_edit(
+            # Landmark schemes: carry every scheme forward (main keeps the legacy names), else a
+            # custom scheme would lose its points on this edit.
+            for scheme_id in self._scheme_ids_for_subject_dir(subject_dir):
+                source_landmarks_path, source_landmarks = self._load_landmark_rows_for_stem(
                     subject_dir,
-                    edit_stem,
-                    scaled_landmarks,
+                    source_stem,
+                    scheme_id=scheme_id,
                 )
-                distances_path = self._copy_landmark_distances_for_edit(subject_dir, source_stem, edit_stem)
-                landmark_details = {
-                    "source_landmarks": os.path.basename(source_landmarks_path),
-                    "landmarks_file": os.path.basename(landmarks_path),
-                    "landmark_distances_file": os.path.basename(distances_path) if distances_path else None,
-                    "landmark_count": len(scaled_landmarks),
-                }
+                if source_landmarks is not None:
+                    scaled_landmarks = _scale_landmark_positions(source_landmarks, center, scale_ratio)
+                    landmarks_path = self._write_landmark_rows_for_edit(
+                        subject_dir,
+                        edit_stem,
+                        scaled_landmarks,
+                        scheme_id=scheme_id,
+                    )
+                    distances_path = self._copy_landmark_distances_for_edit(subject_dir, source_stem, edit_stem, scheme_id=scheme_id)
+                    if scheme_id == MAIN_SCHEME_ID:  # edit metadata keeps describing main
+                        landmark_details = {
+                            "source_landmarks": os.path.basename(source_landmarks_path),
+                            "landmarks_file": os.path.basename(landmarks_path),
+                            "landmark_distances_file": os.path.basename(distances_path) if distances_path else None,
+                            "landmark_count": len(scaled_landmarks),
+                        }
 
             existing_mesh_scale = metadata.get("mesh_scale")
             if not isinstance(existing_mesh_scale, dict):
@@ -5105,18 +5199,19 @@ class ApplyMeshScaleView(MeshEditMixin, APIView):
 
 
 class ApplyMeshSnapToMeshView(MeshEditMixin, APIView):
-    def _landmarks_path(self, directory, filename, edit):
+    def _landmarks_path(self, directory, filename, edit, scheme_id=MAIN_SCHEME_ID):
+        # scheme_id: the request's active landmark scheme (landmarkSchemes.py).
         subject_dir = self._subject_dir(directory, filename)
         if edit == "latest":
             latest = self._latest_edit_file(subject_dir, filename)
             edit_stem = self._mesh_stem(latest) if latest else filename
         else:
             edit_stem = self._edit_stem(filename, edit)
-        preferred = os.path.join(subject_dir, f"{edit_stem}_landmarks.json")
+        preferred = os.path.join(subject_dir, landmarks_filename(edit_stem, scheme_id))
         if edit_stem != filename:
             return preferred, edit_stem
 
-        fallback = os.path.join(subject_dir, f"{filename}_landmarks.json")
+        fallback = os.path.join(subject_dir, landmarks_filename(filename, scheme_id))
         return fallback, edit_stem
 
     def _load_landmarks(self, path):
@@ -5142,7 +5237,8 @@ class ApplyMeshSnapToMeshView(MeshEditMixin, APIView):
     # an atomic_* helper, so a crash never leaves a half-written file. Subject data written
     # here is covered by the transaction that the calling view or batch loop opens. Adding a
     # new derivative file? Use an atomic_* helper and keep it inside that transaction.
-    def _distance_analysis(self, directory, filename, edit_stem, landmarks, vertices, faces, snap_distance, use_outer_shell):
+    def _distance_analysis(self, directory, filename, edit_stem, landmarks, vertices, faces, snap_distance, use_outer_shell,
+                           scheme_id=MAIN_SCHEME_ID):
         json_path, metadata = self._load_metadata(directory, filename)
         distances = alpaca.calculate_landmark_distances(landmarks, vertices, faces)
         voxel_size = metadata.get("voxel_size")
@@ -5158,13 +5254,14 @@ class ApplyMeshSnapToMeshView(MeshEditMixin, APIView):
             snapped_outliers = None
             snapped_outliers_six = None
 
-        distances_path = os.path.join(self._subject_dir(directory, filename), f"{edit_stem}_landmark_distances.json")
+        distances_path = os.path.join(self._subject_dir(directory, filename), distances_filename(edit_stem, scheme_id))
         atomic_write_json(distances_path, {
                 "distances": distances.tolist(),
                 "snap_distance": snap_distance.tolist(),
             }, indent=4)
 
-        metadata["landmarks"] = {
+        # Landmark schemes: each scheme keeps its own summary key (main: "landmarks").
+        metadata[landmarks_metadata_key(scheme_id)] = {
             "num_landmarks": int(len(landmarks)),
             "mean_distance": float(np.mean(distances)),
             "std_distance": float(np.std(distances)),
@@ -5195,6 +5292,11 @@ class ApplyMeshSnapToMeshView(MeshEditMixin, APIView):
 
         if not directory or not filename:
             return Response({"error": "directory and filename are required."}, status=status.HTTP_400_BAD_REQUEST)
+        # Landmark schemes: snap only the active scheme's landmarks.
+        try:
+            scheme_id = resolve_request_scheme(request, directory)
+        except LandmarkSchemeError as exc:
+            return scheme_error_response(exc)
 
         try:
             # Stages for the progress bar (see stepProgress.py).
@@ -5220,7 +5322,7 @@ class ApplyMeshSnapToMeshView(MeshEditMixin, APIView):
                     flush=True,
                 )
 
-            landmarks_path, edit_stem = self._landmarks_path(directory, filename, edit)
+            landmarks_path, edit_stem = self._landmarks_path(directory, filename, edit, scheme_id=scheme_id)
             if not os.path.exists(landmarks_path):
                 return Response({"error": "No landmark file found for this mesh edit."}, status=status.HTTP_404_NOT_FOUND)
 
@@ -5250,6 +5352,7 @@ class ApplyMeshSnapToMeshView(MeshEditMixin, APIView):
                 faces,
                 snap_distance,
                 use_outer_shell,
+                scheme_id=scheme_id,
             )
 
             return Response({
@@ -5272,6 +5375,7 @@ class ApplyMeshCleanupView(MeshEditMixin, APIView):
     # with an atomic_* helper; if it lands in another subject, add that subject to
     # the list the decorator resolves.
     @crash_safe_view('apply_mesh_cleanup', lambda request: request_subjects(request, 'filename'))
+    @linked_replay_view  # linked sync check + provenance (linkedScans.py)
     def post(self, request):
         directory = request.data.get("directory")
         filename = request.data.get("filename")
@@ -5622,30 +5726,35 @@ class ApplyMeshShellView(MeshEditMixin, APIView):
         edit_stem = self._mesh_stem(edit_filename)
         source_stem = self._mesh_stem(source_path)
 
-        source_landmarks_path, source_landmarks = self._load_landmark_rows_for_stem(subject_dir, source_stem)
         landmark_details = {}
-        if source_landmarks is not None:
-            landmarks_started = time.time()
-            shell_landmarks, kept_landmark_indices = self._filter_landmarks_to_shell(source_landmarks, shell_mesh)
-            print(
-                "[apply-mesh-shell] "
-                f"filtered landmarks in {time.time() - landmarks_started:.2f}s "
-                f"kept={len(shell_landmarks)}/{len(source_landmarks)}",
-                flush=True,
-            )
-            landmarks_path = self._write_landmark_rows_for_edit(subject_dir, edit_stem, shell_landmarks)
-            distances_path = self._copy_landmark_distances_for_edit(
-                subject_dir,
-                source_stem,
-                edit_stem,
-                kept_indices=kept_landmark_indices,
-            )
-            landmark_details = {
-                "source_landmarks": os.path.basename(source_landmarks_path),
-                "landmarks_file": os.path.basename(landmarks_path),
-                "landmark_distances_file": os.path.basename(distances_path) if distances_path else None,
-                "landmark_count": len(shell_landmarks),
-            }
+        # Landmark schemes: carry every scheme forward (main keeps the legacy names), else a
+        # custom scheme would lose its points on this edit.
+        for scheme_id in self._scheme_ids_for_subject_dir(subject_dir):
+            source_landmarks_path, source_landmarks = self._load_landmark_rows_for_stem(subject_dir, source_stem, scheme_id=scheme_id)
+            if source_landmarks is not None:
+                landmarks_started = time.time()
+                shell_landmarks, kept_landmark_indices = self._filter_landmarks_to_shell(source_landmarks, shell_mesh)
+                print(
+                    "[apply-mesh-shell] "
+                    f"filtered landmarks in {time.time() - landmarks_started:.2f}s "
+                    f"kept={len(shell_landmarks)}/{len(source_landmarks)}",
+                    flush=True,
+                )
+                landmarks_path = self._write_landmark_rows_for_edit(subject_dir, edit_stem, shell_landmarks, scheme_id=scheme_id)
+                distances_path = self._copy_landmark_distances_for_edit(
+                    subject_dir,
+                    source_stem,
+                    edit_stem,
+                    kept_indices=kept_landmark_indices,
+                    scheme_id=scheme_id,
+                )
+                if scheme_id == MAIN_SCHEME_ID:  # edit metadata keeps describing main
+                    landmark_details = {
+                        "source_landmarks": os.path.basename(source_landmarks_path),
+                        "landmarks_file": os.path.basename(landmarks_path),
+                        "landmark_distances_file": os.path.basename(distances_path) if distances_path else None,
+                        "landmark_count": len(shell_landmarks),
+                    }
 
         self._append_edit_metadata(json_path, metadata, edit_filename, "shell", {
             "source": os.path.basename(source_path),
@@ -5775,30 +5884,35 @@ class ApplyMeshShellView(MeshEditMixin, APIView):
             print(f"[apply-mesh-shell] mask propagation failed: {mask_error}", flush=True)
 
         edit_stem = self._nifti_stem(edit_filename)
-        source_landmarks_path, source_landmarks = self._load_landmark_rows_for_stem(subject_dir, source_stem)
         landmark_details = {}
-        if source_landmarks is not None:
-            landmarks_started = time.time()
-            shell_landmarks, kept_landmark_indices = self._filter_landmarks_to_shell(source_landmarks, shell_mesh)
-            print(
-                "[apply-mesh-shell] "
-                f"filtered landmarks in {time.time() - landmarks_started:.2f}s "
-                f"kept={len(shell_landmarks)}/{len(source_landmarks)}",
-                flush=True,
-            )
-            landmarks_path = self._write_landmark_rows_for_edit(subject_dir, edit_stem, shell_landmarks)
-            distances_path = self._copy_landmark_distances_for_edit(
-                subject_dir,
-                source_stem,
-                edit_stem,
-                kept_indices=kept_landmark_indices,
-            )
-            landmark_details = {
-                "source_landmarks": os.path.basename(source_landmarks_path),
-                "landmarks_file": os.path.basename(landmarks_path),
-                "landmark_distances_file": os.path.basename(distances_path) if distances_path else None,
-                "landmark_count": len(shell_landmarks),
-            }
+        # Landmark schemes: carry every scheme forward (main keeps the legacy names), else a
+        # custom scheme would lose its points on this edit.
+        for scheme_id in self._scheme_ids_for_subject_dir(subject_dir):
+            source_landmarks_path, source_landmarks = self._load_landmark_rows_for_stem(subject_dir, source_stem, scheme_id=scheme_id)
+            if source_landmarks is not None:
+                landmarks_started = time.time()
+                shell_landmarks, kept_landmark_indices = self._filter_landmarks_to_shell(source_landmarks, shell_mesh)
+                print(
+                    "[apply-mesh-shell] "
+                    f"filtered landmarks in {time.time() - landmarks_started:.2f}s "
+                    f"kept={len(shell_landmarks)}/{len(source_landmarks)}",
+                    flush=True,
+                )
+                landmarks_path = self._write_landmark_rows_for_edit(subject_dir, edit_stem, shell_landmarks, scheme_id=scheme_id)
+                distances_path = self._copy_landmark_distances_for_edit(
+                    subject_dir,
+                    source_stem,
+                    edit_stem,
+                    kept_indices=kept_landmark_indices,
+                    scheme_id=scheme_id,
+                )
+                if scheme_id == MAIN_SCHEME_ID:  # edit metadata keeps describing main
+                    landmark_details = {
+                        "source_landmarks": os.path.basename(source_landmarks_path),
+                        "landmarks_file": os.path.basename(landmarks_path),
+                        "landmark_distances_file": os.path.basename(distances_path) if distances_path else None,
+                        "landmark_count": len(shell_landmarks),
+                    }
 
         volume_summary = self._volume_summary(shell_data)
         self._append_edit_metadata(json_path, metadata, edit_filename, "shell", {

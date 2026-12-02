@@ -5561,8 +5561,8 @@
               "source": {
                 "file": "views.py",
                 "symbol": "RandomLandmarkingView",
-                "hash": "bfa5deef1d4e7e035f01e1b4835df82e2f5c0b8253346fe5b10565b35f23ae39",
-                "lastChecked": "2026-07-20T19:44:12+00:00"
+                "hash": "1ddcc9bbda5563427d997d38ed7dc9176bf6029716de13a6c970708bb253f381",
+                "lastChecked": "2026-12-02T00:08:49+00:00"
               },
               "summary": "Automatically places a requested number of approximately evenly spaced landmarks on a subject surface. Voxel scans marching-cube the edit mesh; preserved meshes load PLY directly. Uses Poisson-disk sampling plus farthest-point refinement, optional symmetry mirroring on mesh projects, snaps landmarks to the surface, writes landmarks and distance JSON, and updates metadata landmark statistics.",
               "considerations": {
@@ -5582,7 +5582,7 @@
                     "note": "points placed once on the reference or atlas can be carried to every subject."
                   }
                 ],
-                "howItWorks": "The surface is sampled with Poisson-disk sampling and refined by farthest-point sampling, which keeps the points evenly spaced. On mesh projects it tries to mirror points across the symmetry plane. Points are then snapped to the surface.",
+                "howItWorks": "The surface is sampled with Poisson-disk sampling and refined by farthest-point sampling, which keeps the points evenly spaced. Aurora first looks for a bilateral symmetry plane: starting from the principal axes (and, when two axes have similar spread, every 15 degrees between them), each candidate plane is refined by trimmed mirror-ICP (the surface is reflected and rigidly matched back onto itself, ignoring the worst-matching 20 % so one-sided damage or extra structures do not bias it). The specimen counts as symmetric when at least 90 % of the reflected surface lands within 3 % of its RMS radius (at least 2 voxels), so the decision does not depend on scan resolution. If it is symmetric, points are placed on one half and mirrored to the other (for volumes the mirrored half is then elastically registered onto the real one), giving up to twice the requested count; otherwise the requested number of points is placed over the whole surface. The mode used and the plane are saved with the landmarks. Points are then snapped to the surface.",
                 "badParameters": [
                   "Too few points for the shape's detail: small features get no points.",
                   "Far more points than the surface resolution supports: neighbouring points become nearly redundant and transfers become slower."
@@ -7140,7 +7140,7 @@
                   "name": "min_island_volume_percent",
                   "type": "number",
                   "default": 1.0,
-                  "description": "Minimum island size as a percentage of total foreground voxels; clamped to 0.1–30.0."
+                  "description": "Minimum island size as a percentage of total foreground voxels; clamped to 0.01–30.0."
                 }
               ],
               "algorithm": {
@@ -7156,7 +7156,7 @@
                   },
                   {
                     "equation": "\\mathrm{keep} = \\arg\\max_C |C|\\ \\mathrm{or}\\ \\{ C : |C| \\ge p\\% \\cdot |F| \\}",
-                    "caption": "C: connected component; |C|: component size; F: foreground; p = min_island_volume_percent (default 1.0, clamped to 0.1–30) in volume-threshold mode."
+                    "caption": "C: connected component; |C|: component size; F: foreground; p = min_island_volume_percent (default 1.0, clamped to 0.01–30) in volume-threshold mode."
                   },
                   {
                     "equation": "v_{\\mathrm{removed}} \\leftarrow b",
@@ -7261,7 +7261,7 @@
                   "name": "min_island_volume_percent",
                   "type": "number",
                   "default": 1.0,
-                  "description": "Minimum retained island volume as a percentage of foreground; clamped to 0.1–30.0."
+                  "description": "Minimum retained island volume as a percentage of foreground; clamped to 0.01–30.0."
                 },
                 {
                   "name": "flagFilter",
@@ -7285,6 +7285,142 @@
                 "cleanup-mesh"
               ],
               "video": null
+            },
+            {
+              "id": "registered-batch-cleanup",
+              "title": "Batch cleanup mesh: registered scans (beta)",
+              "keywords": [
+                "batch",
+                "mesh cleanup",
+                "elastic",
+                "registered",
+                "reference seed",
+                "grey level split",
+                "isolate",
+                "inserted masked edit"
+              ],
+              "source": {
+                "file": "registeredCleanup.py",
+                "symbol": "RegisteredCleanupApplyView",
+                "hash": "7ecaad4db36aa6508de73d4035e357653443d7a2ea560bb8f03e0644a2f08380",
+                "lastChecked": "2026-11-26T23:56:42+00:00"
+              },
+              "summary": "When the scans are elastically registered, Batch cleanup mesh keeps in every scan the anatomy the reference keeps. The reference's current edit, thresholded at its own threshold, is mapped into each scan's edit before the elastic through the inverse elastic transform and used only as a seed. The scan's own bone is split into objects by the Clean mesh grey-level hierarchy (darker joints separate first); objects with at least half of their voxels under the seed are kept. The split is searched for each scan, because scans differ: it goes from coarse to fine (min piece ladder 10% down to any size, plus the reference's saved size) and stops at the coarsest level whose agreement with the seed is within 1% of the best. The blur starts at the reference's saved Clean mesh blur; a few other blurs are tried only when that split fails the quality checks. No settings are asked for. The kept objects, grown by a margin that never enters removed objects, become the mask of the existing isolate-and-insert paradigm: the cleaned edit is inserted before the elastic edit, the mask is carried onto the elastic edit with the forward elastic transform, and the elastic volumes are backed up and cleaned the same way. It runs in one click under the main progress bar: scans whose split fails a quality check (seed recall, volume ratio, mixed pieces) are left unchanged and named in the summary, so they can be checked and cleaned by hand.",
+              "considerations": {
+                "why": "After elastic registration the reference defines which anatomy the cohort should contain (for example a skull without vertebrae). This removes everything else in every scan without letting a registration error decide where a cut goes: cuts follow each scan's own grey values.",
+                "useWhen": [
+                  "All scans are elastically registered to the current reference and some carry extra anatomy the reference does not have.",
+                  "The reference was cleaned (before or after registration) to the anatomy of interest."
+                ],
+                "skipWhen": [
+                  "The reference itself still contains the extra anatomy (nothing would be removed).",
+                  "The structures to separate are fused with no darker joint between them; they cannot be split and are flagged.",
+                  "A subject has edits after its elastic edit or already has an inserted masked edit; it is skipped (delete those first)."
+                ],
+                "downstream": [
+                  {
+                    "step": "Atlas",
+                    "entryId": "create-atlas",
+                    "effect": "caution",
+                    "note": "an existing atlas was averaged from the uncleaned elastic edits and is not rebuilt automatically."
+                  },
+                  {
+                    "step": "Registration heatmaps",
+                    "entryId": "prepare-heatmap-reference-mesh",
+                    "effect": "caution",
+                    "note": "press Recalculate after applying."
+                  }
+                ],
+                "howItWorks": "Seed: reference blurred > threshold, warped with [elastic_inv.mat inverted,] elastic_inv (nearest neighbour). Pieces: Clean mesh islands split by build_grey_hierarchy; a min piece size p glues smaller pieces to their neighbours (leaves). Vote: keep a leaf when seed voxels / leaf voxels >= 0.5. Adaptive split: agreement A(p) = sum over leaves of max(seed, non-seed voxels); the coarsest p with A(p) >= max A - tolerance x seeded bone is used (ladder 10% .. 0 plus the reference's saved min piece size). Blur search per scan: the reference's saved blur first; if its split fails QC (seed recall < 90%, kept/seed volume outside 0.75-1.33, mixed leaves > 1%), up to 3 nearest blurs of 0/0.5/1/1.5/2/3 are tried and the fewest flags, then highest agreement share, wins. Still-mixed leaves trigger one rebuild with 3x finer grey levels at the winning blur and are flagged. Apply: isolate (zero outside kept + margin; the API also accepts remove = zero removed + margin), inserted as _edit_E_masked before the elastic (moved to E+1), mask carried with [elastic_fwd, elastic_fwd.mat] onto the elastic edit, which is backed up (.nii.backup.gz) and cleaned. Registration metrics (Dice, NCC, surface distance, intensity error) are recomputed on the cleaned elastic edit at its threshold; the registration's values are kept and restored when the masked edit is deleted.",
+                "badParameters": [
+                  "Scripted overrides of tolerance 0% (lets the split cut thin parts of the main anatomy off and judge them on their own) or margin 0 (clips the darker rim of the bone and shrinks its surface slightly)."
+                ],
+                "goodParameters": [
+                  "None to set: each scan's blur and min piece size are searched, starting from the reference's saved Clean mesh values; tolerance 1% and margin 2 voxels are fixed."
+                ],
+                "tuning": [
+                  "Explore the outputs after the run; scans named as left unchanged need a look (single-scan Clean mesh).",
+                  "Improving the reference's own Clean mesh settings changes where every scan's search starts.",
+                  "A scan cleaned wrongly is restored by deleting its inserted masked edit."
+                ],
+                "testing": [
+                  "Check flagged subjects first, then the before/after elastic metrics in the results: subjects whose metrics stay poor after the cleanup are candidates for a redo of the elastic registration (which then registers the cleaned edit)."
+                ]
+              },
+              "options": [
+                {
+                  "name": "directory",
+                  "type": "string",
+                  "default": null,
+                  "description": "Project root."
+                },
+                {
+                  "name": "subjects",
+                  "type": "string[]",
+                  "default": null,
+                  "description": "Optional: limit the run to these scans (default: every main scan of the cohort, after the flag filter)."
+                },
+                {
+                  "name": "mode",
+                  "type": "string",
+                  "default": "isolate",
+                  "description": "Always isolate from the dialog: keeps only the kept anatomy (+ margin) in both edits, like the existing isolate. The API also accepts remove (zero only the removed objects + margin), which leaves the same mesh but keeps sub-threshold greys."
+                },
+                {
+                  "name": "gaussian_blur",
+                  "type": "number",
+                  "default": null,
+                  "description": "Optional (scripts): pin one blur for every scan and skip the blur search. By default each scan searches from the reference's saved Clean mesh blur."
+                },
+                {
+                  "name": "tolerance_percent",
+                  "type": "number",
+                  "default": 1.0,
+                  "description": "A finer split is used only when it improves agreement with the seed by more than this share of the seeded bone. Internal; not shown in the dialog."
+                },
+                {
+                  "name": "margin_voxels",
+                  "type": "integer",
+                  "default": 2,
+                  "description": "Growth of the kept (isolate) or removed (remove) set, never into the other set. Internal; not shown in the dialog."
+                },
+                {
+                  "name": "flagFilter",
+                  "type": "string",
+                  "default": "off",
+                  "description": "Plan only: the batch flag filter."
+                },
+                {
+                  "name": "skip_flagged",
+                  "type": "boolean",
+                  "default": true,
+                  "description": "Leave scans whose split fails a quality check unchanged (named in the summary)."
+                }
+              ],
+              "algorithm": {
+                "math": [
+                  {
+                    "equation": "S = T_{\\mathrm{inv}}\\big(G_{\\sigma}(R) > \\theta_R\\big)",
+                    "caption": "S: seed on the subject's edit before elastic; R: reference's current edit; G_σ: Clean mesh blur; θ_R: reference threshold; T_inv: inverse elastic transform (elastic_inv.mat inverted, then elastic_inv), nearest neighbour."
+                  },
+                  {
+                    "equation": "f_\\ell = |\\ell \\cap S| \\,/\\, |\\ell|, \\qquad \\mathrm{keep}(\\ell) \\iff f_\\ell \\ge \\tfrac{1}{2}",
+                    "caption": "ℓ: a leaf of the grey-level hierarchy at min piece size p (basins smaller than p% of the bone glued to their neighbour); kept when at least half of its voxels lie under the seed."
+                  },
+                  {
+                    "equation": "A(p) = \\sum_\\ell \\max\\big(|\\ell \\cap S|,\\, |\\ell \\setminus S|\\big), \\qquad p^{*} = \\max\\{\\, p : A(p) \\ge \\max_q A(q) - \\tau\\,|S \\cap B| \\,\\}",
+                    "caption": "A: agreement of the majority vote with the seed; p*: coarsest min piece size on the ladder (10% down to any size, plus the reference's saved size) within tolerance τ of the best; B: the subject's thresholded bone. Searched per scan; the blur starts at the reference's and changes only when QC fails."
+                  },
+                  {
+                    "equation": "K' = K \\cup \\big(\\delta^{m}(K) \\setminus D\\big), \\qquad I' = I \\cdot \\mathbf{1}[K'] \\quad\\text{or}\\quad I' = I \\cdot \\mathbf{1}[\\neg D']",
+                    "caption": "K, D: kept and removed bone; δ^m: m-voxel dilation never entering the other set; isolate keeps K', remove zeroes D' (D grown the same way). Inserted before the elastic edit."
+                  },
+                  {
+                    "equation": "K'_E = T_{\\mathrm{fwd}}(K'), \\qquad I_E' = I_E \\cdot \\mathbf{1}[K'_E]",
+                    "caption": "The same mask carried onto the elastic edit with the forward elastic transform (elastic_fwd, then elastic_fwd.mat), nearest neighbour; I_E is backed up first so deleting the masked edit restores it."
+                  }
+                ]
+              }
             },
             {
               "id": "batch-weld-mesh",
@@ -7731,6 +7867,7 @@
               "title": "Align Thresholds",
               "keywords": [
                 "threshold",
+                "calibrated to reference",
                 "align thresholds",
                 "Otsu",
                 "Li",
@@ -7745,7 +7882,7 @@
                 "hash": "5fe14123b8221475de9decbd53a35004839f33980b50f584a42ff2d45ce620f8",
                 "lastChecked": "2026-08-05T22:11:36+00:00"
               },
-              "summary": "Align Thresholds computes and writes new segmentation thresholds into scan metadata without modifying voxel data. Supports copying a reference threshold, histogram-peak matching, percentile matching, and per-scan automatic methods (Otsu, Li, Kapur entropy). Can target all eligible voxel scans or only the selected scan, excluding preserved meshes, faulty scans, elastic registrations, and optionally the reference itself. Useful for harmonizing mesh extraction thresholds across a cohort before cleanup or registration.",
+              "summary": "Align Thresholds computes and writes new segmentation thresholds into scan metadata without modifying voxel data. Supports calibration to the reference (same position on the specimen's edges), copying a reference threshold, histogram-peak matching (API only), percentile matching, and per-scan automatic methods (Otsu, Li, Kapur entropy). Can target all eligible voxel scans or only the selected scan, excluding preserved meshes, faulty scans, elastic registrations, and optionally the reference itself. Useful for harmonizing mesh extraction thresholds across a cohort before cleanup or registration.",
               "considerations": {
                 "why": "Gives every scan a threshold chosen by the same rule, so the specimen surface (and everything built on it) is defined consistently across the cohort. The voxel data does not change.",
                 "useWhen": [
@@ -7762,14 +7899,16 @@
                     "note": "all of them read the threshold, so consistent thresholds give comparable surfaces."
                   }
                 ],
-                "howItWorks": "Same Threshold copies the reference value. Histogram Matching shifts the reference threshold by the difference between the scans' histogram peaks. Percentile Matching finds the threshold's rank in the reference and uses the same rank in each scan. Otsu, Li and Kapur choose a threshold from each scan's own histogram, without the reference.",
+                "howItWorks": "Calibrated to Reference measures where the reference threshold sits on the specimen's edges: at each surface voxel, the fraction of the local step from the background level to the specimen level (median over the surface). In each scan it finds the threshold with the same edge position, searching around the reference threshold's position in the scan's own intensity range (1st to 99.9th percentile). The edge position does not change with brightness or contrast (scanner, export, Background Offset), resampling padding or the amount of anatomy in the field of view, and on a blurred edge the same fraction keeps the same physical boundary whatever the specimen's density. Same Threshold copies the reference value. Histogram Matching shifts the reference threshold by the difference between the scans' histogram peaks. Percentile Matching finds the threshold's rank in the reference and uses the same rank in each scan. Otsu, Li and Kapur choose a threshold from each scan's own histogram, without the reference.",
                 "badParameters": [
                   "Same Threshold on scans whose backgrounds or intensity scales differ (no Background Offset Correction or normalization): the surface lands at different tissue in each scan.",
-                  "Percentile Matching on scans cropped very differently or with very different specimen sizes: the same rank then means different tissue.",
-                  "Automatic methods (Otsu, Li, Kapur) on scans with several tissues of similar size: they may split between the wrong pair of tissues."
+                  "Percentile Matching on scans cropped very differently, with very different specimen sizes, or with more or less bone (mutants): the same rank keeps the same share of voxels above the threshold, so it pushes every scan towards the reference's bone volume and can hide real differences.",
+                  "Automatic methods (Otsu, Li, Kapur) on scans with several tissues of similar size: they may split between the wrong pair of tissues.",
+                  "Calibrated to Reference when the thresholds are meant to keep one grey value (e.g. comparing mineralisation): it follows each specimen's own edge contrast, so a less dense specimen gets a lower threshold and the same boundary."
                 ],
                 "goodParameters": [
-                  "Same Threshold after Background Offset Correction and Intensity Normalization, when scans are on a common scale.",
+                  "Calibrated to Reference for freshly extracted scans with a hand-set reference (the usual case after Li fails on some scans), and for cohorts from different scanners, exports or contrast settings. Weakest where the correct thresholds do not sit at a consistent edge position (soft-tissue embryos, MRI). It follows each specimen's own edge contrast, so use Same Threshold on a common intensity scale when the grey value itself must be compared (e.g. mineral density).",
+                  "Same Threshold after Background Offset Correction and Intensity Normalization, when scans are on a common scale, or when the grey value itself is the quantity compared.",
                   "Histogram Matching when scans differ mainly by a brightness shift.",
                   "Otsu or Li as a starting point when there is no trustworthy reference threshold."
                 ],
@@ -7779,7 +7918,8 @@
                   "If it fits, run the batch; otherwise try another method."
                 ],
                 "testing": [
-                  "Open the grid and a few meshes: the same structures should be present at similar thickness in every subject."
+                  "Open the grid and a few meshes: the same structures should be present at similar thickness in every subject.",
+                  "For Calibrated to Reference, threshold_calibration in each scan's metadata records the rule (edge_position, or percentile when no edge position matched), the reference and scan edge positions, and phi_slope; a small phi_slope means a poorly determined threshold worth checking by eye."
                 ]
               },
               "options": [
@@ -7793,13 +7933,13 @@
                   "name": "reference",
                   "type": "string|null",
                   "default": null,
-                  "description": "Reference scan name; required for same-threshold, histogram-matching, and percentile-matching methods."
+                  "description": "Reference scan name; required for reference-calibrated, same-threshold, histogram-matching, and percentile-matching methods."
                 },
                 {
                   "name": "method",
                   "type": "string",
                   "default": "same-threshold",
-                  "description": "Threshold strategy: same-threshold, histogram-matching, percentile-matching, otsus-method, li-method, or kapur-entropy."
+                  "description": "Threshold strategy: reference-calibrated, same-threshold, histogram-matching, percentile-matching, otsus-method, li-method, or kapur-entropy."
                 },
                 {
                   "name": "onlyCurrentScan",
@@ -7821,8 +7961,12 @@
                 }
               ],
               "algorithm": {
-                "text": "Load eligible voxel target scans (in batch mode, skip linked children) and, for reference-based methods, Gaussian-smooth the reference volume and derive reference threshold, foreground volume, and variance. For each target scan, compute a threshold by method: copy reference value, shift reference threshold by histogram peak difference, match reference percentile rank, or run Otsu/Li/Kapur on smoothed scan data. Clamp below the scan minimum when needed, persist threshold to metadata JSON, and emit progress updates.",
+                "text": "Load eligible voxel target scans (in batch mode, skip linked children) and, for reference-based methods, Gaussian-smooth the reference volume and derive reference threshold, foreground volume, and variance. For each target scan, compute a threshold by method: reference-calibrated (on unblurred voxels subsampled to at most 12M and blurred with sigma 1: local levels Lmin/Lmax = 5-voxel minimum/maximum filters; edge position phi(t) = median over the mask boundary of (t - Lmin)/(Lmax - Lmin); a pile on the minimum (padding, clipped or zeroed background) is left out of masks and of the intensity range; phi_ref = phi(T_ref) and its range position r_ref between the 1st and 99.9th percentiles; in each scan, the crossing phi(t) = phi_ref nearest the same range position, preferring rising crossings, refined by bisection, searched over the whole range when none is near and the seed itself when none exists; provenance in threshold_calibration), copy reference value, shift reference threshold by histogram peak difference, match reference percentile rank, or run Otsu/Li/Kapur on smoothed scan data. Clamp below the scan minimum when needed, persist threshold to metadata JSON, and emit progress updates.",
                 "math": [
+                  {
+                    "equation": "T_{\\mathrm{scan}}:\\ \\operatorname{median}_{v \\in \\partial M(T)} \\frac{T - L_{\\min}(v)}{L_{\\max}(v) - L_{\\min}(v)} = \\operatorname{median}_{v \\in \\partial M_{\\mathrm{ref}}(T_{\\mathrm{ref}})} \\frac{T_{\\mathrm{ref}} - L_{\\min}(v)}{L_{\\max}(v) - L_{\\min}(v)}",
+                    "caption": "reference-calibrated: same edge position as the reference threshold; dM(T): boundary voxels of the mask above T; L_min, L_max: local minimum / maximum of the blurred volume (local background and specimen levels)."
+                  },
                   {
                     "equation": "T_{\\mathrm{scan}} = T_{\\mathrm{ref}}",
                     "caption": "same-threshold: copy the reference threshold onto each target scan."
@@ -7840,7 +7984,7 @@
                     "caption": "Kapur: choose T maximizing background + foreground Shannon entropy."
                   }
                 ],
-                "diagram": "flowchart TD\n  A[\"Select method\"] --> B{\"Needs reference?\"}\n  B -->|\"yes\"| C[\"Load reference + threshold\"]\n  B -->|\"no\"| D[\"Per-scan analysis only\"]\n  C --> E[\"For each target scan\"]\n  D --> E\n  E --> F{\"method\"}\n  F -->|\"same-threshold\"| G[\"Copy reference threshold\"]\n  F -->|\"histogram-matching\"| H[\"Shift by peak difference\"]\n  F -->|\"percentile-matching\"| I[\"Match percentile rank\"]\n  F -->|\"otsus/li/kapur\"| J[\"Auto-threshold scan\"]\n  G --> K[\"Write metadata threshold\"]\n  H --> K\n  I --> K\n  J --> K"
+                "diagram": "flowchart TD\n  A[\"Select method\"] --> B{\"Needs reference?\"}\n  B -->|\"yes\"| C[\"Load reference + threshold\"]\n  B -->|\"no\"| D[\"Per-scan analysis only\"]\n  C --> E[\"For each target scan\"]\n  D --> E\n  E --> F{\"method\"}\n  F -->|\"reference-calibrated\"| R[\"Match reference edge position\"]\n  R --> K\n  F -->|\"same-threshold\"| G[\"Copy reference threshold\"]\n  F -->|\"histogram-matching\"| H[\"Shift by peak difference\"]\n  F -->|\"percentile-matching\"| I[\"Match percentile rank\"]\n  F -->|\"otsus/li/kapur\"| J[\"Auto-threshold scan\"]\n  G --> K[\"Write metadata threshold\"]\n  H --> K\n  I --> K\n  J --> K"
               },
               "related": [
                 "save-threshold-values",
@@ -11552,7 +11696,7 @@
                   "name": "min_island_volume_percent",
                   "type": "number",
                   "default": "1.0",
-                  "description": "Minimum component area as percent of total surface area (clipped to 0.1–30)."
+                  "description": "Minimum component area as percent of total surface area (clipped to 0.01–30)."
                 }
               ],
               "algorithm": {
@@ -11560,7 +11704,7 @@
                 "math": [
                   {
                     "equation": "a_{\\min} = (p/100)\\, \\sum_i a_i",
-                    "caption": "a_min: area cutoff; p = min_island_volume_percent (default 1.0, clamped to 0.1–30); a_i: component surface areas; smaller islands are removed. The /100 converts percent to a fraction."
+                    "caption": "a_min: area cutoff; p = min_island_volume_percent (default 1.0, clamped to 0.01–30); a_i: component surface areas; smaller islands are removed. The /100 converts percent to a fraction."
                   }
                 ],
                 "diagram": ""
@@ -12907,8 +13051,8 @@
               "source": {
                 "file": "views.py",
                 "symbol": "ElasticRegistrationView",
-                "hash": "7b26ad0048a4111a3950d4ab00f43d41c8f8af3976d1aec47bf29e0e0cbad19b",
-                "lastChecked": "2026-09-23T20:01:28+00:00"
+                "hash": "759f7ea3a4eb5fc645c863c395e4663d33f0490ec3789a29bc2f87f398733e6d",
+                "lastChecked": "2026-11-26T19:52:33+00:00"
               },
               "summary": "Voxel half of Aurora’s Elastic registration UI (POST /elastic-registration/). After rigid alignment has placed subjects on the reference grid, this endpoint runs ANTs SyNOnly non-linear registration so each moving NIfTI deforms onto the reference intensity/geometry. Unlike mesh NR-ICP, it stores forward/inverse deformation fields and reports Dice, NCC, and intensity error in addition to the shared surface score.\n\nUse this for volumetric CT/MRI subjects. Preserved PLY subjects are excluded here and handled by MeshElasticRegistrationView. Mixed projects expose both tools under the same Elastic registration menu.",
               "considerations": {
@@ -12946,13 +13090,16 @@
                   "Mean squares or Demons on scans that were not background-corrected and intensity-normalized: they assume the same tissue has the same value.",
                   "Very flexible settings (high gradient step, low smoothing) on noisy data: the deformation follows noise and folds locally.",
                   "Masks that cut the structure: registration has no information there and the field is extrapolated.",
-                  "Skipping Background Offset Correction when scans contain dark outliers: the min–max rescaling then gives each image a different low end."
+                  "Skipping Background Offset Correction when scans contain dark outliers: the min–max rescaling then gives each image a different low end.",
+                  "Mattes chosen only because the scans come from different scanners of the same modality: CC handles calibration and brightness differences locally and better.",
+                  "No total variance (total σ = 0) with large update variance on very different shapes: the accumulated field can fold (0.3–1.1 % of voxels in our validation); the CC levels now use total σ 0.25 for this reason."
                 ],
                 "goodParameters": [
-                  "CC (neighbourhood cross-correlation) for most CT, micro-CT and single-modality MRI; it ignores local brightness and contrast differences.",
-                  "Mattes when contrast differs between subjects (different scanners or staining).",
-                  "Demons or Mean squares only after Background Offset Correction and Intensity Normalization, when they can be fast and precise.",
-                  "A middle guided preset first; move up for accuracy only if the metrics and the heatmap show it is needed."
+                  "CC (neighbourhood cross-correlation) is the guided default for same-modality scans of any kind (CT, micro-CT, MRI, light-sheet): it normalizes every small window, so it ignores bias fields, contrast drift and noise. Assumes intensities are linearly related locally; slower than Demons.",
+                  "Mattes mutual information when the same tissue looks different between scans (another modality, stain or contrast agent, or inverted brightness). Assumes one intensity relationship of any shape over the whole image; less precise locally than CC and hurt by bias fields. Two scanners of the same modality that only differ in calibration are a CC case.",
+                  "Demons (or Mean squares) only when intensities are identical voxel for voxel (same scanner, protocol and calibration, or after Background Offset Correction and Intensity Normalization) and speed matters more than accuracy. Otherwise it underperforms and folds; check the Folding value.",
+                  "Judge the shape difference left after rigid alignment: small → level 3 (Normal) with affine initialization; moderate → also double pass; large (developmental stages, mutants, distorted specimens) → level 4 with affine and double pass. The guided questions set these toggles for you.",
+                  "With an NVIDIA GPU (beta), GPU FireANTs SyN with the matching similarity (CC / MI / MSE) from an affine start matched or beat the ANTs double pass in a single pass in our validation, 2–7x faster and without folding."
                 ],
                 "tuning": [
                   "Run one representative subject with a middle preset of the metric that suits your data.",
@@ -12963,7 +13110,8 @@
                 "testing": [
                   "Sort subjects by Dice and surface score and inspect the lowest ones.",
                   "Overlay the warped subject on the reference: edges should coincide with no visible tearing or folding.",
-                  "Check that transferred landmarks land on the same anatomy across very different subjects."
+                  "Check that transferred landmarks land on the same anatomy across very different subjects.",
+                  "Check Folding in the elastic summary (share of voxels where the forward warp has det J ≤ 0): 0.05 % or less is a few isolated voxels; above that, use a lower level, CC instead of Demons, or a smoother setting."
                 ]
               },
               "options": [
@@ -13032,6 +13180,12 @@
                   "type": "object",
                   "default": "see normalize_elastic_custom_options",
                   "description": "Custom SyN knobs: reg_iterations, syn_metric (CC|mattes|demons|meansquares), syn_sampling, grad_step, flow_sigma, total_sigma, singleprecision."
+                },
+                {
+                  "name": "method + guided decision tree (UI)",
+                  "type": "branching decision tree",
+                  "default": "ANTs SyN, CC, Normal, affine on",
+                  "description": "Pick the method first: ANTs SyN (CPU, reference standard), GPU FireANTs SyN (recommended when GET /gpu-elastic-status/ finds a CUDA GPU; not offered on the CPU) or DINOv3 Elastic (GPU + DINOv3 model). The guided tree then branches: tissue looks different? Yes → MI-type similarity (Mattes / MI / MIND); No → do intensities match voxel for voxel? Yes → are the scans clean? (only then Demons / MSE is possible, and only with Speed priority); No → CC. Next: shape difference after rigid (small / moderate / large); large asks what makes them differ (size → affine handles it; local reshaping → higher level; hard to match by intensity → suggests DINOv3). Last: priority (speed / balanced / accuracy shifts the level −1 / 0 / +1). The recommendation sets the level, Affine initialization, Double Pass (ANTs only; on only for large or accuracy-critical moderate differences, since on similar shapes a second pass gains little and can fold or liquify fine structure) and the GPU engines' similarity, lists its reasons, and can suggest switching engine. FireANTs and DINOv3 have their own 5-level recipes (levels 2–4 validated, 1 and 5 tentative). Every toggle can still be changed. Rules: elasticDecisionTree.js."
                 }
               ],
               "outputs": [
@@ -13054,10 +13208,20 @@
                   "name": "elastic_to / elastic_dice / elastic_ncc / elastic_surface_distance / elastic_error",
                   "type": "JSON fields",
                   "description": "Reference name; Dice; normalized cross-correlation; shared surface-within-τ fraction; intensity MAE in overlap."
+                },
+                {
+                  "name": "elastic_regularity",
+                  "type": "JSON field",
+                  "description": "Regularity of the saved forward warp (composed field for a double pass), every engine: folding_fraction (share of warp-grid voxels with det J ≤ 0), min_jacobian, max_jacobian, sd_log_jacobian (SDlogJ over det J > 0), grid_shape. Shown as Folding in the preview grid; cleared with the other elastic metrics when the elastic edit is deleted."
+                },
+                {
+                  "name": "elastic_settings.syn_parameters / syn_parameters_second",
+                  "type": "JSON fields",
+                  "description": "The SyN parameters of the guided preset that ran (first and, with double pass, second pass), so reports do not depend on the current preset table. Runs from before 2026-11-26 lack them and used the previous CC levels."
                 }
               ],
               "algorithm": {
-                "text": "Goal: non-linearly warp each voxel subject onto the reference volume after rigid alignment has matched grid shape and pose.\n\n0) Load the fixed image (latest reference NIfTI, or build_temporary_mesh_reference_volume when the reference is a preserved mesh). Enumerate voxel movers; exclude reference, faulty scans, linked children, subjects already ending in *_elastic.nii.gz, and apply flagFilter. Movers whose array shape ≠ reference grid fail with 400 — re-run Align to reference first.\n\n1) Per subject prep: optionally downsample if any axis > 512³ for the SyN solve; min_max_normalize to [−1,1]; optional EDT distance-map mode; optional masks (use_mask / prefer_mask / reference_mask_only).\n\n2) Optional affine_initialization → displacement field used as SyN initial transform.\n\n3) ants.registration with type_of_transform SyNOnly using the selected guided preset or elastic_custom_options (metric, iterations, sampling, sigmas, grad_step). Optional double_pass runs a second SyN with refined settings. If multiple .nii.gz transforms are produced, compose them into a single warp field.\n\n4) ants.apply_transforms on the original-resolution moving image (and paired mask with nearestNeighbor). Optional do_dice_adjustment searches thresholds around the current metadata threshold to improve Dice.\n\n5) Metrics & save: Dice on thresholded foreground; surface score with τ=6×voxel_size (same formula as mesh elastic); NCC on the union mask; intensity MAE as elastic_error. Write *_elastic.nii.gz, fwd/inv fields, lossy preview, update elastic_* metadata, stream progress. Batch continues on per-scan errors.",
+                "text": "Goal: non-linearly warp each voxel subject onto the reference volume after rigid alignment has matched grid shape and pose.\n\n0) Load the fixed image (latest reference NIfTI, or build_temporary_mesh_reference_volume when the reference is a preserved mesh). Enumerate voxel movers; exclude reference, faulty scans, linked children, subjects already ending in *_elastic.nii.gz, and apply flagFilter. Movers whose array shape ≠ reference grid fail with 400 — re-run Align to reference first.\n\n1) Per subject prep: optionally downsample if any axis > 512³ for the SyN solve; min_max_normalize to [−1,1]; optional EDT distance-map mode; optional masks (use_mask / prefer_mask / reference_mask_only).\n\n2) Optional affine_initialization → displacement field used as SyN initial transform.\n\n3) ants.registration with type_of_transform SyNOnly using the selected guided preset or elastic_custom_options (metric, iterations, sampling, sigmas, grad_step). Optional double_pass runs a second SyN with refined settings. If multiple .nii.gz transforms are produced, compose them into a single warp field.\n\n4) ants.apply_transforms on the original-resolution moving image (and paired mask with nearestNeighbor). Optional do_dice_adjustment searches thresholds around the current metadata threshold to improve Dice.\n\n5) Metrics & save: Dice on thresholded foreground; surface score with τ=6×voxel_size (same formula as mesh elastic); NCC on the union mask; intensity MAE as elastic_error; forward-warp regularity (folding fraction, min det J, SDlogJ) as elastic_regularity. Write *_elastic.nii.gz, fwd/inv fields, lossy preview, update elastic_* metadata, stream progress. Batch continues on per-scan errors.",
                 "math": [
                   {
                     "equation": "\\mathrm{Dice} = \\frac{2\\,|A \\cap B|}{|A| + |B|}",
@@ -13070,6 +13234,10 @@
                   {
                     "equation": "\\mathrm{NCC} = \\mathrm{corr}(I, J)\\big|_{\\mathrm{union\\ mask}}",
                     "caption": "Normalized cross-correlation of intensities on the union of thresholded reference and registered-subject masks; reported on [−1, 1]."
+                  },
+                  {
+                    "equation": "\\mathrm{folding} = \\frac{1}{N}\\sum_x \\mathbb{I}\\left(\\det\\left(I + \\nabla u(x)\\right) \\le 0\\right)",
+                    "caption": "Share of warp-grid voxels where the forward mapping x → x + u(x) is not locally invertible; u in physical (LPS) mm, derivatives by central differences. SDlogJ = standard deviation of log det J over det J > 0."
                   }
                 ],
                 "diagram": "flowchart TD\n  A[\"POST /elastic-registration/\"] --> B[\"Load fixed volume / temp mesh voxelization\"]\n  B --> C[\"Filter voxel movers; require matching grid shape\"]\n  C --> D[\"For each subject\"]\n  D --> E[\"Optional downsample; normalize; optional EDT / masks\"]\n  E --> F{\"affine_initialization?\"}\n  F -->|\"yes\"| G[\"Affine → displacement init\"]\n  F -->|\"no\"| H[\"SyNOnly registration\"]\n  G --> H\n  H --> I{\"double_pass?\"}\n  I -->|\"yes\"| J[\"Second SyN refine\"]\n  I -->|\"no\"| K[\"Compose warp fields if needed\"]\n  J --> K\n  K --> L[\"apply_transforms at full resolution\"]\n  L --> M{\"do_dice_adjustment?\"}\n  M -->|\"yes\"| N[\"Threshold search for Dice\"]\n  M -->|\"no\"| O[\"Dice, surface, NCC, MAE metrics\"]\n  N --> O\n  O --> P[\"Save _elastic.nii.gz + fwd/inv fields + metadata\"]\n  P --> D\n  D --> Q[\"200 batch complete\"]"

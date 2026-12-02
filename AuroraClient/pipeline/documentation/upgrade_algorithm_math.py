@@ -136,7 +136,7 @@ MATH_BY_ID: Dict[str, Optional[Math]] = {
         ),
         eq(
             r"\mathrm{keep} = \arg\max_C |C|\ \mathrm{or}\ \{ C : |C| \ge p\% \cdot |F| \}",
-            r"C: connected component; |C|: component size; F: foreground; p = min_island_volume_percent (default 1.0, clamped to 0.1–30) in volume-threshold mode.",
+            r"C: connected component; |C|: component size; F: foreground; p = min_island_volume_percent (default 1.0, clamped to 0.01–30) in volume-threshold mode.",
         ),
         eq(
             r"v_{\mathrm{removed}} \leftarrow b",
@@ -268,6 +268,28 @@ MATH_BY_ID: Dict[str, Optional[Math]] = {
             r"When the current edit is immediately before elastic: insert I' before elastic, warp M through elastic_fwd onto the elastic edit, backup I_E, then apply the same mask-out/isolate.",
         ),
     ],
+    "registered-batch-cleanup": [
+        eq(
+            r"S = T_{\mathrm{inv}}\big(G_{\sigma}(R) > \theta_R\big)",
+            r"S: seed on the subject's edit before elastic; R: reference's current edit; G_σ: Clean mesh blur; θ_R: reference threshold; T_inv: inverse elastic transform (elastic_inv.mat inverted, then elastic_inv), nearest neighbour.",
+        ),
+        eq(
+            r"f_\ell = |\ell \cap S| \,/\, |\ell|, \qquad \mathrm{keep}(\ell) \iff f_\ell \ge \tfrac{1}{2}",
+            r"ℓ: a leaf of the grey-level hierarchy at min piece size p (basins smaller than p% of the bone glued to their neighbour); kept when at least half of its voxels lie under the seed.",
+        ),
+        eq(
+            r"A(p) = \sum_\ell \max\big(|\ell \cap S|,\, |\ell \setminus S|\big), \qquad p^{*} = \max\{\, p : A(p) \ge \max_q A(q) - \tau\,|S \cap B| \,\}",
+            r"A: agreement of the majority vote with the seed; p*: coarsest min piece size on the ladder (10% down to any size, plus the reference's saved size) within tolerance τ of the best; B: the subject's thresholded bone. Searched per scan; the blur starts at the reference's and changes only when QC fails.",
+        ),
+        eq(
+            r"K' = K \cup \big(\delta^{m}(K) \setminus D\big), \qquad I' = I \cdot \mathbf{1}[K'] \quad\text{or}\quad I' = I \cdot \mathbf{1}[\neg D']",
+            r"K, D: kept and removed bone; δ^m: m-voxel dilation never entering the other set; isolate keeps K', remove zeroes D' (D grown the same way). Inserted before the elastic edit.",
+        ),
+        eq(
+            r"K'_E = T_{\mathrm{fwd}}(K'), \qquad I_E' = I_E \cdot \mathbf{1}[K'_E]",
+            r"The same mask carried onto the elastic edit with the forward elastic transform (elastic_fwd, then elastic_fwd.mat), nearest neighbour; I_E is backed up first so deleting the masked edit restores it.",
+        ),
+    ],
     "batch-mask-out-scans": [
         eq(
             r"C = \mathrm{dilate}(M = \ell,\, d)",
@@ -369,7 +391,7 @@ MATH_BY_ID: Dict[str, Optional[Math]] = {
     "apply-mesh-cleanup": [
         eq(
             r"a_{\min} = (p/100)\, \sum_i a_i",
-            r"a_min: area cutoff; p = min_island_volume_percent (default 1.0, clamped to 0.1–30); a_i: component surface areas; smaller islands are removed. The /100 converts percent to a fraction.",
+            r"a_min: area cutoff; p = min_island_volume_percent (default 1.0, clamped to 0.01–30); a_i: component surface areas; smaller islands are removed. The /100 converts percent to a fraction.",
         ),
     ],
     "apply-mesh-snap-to-mesh": [

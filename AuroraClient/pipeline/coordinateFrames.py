@@ -161,6 +161,58 @@ def is_voxel_based_metadata(metadata):
     return not is_preserved_mesh_metadata(metadata)
 
 
+# ---------------------------------------------------------------------------
+# Landmark export frame
+#
+# Aurora keeps two coordinate orders internally:
+#   • Voxel subjects (image stacks, DICOM, NIfTI, MINC and voxelized meshes) store their
+#     volume as (Z, Y, X) arrays (see swap_voxel_volume_xz), and their *_landmarks.json
+#     positions are millimetres in that same array order: [axis0, axis1, axis2] * spacing.
+#     Snap-to-mesh, landmark distances and every landmark tool read them that way.
+#   • Preserved meshes, the viewer, mixed mesh/voxel projects and voxelization use
+#     (X, Y, Z). Preserved-mesh landmarks are stored in the mesh's own (X, Y, Z) frame.
+#
+# Files leaving Aurora all use (X, Y, Z): Download Mesh writes voxel meshes with axes 0
+# and 2 swapped (PhysicallyAccurateMeshView), so landmark exports of voxel subjects swap
+# axes 0 and 2 as well, and landmark files uploaded to a voxel subject are swapped back
+# (landmarkFileFrameToStorage in landmarkExportFrame.js, used by QuickMeshCanvas). An
+# exported mesh and its exported landmarks therefore overlay exactly in R, MeshLab,
+# etc.; re-importing them lines up; and in mixed projects every subject's export is in
+# one frame (no mirrored shapes, which Procrustes superimposition cannot undo). Files on
+# disk are never changed.
+#
+# The swap is a permutation, so it changes no distance, centroid size or shape; it only
+# sets the handedness to match the exported mesh. The frontend twin of these helpers is
+# ui_src/components/aurora/landmarkExportFrame.js; keep the two in step.
+# ---------------------------------------------------------------------------
+
+def landmark_export_swaps_xz(metadata):
+    """True when this subject's stored landmarks must swap axes 0↔2 to reach (X, Y, Z)."""
+    return is_voxel_based_metadata(metadata if isinstance(metadata, dict) else {})
+
+
+def swap_landmark_position_xz(position):
+    """[a, b, c, ...] -> [c, b, a, ...]; extra entries are kept, non-points returned as is."""
+    if not isinstance(position, (list, tuple)) or len(position) < 3:
+        return position
+    return [position[2], position[1], position[0]] + list(position[3:])
+
+
+def landmark_positions_to_export_frame(landmarks_dict, metadata):
+    """
+    Map a {name: [x, y, z]} landmark dict from storage order to the export frame.
+
+    Voxel subjects get axes 0 and 2 swapped ((Z, Y, X) storage -> (X, Y, Z)); preserved
+    meshes are already in (X, Y, Z) and come back unchanged. Returns a new dict; entries
+    that are not [x, y, z] are copied unchanged.
+    """
+    if not isinstance(landmarks_dict, dict):
+        return landmarks_dict
+    if not landmark_export_swaps_xz(metadata):
+        return dict(landmarks_dict)
+    return {name: swap_landmark_position_xz(coord) for name, coord in landmarks_dict.items()}
+
+
 def load_extracted_scan_metadata(directory, scan_name):
     json_path = os.path.join(directory, "extracted", scan_name, f"{scan_name}.json")
     with open(json_path, "r") as jf:

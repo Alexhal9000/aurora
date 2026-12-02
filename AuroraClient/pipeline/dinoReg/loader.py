@@ -68,7 +68,111 @@ def dino_reg_precision(device) -> str:
 
     # float16 autocast is only used on CUDA, where it is fast and well supported.
     # MPS and CPU run float32: fewer unsupported-op surprises, same as the model.
-    return "float16 autocast" if torch.device(device).type == "cuda" else "float32"
+    kind = torch.device(device).type
+    if kind == "cuda":
+        return "float16 autocast"
+    if kind == "mps":
+        # Read into Methods by reportVariables.formatRigidComputeClause:
+        # "computed on the Apple GPU (MPS) in float32 (exact attention in query blocks)".
+        return "float32 (exact attention in query blocks)"
+    return "float32"
+
+
+# --- Query-chunked attention for the Apple GPU (MPS) -------------------------
+# PyTorch's MPS scaled_dot_product_attention has no memory-efficient kernel:
+# it builds the whole (batch x 16 heads x N x N) float32 score matrix of every
+# layer at once, N = number of tokens. For pass-2 DINO-Reg grids that is
+#   112x96 -> N = 10,757 -> 7.4 GB per slice per layer (plus the softmax copy)
+#    80x70 -> N =  5,605 -> 2.0 GB
+# which a 16 GB Mac (unified memory, shared with the engine's volumes) cannot
+# hold, while CUDA's flash / memory-efficient kernels never materialise it.
+# Seen 2026-11-12: every pass-2 grid ran out of memory on a 16 GB Mac.
+#
+# The fix computes attention in blocks of query rows. Softmax normalises each
+# query row over all keys independently, so
+#     softmax(Q K^T * s) V  ==  concat_i softmax(Q_i K^T * s) V
+# exactly (all keys and values are used for every block; nothing is
+# approximated). Only floating-point summation order inside the matmul kernels
+# can differ from a single call (float32 rounding level). Peak memory per layer
+# drops from heads*N*N to heads*rows*N floats. Used on MPS only; CUDA and the
+# CPU keep PyTorch's own SDPA kernels, which already stream the computation.
+MPS_ATTENTION_IMPLEMENTATION = "aurora_query_chunked_sdpa"
+# Budget for one block's score matrix (float32). 256 MB keeps the 112x96 grid
+# at ~1 GB peak per layer including the softmax copy and the matmul output.
+ATTENTION_CHUNK_BYTES = 256 * 1024 ** 2
+
+
+def query_chunk_rows(batch, heads, n_keys, element_size, chunk_bytes=None):
+    """Query rows per block so one (batch, heads, rows, n_keys) score block fits
+    ``chunk_bytes`` (default: ATTENTION_CHUNK_BYTES, read at call time)."""
+    if chunk_bytes is None:
+        chunk_bytes = ATTENTION_CHUNK_BYTES
+    per_row = max(1, int(batch) * int(heads) * int(n_keys) * int(element_size))
+    return max(1, int(chunk_bytes) // per_row)
+
+
+def query_chunked_sdpa_attention(
+    module,
+    query,
+    key,
+    value,
+    attention_mask,
+    dropout=0.0,
+    scaling=None,
+    is_causal=None,
+    **kwargs,
+):
+    """Transformers attention function: exact SDPA, computed in query-row blocks.
+
+    Same signature and return value as ``transformers.integrations.
+    sdpa_attention.sdpa_attention_forward`` (query/key/value are (B, H, N, D);
+    returns ((B, N, H, D) output, None)). DINOv3 is a non-causal encoder
+    without an attention mask; a causal module, a mask that cannot be split
+    by query rows, or a short sequence goes through the stock SDPA function.
+    """
+    import torch.nn.functional as F
+    from transformers.integrations.sdpa_attention import sdpa_attention_forward
+
+    b, h, n_q, _d = query.shape
+    n_k = int(key.shape[2])
+    causal = bool(is_causal) if is_causal is not None else bool(getattr(module, "is_causal", False))
+    mask_splittable = attention_mask is None or (
+        attention_mask.dim() == 4 and int(attention_mask.shape[-2]) in (1, n_q)
+    )
+    rows = query_chunk_rows(b, h, n_k, query.element_size())
+    if causal or not mask_splittable or rows >= n_q:
+        return sdpa_attention_forward(
+            module, query, key, value, attention_mask,
+            dropout=dropout, scaling=scaling, is_causal=is_causal, **kwargs,
+        )
+
+    # Output written block by block into one (B, N, H, Dv) buffer: the same
+    # layout sdpa_attention_forward returns, without a concatenated copy.
+    out = query.new_empty((b, n_q, h, int(value.shape[-1])))
+    for s in range(0, n_q, rows):
+        e = min(n_q, s + rows)
+        mask = attention_mask
+        if mask is not None and int(mask.shape[-2]) == n_q:
+            mask = mask[..., s:e, :]
+        block = F.scaled_dot_product_attention(
+            query[:, :, s:e, :],
+            key,
+            value,
+            attn_mask=mask,
+            dropout_p=dropout,
+            scale=scaling,
+            is_causal=False,
+        )
+        out[:, s:e] = block.transpose(1, 2)
+        del block
+    return out, None
+
+
+def _register_query_chunked_attention():
+    """Make ``MPS_ATTENTION_IMPLEMENTATION`` a valid ``attn_implementation`` name."""
+    from transformers import AttentionInterface
+
+    AttentionInterface.register(MPS_ATTENTION_IMPLEMENTATION, query_chunked_sdpa_attention)
 
 
 class _Dinov3PatchEncoder:
@@ -138,11 +242,19 @@ def get_dino_model(checkpoint_path: str | None = None, allow_cpu: bool = False):
             f"Expected config.json and model.safetensors under {weights_dir}."
         ) from ModelMissingError(DINOV3_ID)
 
+    # Apple GPU: exact attention in query-row blocks (see query_chunked_sdpa_attention);
+    # CUDA and the CPU keep the default ("sdpa").
+    load_kwargs = {}
+    if device.type == "mps":
+        _register_query_chunked_attention()
+        load_kwargs["attn_implementation"] = MPS_ATTENTION_IMPLEMENTATION
+
     try:
         backbone = AutoModel.from_pretrained(
             weights_dir,
             local_files_only=True,
             trust_remote_code=False,
+            **load_kwargs,
         )
         patch = int(getattr(backbone.config, "patch_size", PATCH_SIZE))
         if patch != PATCH_SIZE:
@@ -164,7 +276,8 @@ def get_dino_model(checkpoint_path: str | None = None, allow_cpu: bool = False):
 
     _MODEL = model
     _DEVICE = device
-    print(f"DINOv3 {HF_MODEL_ID} loaded from {weights_dir} on {device}")
+    attn = getattr(backbone.config, "_attn_implementation", None) or "sdpa"
+    print(f"DINOv3 {HF_MODEL_ID} loaded from {weights_dir} on {device} (attention: {attn})")
     return _MODEL, _DEVICE
 
 

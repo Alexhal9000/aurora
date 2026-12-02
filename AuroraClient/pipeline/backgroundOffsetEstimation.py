@@ -15,8 +15,17 @@ Method, for one scan with a confirmed segmentation threshold ``T``:
    (at least 2, larger for big volumes so that at most
    ``MAX_SAMPLED_VOXELS`` voxels are analysed). Background statistics
    do not need full resolution and this bounds memory and time.
-2. Specimen mask. ``F = sampled >= T`` on the *unblurred* samples, so the
-   mask agrees exactly with the threshold the user confirmed.
+2. Specimen mask. ``F = blurred >= T``, the confirmed threshold applied to
+   the noise-suppressed samples of step 5 (the blur is computed first).
+   On the raw samples, soft tissue whose level sits only a few noise
+   standard deviations below a bone threshold (young or weakly mineralised
+   bone, e.g. P15 mouse skulls: tissue ~32,850, bone threshold ~33,220, a
+   third of the raw foreground voxels were isolated 1-10 voxel specks)
+   crosses the threshold in scattered single voxels. Those specks then
+   count as specimen, the edge guard of step 6 removes every tissue voxel
+   around them, and only air is left next to the specimen. The blur removes
+   the specks (99.6% of the blurred mask is one component) while keeping the
+   bone, so the mask is the specimen the threshold was chosen for.
 3. Non-data voxels. Constant fill written by resampling or reorientation
    (corners padded with one value) is not a measurement. A voxel is treated
    as fill when its whole 3x3x3 neighbourhood holds one identical value and
@@ -24,10 +33,10 @@ Method, for one scan with a confirmed segmentation threshold ``T``:
 4. Exterior. Below-threshold voxels connected to the outside of the
    volume, i.e. not inside the hole-filled specimen. Only used to define
    the distance split in step 7 and the air region.
-5. Noise suppression. A Gaussian blur (sigma = 1 sampled voxel) is applied.
-   For stationary noise this narrows the background distribution around
-   its centre, so the histogram peak becomes a stable estimate instead of a
-   noise-driven pick.
+5. Noise suppression. A Gaussian blur (sigma = 1 sampled voxel) is applied
+   (before step 2, which thresholds it). For stationary noise this narrows
+   the background distribution around its centre, so the histogram peak
+   becomes a stable estimate instead of a noise-driven pick.
 6. Edge guard. The blur (and the imaging point-spread function) mixes
    specimen intensity into nearby voxels. Euclidean distance transforms give
    each voxel its distance ``d`` to the specimen and to fill voxels; only
@@ -290,8 +299,13 @@ def estimate_background_peak(data, threshold, region=DEFAULT_REGION):
         'threshold': thr,
     }
 
-    # 2. Specimen mask from unblurred data, matching the confirmed threshold.
-    foreground = sampled >= thr
+    # 5. Blur first: both the specimen mask and the peak use it.
+    blurred = ndimage.gaussian_filter(sampled.astype(np.float32), sigma=sigma, mode='nearest')
+
+    # 2. Specimen mask: the confirmed threshold on the blurred samples, so
+    # noise specks of tissue just above a bone threshold do not count as
+    # specimen and hide the tissue behind the edge guard (module docstring).
+    foreground = blurred >= thr
     below = ~foreground
     if not np.any(foreground) or not np.any(below):
         info['fallback_reason'] = 'no foreground or no background voxels at the threshold'
@@ -346,8 +360,7 @@ def estimate_background_peak(data, threshold, region=DEFAULT_REGION):
         selected = distances < outer
         info['tissue_shell_outer_sampled_voxels'] = float(outer)
 
-    # 5. Blur after the masking decisions; only selected voxels are read out.
-    blurred = ndimage.gaussian_filter(sampled.astype(np.float32), sigma=sigma, mode='nearest')
+    # Only selected voxels of the blurred samples are read out.
     eligible_values = blurred[eligible]
     eligible_raw = sampled[eligible] if region == REGION_SURROUNDING_TISSUE else None
     del blurred, eligible

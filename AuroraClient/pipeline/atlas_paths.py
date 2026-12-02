@@ -12,6 +12,37 @@ from .crashSafety import (
 # Subject name used after promoting population atlas into extracted/ as the project reference.
 REFERENCE_ATLAS_SUBJECT = "ReferenceAtlas"
 
+# Hidden folder inside the atlas folder holding its linked channels (atlas<suffix>.*),
+# built by views.build_linked_atlas_channels. Hidden so the atlas file list and the
+# atlas-prefixed renames of promotion leave it alone; promote_linked_atlas_channels
+# turns each channel into its own linked subject.
+LINKED_ATLAS_CHANNELS_DIRNAME = ".linked_channels"
+
+
+def elastic_target_reason(metadata, reference):
+    """
+    Why a subject's elastic warps cannot be used with the current project reference,
+    or None when they can.
+
+    A subject's `_elastic_fwd` / `_elastic_inv` warps map between the subject and the
+    reference it was registered to (`elastic_to`). When the project reference changes
+    (another scan chosen, or the population atlas promoted to ReferenceAtlas), the old
+    warps still point at the old reference: tools that carry something from the current
+    reference to the subjects through those warps (mask propagation, landmark transfer,
+    smart landmarking, registered cleanup) must skip such subjects with this reason
+    instead of failing obscurely or, worse, silently using the wrong frame. A legacy
+    `elastic_to == 'atlas'` is the promoted atlas under its pre-promotion name, so it
+    counts as ReferenceAtlas. Subjects without an elastic registration return None (the
+    caller decides what "not registered" means for it).
+    """
+    elastic_to = (metadata or {}).get('elastic_to')
+    if not elastic_to or elastic_to in ('none', 'unknown') or not reference:
+        return None
+    current = {reference} | ({'atlas'} if reference == REFERENCE_ATLAS_SUBJECT else set())
+    if elastic_to in current:
+        return None
+    return f'registered to {elastic_to}, not to the current reference {reference}'
+
 
 def resolve_atlas_dir(directory):
     """Filesystem path to the population atlas folder (top-level only)."""
@@ -181,6 +212,67 @@ def copy_reference_atlas_nifti_to_project_root(directory, subject_dir=None):
     return dst
 
 
+# CRASH-SAFE PROTOCOL (see pipeline/crashSafety.py): files are moved with tracked_rename
+# and JSON written with atomic_write_json, like the rest of the promotion.
+def promote_linked_atlas_channels(directory, subject_dir=None):
+    """
+    Turn the promoted atlas's linked channels into linked extracted subjects.
+
+    Each ``<subject_dir>/.linked_channels/atlas<suffix>.*`` channel becomes
+    ``extracted/ReferenceAtlas<suffix>/ReferenceAtlas<suffix>.*`` with
+    ``linked_to = ReferenceAtlas`` (and ``promoted_from_atlas``), plus the root-level
+    NIfTI the file browser pairs with it, like ReferenceAtlas itself. ReferenceAtlas
+    becomes the main of that link group. Nothing happens when there are no channels,
+    so re-finalizing an already promoted atlas is safe. Returns the created names.
+    """
+    subject_dir = subject_dir or reference_atlas_dir(directory)
+    channels_dir = os.path.join(subject_dir, LINKED_ATLAS_CHANNELS_DIRNAME)
+    if not os.path.isdir(channels_dir):
+        return []
+    entries = sorted(os.listdir(channels_dir))
+    created = []
+    for entry in entries:
+        if not entry.endswith(".json") or not entry.startswith("atlas"):
+            continue
+        old_name = entry[:-len(".json")]
+        suffix = old_name[len("atlas"):]
+        if not suffix:
+            continue
+        new_name = REFERENCE_ATLAS_SUBJECT + suffix
+        dst_dir = os.path.join(directory, "extracted", new_name)
+        if os.path.exists(dst_dir):
+            raise FileExistsError(f"Cannot promote linked atlas channel {old_name}: {new_name} already exists")
+        os.makedirs(dst_dir)
+        for name in entries:
+            # Files of this channel only: atlas_ch1.json / .nii.gz / _lossy.nii.gz, not atlas_ch10.*
+            if not name.startswith(old_name) or name[len(old_name):len(old_name) + 1] not in (".", "_"):
+                continue
+            tracked_rename(os.path.join(channels_dir, name), os.path.join(dst_dir, new_name + name[len(old_name):]))
+        json_path = os.path.join(dst_dir, f"{new_name}.json")
+        with open(json_path, "r") as f:
+            data = json.load(f)
+        data = deep_replace_atlas_tokens(data)
+        data["name"] = new_name
+        data["linked_to"] = REFERENCE_ATLAS_SUBJECT
+        data["promoted_from_atlas"] = True
+        atomic_write_json(json_path, data, indent=4)
+        atomic_copy(os.path.join(dst_dir, f"{new_name}.nii.gz"), os.path.join(directory, f"{new_name}.nii.gz"))
+        created.append(new_name)
+    try:
+        os.rmdir(channels_dir)
+    except OSError:
+        pass  # something unexpected left inside: keep it rather than delete it
+    if created:
+        main_json = os.path.join(subject_dir, f"{REFERENCE_ATLAS_SUBJECT}.json")
+        with open(main_json, "r") as f:
+            data = json.load(f)
+        data["linked_to"] = REFERENCE_ATLAS_SUBJECT
+        data["atlas_linked_channels"] = created
+        atomic_write_json(main_json, data, indent=4)
+    print(f"Promoted linked atlas channels: {created}")
+    return created
+
+
 def finalize_promoted_reference_atlas(directory):
     """
     Run post-move steps: rename leftovers, drop stale averages, refresh JSON,
@@ -199,6 +291,7 @@ def finalize_promoted_reference_atlas(directory):
     removed_averages = delete_stale_average_files(dst_dir)
     update_json_metadata_files(dst_dir, previous_reference=previous_reference)
     root_nifti_path = copy_reference_atlas_nifti_to_project_root(directory, dst_dir)
+    promote_linked_atlas_channels(directory, dst_dir)
     project_settings_path = write_project_reference(directory, REFERENCE_ATLAS_SUBJECT)
 
     stored_previous = None

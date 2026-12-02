@@ -35,8 +35,15 @@ from asgiref.sync import async_to_sync
 
 from .niftiVoxels import nifti_voxels  # stored-dtype voxel loads without get_fdata()'s float64 copy (same values)
 from .lowMemoryVolumeOps import gaussian_float32, label_sizes  # identical lower-memory volume steps (tests: test_low_memory_volume_ops)
+from . import parallelVolumeOps  # exact threaded resampling for the rigid warp (tests: test_parallel_affine_transform)
 from .batch_flag_filter import load_flagged_subject_names, apply_flag_filter, normalize_flag_filter_value
 from .linkedScans import filter_out_linked_children, get_link_group, get_same_shape_siblings
+# Linked sync guard + provenance for rigid propagation (2026-11-30, see linkedScans.py).
+from .linkedScans import (
+    check_linked_edit_in_sync, edit_number_and_kind, list_edit_stems, load_linked_edit_ops,
+    load_scan_metadata, new_linked_op, record_linked_edit_op,
+)
+from . import rigidAlignmentQuality  # Dice vs the reference after every rigid alignment (explorer quality score)
 
 from scipy import ndimage, signal, spatial
 from scipy.ndimage import gaussian_filter
@@ -56,6 +63,7 @@ from .registrationTools import RegistrationTools
 from . import antsWorker  # ANTs registrations run in a worker process (engine stays responsive)
 from .meshGridTools import PreservedMeshEditWriter, strip_ephemeral_scan_metadata
 from .coordinateFrames import (
+    landmark_positions_to_export_frame,
     list_extracted_scan_names,
     mesh_centroid_local_to_reference_prism_mm,
     mesh_local_to_shared_mm,
@@ -64,6 +72,19 @@ from .coordinateFrames import (
     swap_voxel_volume_xz,
 )
 from .smartLandmarking import SmartLandmarkingView
+# Landmark schemes (several landmark sets per project); see landmarkSchemes.py.
+from .landmarkSchemes import (
+    MAIN_SCHEME_ID,
+    LandmarkSchemeError,
+    all_scheme_ids,
+    distances_filename,
+    export_name_tag,
+    landmarks_filename,
+    landmarks_metadata_key,
+    landmarks_suffix,
+    resolve_request_scheme,
+    scheme_error_response,
+)
 from .preprocessingTools import *
 
 import matplotlib
@@ -89,6 +110,39 @@ alpaca = ALPACA()
 # Longest axis kept when measuring post-threshold centroid size. Spacing is
 # multiplied by the stride so the size stays in the original physical units.
 _CENTROID_SIZE_MAX_AXIS = 256
+
+
+def alpaca_resource_tier_progress(scan_name, idx, total_scans, step=2 / 9):
+    """Callback for ALPACA.align_landmarks_to_mesh(resource_tier_callback=...).
+
+    ALPACA's 40 RANSAC tries run in a worker pool sized to the free RAM and the subject's
+    point count (alpacaRansacWorker.plan_pool_with_tier). The pool reports its resource tier
+    (generous / standard / limited, same levels as DINO-Reg and Background Offset) once
+    before the tries start, and again if it falls back to one try at a time; this sends it
+    to the progress bar's "Optimized" capsule (consumers.py forwards resource_tier; the UI
+    shows it to beta testers only). The message is the step's usual one, so the bar text
+    does not change. Speed is the only thing that differs between tiers.
+    """
+    def _send(tier):
+        channel_layer = get_channel_layer()
+        if channel_layer is None or not tier:
+            return
+        async_to_sync(channel_layer.group_send)(
+            'progress_group',
+            {
+                'type': 'send_progress',
+                'progress': ((idx + step) / total_scans),
+                'scan_name': scan_name,
+                'custom_message': f'Calculating rough mesh alignment from {scan_name} to the reference scan...',
+                'total': total_scans,
+                'current': idx + 1,
+                'resource_tier': {
+                    'level': tier.get('level'),
+                    'reason': tier.get('reason'),
+                },
+            }
+        )
+    return _send
 
 
 def centroid_size(points):
@@ -347,149 +401,26 @@ def resolve_pre_alignment_landmark_stem(scan_dir, scan_name):
     return candidates[0] if candidates else scan_name
 
 
-def normalize_threshold_edit_stem(edit, scan_name):
-    """Normalize an edit filename/stem to the landmark/old_thresholds key."""
-    if edit in (None, '', 'raw', 'null', 'undefined'):
-        return scan_name
-    stem = os.path.basename(str(edit)).replace('_lossy', '').replace('.nii.gz', '').replace('.ply', '')
-    return stem if stem else scan_name
-
-
-def list_subject_threshold_edit_stems(scan_dir, scan_name):
-    """
-    All edit/raw stems that should have an ``old_thresholds`` entry.
-    Always includes raw ``scan_name``, plus every ``_edit_N_*`` volume/mesh stem.
-    """
-    stems = {scan_name}
-    for pattern in (
-        f'{scan_name}_edit_*_*.nii.gz',
-        f'{scan_name}_edit_*_*.ply',
-        f'{scan_name}_lossy_edit_*_*.nii.gz',
-    ):
-        for path in glob.glob(os.path.join(scan_dir, pattern)):
-            base = os.path.basename(path)
-            if 'backup' in base or 'mask' in base:
-                continue
-            stem = normalize_threshold_edit_stem(base, scan_name)
-            if stem and stem != scan_name:
-                stems.add(stem)
-    return sorted(stems)
-
-
-def upsert_old_threshold(metadata, edit_stem, threshold):
-    """Upsert ``{edit, threshold}`` into metadata['old_thresholds']."""
-    try:
-        thr = int(round(float(threshold)))
-    except (TypeError, ValueError):
-        return metadata
-    entries = metadata.get('old_thresholds')
-    if not isinstance(entries, list):
-        entries = []
-    updated = False
-    new_entries = []
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        if entry.get('edit') == edit_stem:
-            new_entries.append({'edit': edit_stem, 'threshold': thr})
-            updated = True
-        else:
-            new_entries.append({
-                'edit': entry.get('edit'),
-                'threshold': int(round(float(entry.get('threshold', thr)))),
-            })
-    if not updated:
-        new_entries.append({'edit': edit_stem, 'threshold': thr})
-    metadata['old_thresholds'] = new_entries
-    return metadata
-
-
-def remove_old_threshold(metadata, edit_stem):
-    """Remove any ``old_thresholds`` entry for ``edit_stem``."""
-    entries = metadata.get('old_thresholds')
-    if not isinstance(entries, list):
-        metadata['old_thresholds'] = []
-        return metadata
-    metadata['old_thresholds'] = [
-        entry for entry in entries
-        if isinstance(entry, dict) and entry.get('edit') != edit_stem
-    ]
-    return metadata
-
-
-def rename_old_threshold_edit(metadata, old_stem, new_stem):
-    """Rename an ``old_thresholds`` edit key (e.g. elastic un-bump)."""
-    if not old_stem or not new_stem or old_stem == new_stem:
-        return metadata
-    entries = metadata.get('old_thresholds')
-    if not isinstance(entries, list):
-        metadata['old_thresholds'] = []
-        return metadata
-    renamed = []
-    saw_new = False
-    moved_thr = None
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        stem = entry.get('edit')
-        if stem == old_stem:
-            moved_thr = entry.get('threshold')
-            continue
-        if stem == new_stem:
-            saw_new = True
-        renamed.append(entry)
-    if moved_thr is not None:
-        if saw_new:
-            for entry in renamed:
-                if entry.get('edit') == new_stem:
-                    try:
-                        entry['threshold'] = int(round(float(moved_thr)))
-                    except (TypeError, ValueError):
-                        pass
-                    break
-        else:
-            try:
-                renamed.append({
-                    'edit': new_stem,
-                    'threshold': int(round(float(moved_thr))),
-                })
-            except (TypeError, ValueError):
-                pass
-    metadata['old_thresholds'] = renamed
-    return metadata
-
-
-def find_old_threshold(metadata, edit_stem):
-    """Return the stored int threshold for ``edit_stem``, or None if absent."""
-    entries = metadata.get('old_thresholds')
-    if not isinstance(entries, list):
-        return None
-    for entry in entries:
-        if isinstance(entry, dict) and entry.get('edit') == edit_stem:
-            try:
-                return int(round(float(entry.get('threshold'))))
-            except (TypeError, ValueError):
-                return None
-    return None
-
-
-def get_old_threshold(metadata, edit_stem, default=None):
-    """Return stored threshold for edit_stem, or default (global threshold if None)."""
-    if default is None:
-        default = metadata.get('threshold')
-    found = find_old_threshold(metadata, edit_stem)
-    return found if found is not None else default
-
-
-def snapshot_previous_edit_threshold(metadata, previous_stem, threshold=None):
-    """
-    Persist the pre-mutation threshold onto ``previous_stem`` in ``old_thresholds``.
-
-    Used when creating threshold-changing edits so delete can restore cleanly.
-    """
-    if threshold is None:
-        threshold = metadata.get('threshold')
-    return upsert_old_threshold(metadata, previous_stem, threshold)
+# Per-edit threshold helpers live in editThresholds.py (pure; also used by the
+# grid-preview workers). Re-exported here: existing imports keep working.
+from .editThresholds import (  # noqa: F401
+    normalize_threshold_edit_stem,
+    list_subject_threshold_edit_stems,
+    upsert_old_threshold,
+    remove_old_threshold,
+    rename_old_threshold_edit,
+    find_old_threshold,
+    get_old_threshold,
+    resolve_edit_threshold,
+    snapshot_previous_edit_threshold,
+    restore_threshold_after_deleted_edit,
+    ensure_old_thresholds,
+    edit_threshold_from_global,
+    freeze_edit_thresholds,
+    set_current_edit_threshold,
+    latest_edit_threshold_stem,
+    latest_non_elastic_edit_threshold_stem,
+)
 
 
 def append_background_offset_history(metadata, edit_stem, mode, shift):
@@ -513,66 +444,6 @@ def append_background_offset_history(metadata, edit_stem, mode, shift):
     kept.append({'edit': stem, 'mode': mode_str, 'shift': shift_int})
     metadata['background_offset_history'] = kept
     return metadata
-
-
-def restore_threshold_after_deleted_edit(metadata, previous_stem, legacy_restore=None):
-    """
-    Restore global ``threshold`` after deleting an edit.
-
-    Prefers ``old_thresholds[previous_stem]``; falls back to ``legacy_restore(metadata)``
-    for projects that only have shift / histogram_matched_old_threshold fields.
-    """
-    stored = find_old_threshold(metadata, previous_stem)
-    if stored is not None:
-        metadata['threshold'] = stored
-        return True
-    if callable(legacy_restore):
-        legacy_restore(metadata)
-    return False
-
-
-def ensure_old_thresholds(metadata, scan_dir, scan_name):
-    """
-    Normalize ``old_thresholds`` to a list for load-time lookups.
-
-    Missing per-edit entries are intentionally left absent so callers fall back
-    to the global ``threshold`` (legacy projects). Entries are created by
-    pipeline snapshots and by user saves on non-latest edits.
-    """
-    if not isinstance(metadata.get('old_thresholds'), list):
-        metadata['old_thresholds'] = []
-    return metadata
-
-
-def latest_edit_threshold_stem(scan_dir, scan_name, *, exclude_elastic=False):
-    """Landmark stem for the latest edit volume, or scan_name when none exist."""
-    best = None
-    best_num = -1
-    for pattern in (
-        f'{scan_name}_edit_*_*.nii.gz',
-        f'{scan_name}_edit_*_*.ply',
-        f'{scan_name}_lossy_edit_*_*.nii.gz',
-    ):
-        for path in glob.glob(os.path.join(scan_dir, pattern)):
-            base = os.path.basename(path)
-            if 'backup' in base or 'mask' in base:
-                continue
-            if exclude_elastic and 'elastic' in base:
-                continue
-            m = re.search(r'_edit_(\d+)_', base)
-            if not m:
-                continue
-            num = int(m.group(1))
-            stem = normalize_threshold_edit_stem(base, scan_name)
-            if num > best_num:
-                best_num = num
-                best = stem
-    return best if best is not None else scan_name
-
-
-def latest_non_elastic_edit_threshold_stem(scan_dir, scan_name):
-    """Latest edit stem excluding elastic registration edits (else raw)."""
-    return latest_edit_threshold_stem(scan_dir, scan_name, exclude_elastic=True)
 
 
 def resolve_edit_nifti_path(scan_dir, scan_name, edit_stem):
@@ -922,10 +793,15 @@ def compute_and_save_landmark_distances(
     metadata=None,
     json_path=None,
     distances_basename=None,
+    scheme_id=MAIN_SCHEME_ID,
 ):
     """
     Marching-cubes at the edit-specific threshold and write
     ``{distances_basename}_landmark_distances.json``.
+
+    ``scheme_id`` selects the landmark scheme (landmarkSchemes.py): a custom scheme
+    writes ``{distances_basename}_landmark_distances_<id>.json`` and its own
+    ``landmarks_<id>`` summary key; main keeps the legacy names.
 
     Threshold comes from ``old_thresholds`` for the normalized ``edit_stem``
     when present, otherwise the global ``threshold``. Does not change the
@@ -1025,11 +901,11 @@ def compute_and_save_landmark_distances(
         'distances': distances.tolist(),
         'snap_distance': snap_list,
     }
-    distances_path = os.path.join(scan_dir, f'{distances_basename}_landmark_distances.json')
+    distances_path = os.path.join(scan_dir, distances_filename(distances_basename, scheme_id))
     atomic_write_json(distances_path, distances_dict, indent=4)
 
     if update_landmarks_metadata:
-        metadata['landmarks'] = {
+        metadata[landmarks_metadata_key(scheme_id)] = {
             'num_landmarks': int(len(positions)),
             'mean_distance': mean_distance,
             'std_distance': std_distance,
@@ -1111,8 +987,17 @@ def _is_reference_subject(directory, scan_name):
 
 
 def _ants_linear_matrix_from_parameters(parameters):
-    """3×3 linear part of an ANTs GenericAffine (column vectors in ITK layout)."""
-    return np.asarray(parameters[:9], dtype=np.float64).reshape(3, 3).T
+    """
+    3×3 linear part ``A`` of an ANTs GenericAffine, acting on column vectors
+    (``T(p) = A @ p + ...``).
+
+    ITK stores the matrix row-major in ``parameters[:9]`` (the same layout
+    ``ants.create_ants_transform(matrix=A)`` writes and registrationTools reads),
+    so no transpose. 2026-11-18: this used to return ``A.T``, i.e. the inverse
+    rotation, so every ANTs rigid result was re-written with its rotation
+    reversed before scoring and saving.
+    """
+    return np.asarray(parameters[:9], dtype=np.float64).reshape(3, 3)
 
 
 def verify_ants_rigid_transform_mat(transform_path, tol=0.05):
@@ -1212,11 +1097,39 @@ def _ants_physical_to_numpy_index(physical, spacing, origin, direction):
     return (np.linalg.inv(direction) @ (physical - origin)) / spacing
 
 
-def _read_ants_rigid_rt(transform_path):
-    """Return (R, t) from a saved ANTs GenericAffine .mat (moving → fixed)."""
+def _read_ants_affine_full(transform_path):
+    """
+    Return ``(A, offset)`` of a saved ANTs/ITK GenericAffine so that the
+    transform is ``T(p) = A @ p + offset`` in physical (LPS) space.
+
+    ITK stores matrix + translation + centre (``fixed_parameters``) with
+    ``T(p) = A @ (p - c) + c + t``; the centre is folded into ``offset`` here so
+    callers never have to remember it (ants.registration output can carry a
+    non-zero centre).
+    """
     tx = ants.read_transform(transform_path)
     params = np.asarray(tx.parameters, dtype=np.float64)
-    return _ants_linear_matrix_from_parameters(params), params[9:12]
+    linear = _ants_linear_matrix_from_parameters(params)
+    translation = params[9:12]
+    center = np.zeros(3, dtype=np.float64)
+    fixed = np.asarray(tx.fixed_parameters, dtype=np.float64).reshape(-1)
+    if fixed.size >= 3:
+        center = fixed[:3]
+    offset = translation + center - linear @ center
+    return linear, offset
+
+
+def _read_ants_rigid_rt(transform_path):
+    """
+    Return ``(R, t)`` from a saved ANTs GenericAffine .mat with
+    ``T(p) = R @ p + t`` (centre folded in).
+
+    Direction: like every ITK registration transform, ``T`` maps FIXED-space
+    points to MOVING-space points (``ants.apply_transforms`` samples
+    ``moving(T(p_fixed))``). To move scan content into the reference frame use
+    the inverse.
+    """
+    return _read_ants_affine_full(transform_path)
 
 
 def _nearest_rotation_from_linear(linear):
@@ -1231,15 +1144,40 @@ def _nearest_rotation_from_linear(linear):
     return r
 
 
-def _project_ants_affine_to_rigid_mat(affine_mat_path, out_path=None):
-    """Nearest rigid .mat from a similarity/affine initializer (keep translation)."""
-    r_raw, t = _read_ants_rigid_rt(affine_mat_path)
-    r_rigid = _nearest_rotation_from_linear(r_raw)
-    return _write_ants_rigid_mat(r_rigid, t, out_path=out_path)
+def _project_ants_affine_to_rigid_mat(affine_mat_path, out_path=None, pivot_physical=None):
+    """
+    Nearest rigid .mat from a similarity/affine ANTs transform.
+
+    The rotation is the polar factor of the linear part. The translation is
+    chosen so the rigid map agrees with the affine map at ``pivot_physical``
+    (the reference content centroid in the estimation frame); with no pivot the
+    transform's own ITK centre is used. Dropping a scale/shear about the
+    physical origin instead moves the anatomy by about (1 - scale) * |p|, and
+    the estimation-canvas origin can sit far from the anatomy.
+
+    The written .mat has centre (0, 0, 0) and ``T(p) = R @ p + t``.
+    """
+    linear, offset = _read_ants_affine_full(affine_mat_path)
+    r_rigid = _nearest_rotation_from_linear(linear)
+    if pivot_physical is None:
+        tx = ants.read_transform(affine_mat_path)
+        fixed = np.asarray(tx.fixed_parameters, dtype=np.float64).reshape(-1)
+        pivot = fixed[:3] if fixed.size >= 3 else np.zeros(3, dtype=np.float64)
+    else:
+        pivot = np.asarray(pivot_physical, dtype=np.float64).reshape(3)
+    # Agree at the pivot: R @ pivot + t == A @ pivot + offset.
+    t_rigid = linear @ pivot + offset - r_rigid @ pivot
+    return _write_ants_rigid_mat(r_rigid, t_rigid, out_path=out_path)
 
 
-def project_affine_mat_path_to_rigid_transform(reg_result, scan_name=None):
-    """Take ants.registration(Affine) output; persist only rotation+translation."""
+def project_affine_mat_path_to_rigid_transform(reg_result, scan_name=None, pivot_physical=None):
+    """
+    Take ants.registration(Affine) output; persist only rotation+translation.
+
+    ``pivot_physical``: point (estimation-frame mm) where the rigid result must
+    agree with the affine one, normally the reference content centroid; see
+    ``_project_ants_affine_to_rigid_mat``.
+    """
     mat_path = None
     for candidate in list(reg_result.get("fwdtransforms") or []):
         if isinstance(candidate, str) and candidate.endswith(".mat") and os.path.isfile(candidate):
@@ -1247,7 +1185,7 @@ def project_affine_mat_path_to_rigid_transform(reg_result, scan_name=None):
             break
     if not mat_path:
         return None, None
-    rigid_path = _project_ants_affine_to_rigid_mat(mat_path)
+    rigid_path = _project_ants_affine_to_rigid_mat(mat_path, pivot_physical=pivot_physical)
     _ants_rigid_log(
         scan_name,
         f"Affine registration projected to rigid GenericAffine -> {rigid_path}",
@@ -2157,24 +2095,64 @@ def project_ants_mat_to_scipy_rigid_params(
     scan_centroid_voxel,
     reference_centroid_voxel,
     fixed_spacing,
+    *,
+    fixed_origin,
+    fixed_direction,
+    mov_paste,
+    ref_paste,
     scan_name="",
 ):
     """
-    Convert an ANTs GenericAffine (rotate about reference centroid in physical
-    space) into scipy/guidepoints parameters.
+    Convert the ANTs rigid .mat estimated on the union canvas into
+    scipy/guidepoints parameters on the scan's own voxel grid.
+
+    Estimation frame (see ``ants_origin_for_canvas_paste``): fixed and moving
+    share one origin, so physical ``p = O + D @ (S @ (c - ref_paste))`` for
+    canvas index ``c``. The reference sits at ``c = r + ref_paste`` and the scan
+    at ``c = m + mov_paste`` (centroid-aligned paste), so
+
+        reference voxel r → p = O + D S r
+        scan voxel m      → p = O + D S (m + mov_paste - ref_paste)
+
+    ANTs transforms pull points from fixed to moving space
+    (``ants.apply_transforms`` samples ``moving(T(p_fixed))``), i.e.
+    ``p_m = A @ p_f + o``. In voxel indices that is ``m = M r + u`` with
+
+        M = (D S)^-1 A (D S)
+        u = (D S)^-1 (A O + o - O) - (mov_paste - ref_paste)
+
+    and the scan→reference map used by the scipy warp is
+    ``r = M^-1 m - M^-1 u``. Origin, direction (LPS flips from
+    ``ants.image_read``) and the paste offset all enter here; leaving any of
+    them out shifts the saved volume.
 
     Requires isotropic spacing (the Aurora reference grid after resample).
     """
-    R_col, t_ants = _read_ants_rigid_rt(mat_path)
     spacing = _as_isotropic_spacing_xyz(fixed_spacing, label="fixed_spacing")
-    ref_c = np.asarray(reference_centroid_voxel, dtype=np.float64).reshape(3)
-    # ANTs: p' = R @ (p - ref_c) + ref_c + t_ants  ⇒  p' = R @ p + t_full
-    # with t_full = t_ants + (I - R) @ ref_c_mm.
-    ref_c_mm = ref_c * float(spacing[0])
-    t_full = np.asarray(t_ants, dtype=np.float64).reshape(3) + ref_c_mm - R_col @ ref_c_mm
+    if not np.allclose(spacing, spacing[0]):
+        raise ValueError(
+            f"ANTs→scipy rigid projection requires isotropic spacing for {scan_name}"
+        )
+    A, o = _read_ants_affine_full(mat_path)
+    origin = np.asarray(fixed_origin, dtype=np.float64).reshape(3)
+    direction = np.asarray(fixed_direction, dtype=np.float64).reshape(3, 3)
+    index_to_phys = direction @ np.diag(spacing)
+    phys_to_index = np.linalg.inv(index_to_phys)
+    paste_delta = (
+        np.asarray(mov_paste, dtype=np.float64).reshape(3)
+        - np.asarray(ref_paste, dtype=np.float64).reshape(3)
+    )
+
+    # Pull map in voxel indices: scan m = M @ reference r + u.
+    M = phys_to_index @ A @ index_to_phys
+    u = phys_to_index @ (A @ origin + o - origin) - paste_delta
+    # Push map scan → reference (voxel indices): r = R_col @ m + t_vox.
+    R_col = np.linalg.inv(M)
+    t_vox = -R_col @ u
+    # project_physical_rigid_rt_to_scipy_rigid_params works in index * spacing.
     rotation, scan_c, ref_c, residual_translation = project_physical_rigid_rt_to_scipy_rigid_params(
         R_col,
-        t_full,
+        t_vox * float(spacing[0]),
         scan_centroid_voxel,
         reference_centroid_voxel,
         fixed_spacing,
@@ -2617,6 +2595,7 @@ def build_alignment_rigid_provenance(
     dino_reg_result=None,
     scale_factor=None,
     compute=None,
+    dino_reg_opts=None,
 ):
     """
     Serializable rigid-alignment provenance for Scientific Report Methods and audit trails.
@@ -2658,6 +2637,10 @@ def build_alignment_rigid_provenance(
         provenance["gpu_rigid_options"] = serializable
     if method_norm.lower() == "gpu-rigid" and isinstance(gpu_initializer, dict):
         provenance["gpu_initializer"] = gpu_initializer
+    if method_norm.lower() == "dino-reg" and isinstance(dino_reg_opts, dict):
+        provenance["dino_reg_options"] = {
+            "intensity_refine": bool(dino_reg_opts.get("intensity_refine", True)),
+        }
     if method_norm.lower() == "dino-reg" and isinstance(dino_reg_result, dict):
         # Compact pose diagnostics for Scientific Report (no arrays / debug paths).
         bag = {}
@@ -2667,6 +2650,10 @@ def build_alignment_rigid_provenance(
             "angle_deg",
             "refined_cosine",
             "label",
+            # Orientation confidence: top sweep-cluster share, 3D frame-decision margin.
+            "sweep_dominance",
+            "frame_margin",
+            "resource_tier",
         ):
             if key not in dino_reg_result or dino_reg_result[key] is None:
                 continue
@@ -2688,6 +2675,25 @@ def build_alignment_rigid_provenance(
             for k, v in compute.items()
         }
     return provenance
+
+
+def normalize_dino_reg_options(request_data):
+    """
+    Parse DINO-Reg rigid options from the JSON request body (``dino_reg_options``).
+
+    ``intensity_refine`` (default True, the benchmarked behaviour): keep the weak
+    intensity NCC term in the final DINOv3 cosine refine; False makes the refine
+    DINOv3-only. Orientation is always decided by DINOv3 features alone.
+    """
+    raw = None
+    if isinstance(request_data, dict):
+        raw = request_data.get("dino_reg_options")
+    if not isinstance(raw, dict):
+        raw = {}
+    value = raw.get("intensity_refine", True)
+    if isinstance(value, str):
+        value = value.strip().lower() not in ("0", "false", "no", "off")
+    return {"intensity_refine": bool(value)}
 
 
 def normalize_ants_rigid_options(request_data):
@@ -2771,6 +2777,46 @@ def normalize_ants_rigid_options(request_data):
     }
 
 
+def _rigid_warp_kept_block(padded, rotation, offset, residual, keep_lo, keep_hi, order, cval):
+    """
+    The block ``keep_lo:keep_hi`` of ``shift(affine_transform(padded, rotation, offset),
+    residual)`` (both ``mode='constant'``, ``cval``, full padded output shape), computed
+    without resampling the rest of the padded canvas. Nearest or linear only.
+
+    The padded canvas leaves room for any rotation, so it is several times larger than
+    what lands on the reference canvas (V3359 → V3383M: 1658 Mvox padded vs 225 Mvox
+    kept). The residual shift makes kept voxel o read the rotated array at o - residual,
+    so the rotation is resampled only on the band of rows those reads touch (one voxel
+    of margin per side, clipped to the padded canvas, so a clipped side is the canvas's
+    own edge), and the shift reads that band. parallelVolumeOps.resample_block computes
+    exactly the voxels SciPy would (same coordinates bit for bit, same C routine) and
+    splits the work across free CPU cores. Equivalence:
+    pipeline/tests/test_parallel_affine_transform.py and full-resolution scans with real
+    rigid poses (all voxels identical).
+    """
+    shape = np.asarray(padded.shape, dtype=np.int64)
+    lo = np.asarray(keep_lo, dtype=np.int64)
+    hi = np.asarray(keep_hi, dtype=np.int64)
+    if np.any(hi <= lo):
+        return np.empty(tuple(np.maximum(hi - lo, 0)), dtype=padded.dtype)
+    r = np.asarray(residual, dtype=np.float64).reshape(3)
+    if not np.any(r):
+        return parallelVolumeOps.resample_block(
+            padded, rotation, offset, lo, hi - lo, order, mode='constant', cval=cval,
+        )
+    band_lo = np.floor(lo - r).astype(np.int64) - 1
+    band_hi = np.floor(hi - 1 - r).astype(np.int64) + 3  # exclusive
+    band_lo = np.clip(band_lo, 0, shape - 1)
+    band_hi = np.maximum(np.minimum(band_hi, shape), band_lo + 1)
+    band = parallelVolumeOps.resample_block(
+        padded, rotation, offset, band_lo, band_hi - band_lo, order, mode='constant', cval=cval,
+    )
+    # ndimage.shift(x, r) == affine_transform(x, I, offset=-r) voxel for voxel.
+    return parallelVolumeOps.resample_block(
+        band, np.eye(3), -r, lo, hi - lo, order, mode='constant', cval=cval, in_origin=band_lo,
+    )
+
+
 class AlignToReferenceView(APIView):
 
     registration_tools = RegistrationTools()    
@@ -2809,6 +2855,32 @@ class AlignToReferenceView(APIView):
         ):
             edit_number += 1
         return edit_number - 1
+
+    def _linked_rigid_op(self, directory, scan_name):
+        """
+        Provenance shared by the main's newest aligned edit and the copies its linked
+        siblings receive, plus the main edit that alignment read (its source stem).
+
+        The rigid canvas, padding, rotation centre and translation are all in the voxel
+        grid of that source edit, so a sibling can only inherit them while its own newest
+        edit matches it (linkedScans.check_linked_edit_in_sync). Before 2026-11-30 only
+        the raw scans' shapes were compared, and siblings whose chain had diverged (a crop
+        missing, an extra rotation) were given silently misaligned volumes.
+        Returns (op or None, source_stem).
+        """
+        stems = list_edit_stems(directory, scan_name)
+        aligned = [stem for stem in stems if edit_number_and_kind(scan_name, stem)[1] == 'aligned']
+        if not aligned:
+            return None, scan_name
+        main_aligned = aligned[-1]
+        position = stems.index(main_aligned)
+        source_stem = stems[position - 1] if position > 0 else scan_name
+        recorded = load_linked_edit_ops(load_scan_metadata(directory, scan_name) or {}).get(main_aligned)
+        if recorded and recorded.get('op_id'):
+            return recorded, source_stem
+        op = new_linked_op(scan_name, main_aligned, 'aligned')
+        record_linked_edit_op(directory, scan_name, main_aligned, op)
+        return op, source_stem
 
     def _latest_any_edit_stem(self, directory, scan_name):
         """
@@ -2978,47 +3050,30 @@ class AlignToReferenceView(APIView):
         # Forward: (v - c) @ rotation + c  ⇒  affine_transform matrix = rotation
         # (output→input: x_in = rotation @ (x_out - c) + c).
         offset = padded_scan_centroid - np.dot(rotation, padded_scan_centroid)
-
-        transformed_data = ndimage.affine_transform(
-            padded_scan_data,
-            rotation,
-            offset=offset,
-            output_shape=padded_scan_data.shape,
-            order=interpolation_order,
-            mode='constant',
-            cval=background_value,
-        )
-
-        if np.any(residual_translation):
-            transformed_data = ndimage.shift(
-                transformed_data,
-                shift=residual_translation,
-                order=interpolation_order,
-                mode='constant',
-                cval=background_value,
-            )
+        padded_shape = tuple(int(v) for v in padded_scan_data.shape)
 
         # Residual moves content in the padded array; canvas paste must anchor on the
         # pre-residual rotation centre so residual is not cancelled by the snap.
         embed_centroid_voxel = padded_scan_centroid + residual_translation
         paste_anchor_voxel = padded_scan_centroid
-        transformed_data_canvas = np.full_like(reference_data, background_value)
 
+        # Paste indices depend only on the padded shape (the warped array has the
+        # padded shape), so they are known before resampling.
         in_start_x = max(0, int(reference_centroid_voxel[0]) - int(paste_anchor_voxel[0]))
         in_start_y = max(0, int(reference_centroid_voxel[1]) - int(paste_anchor_voxel[1]))
         in_start_z = max(0, int(reference_centroid_voxel[2]) - int(paste_anchor_voxel[2]))
 
         in_end_x = min(
             reference_shape[0],
-            int(reference_centroid_voxel[0]) - int(paste_anchor_voxel[0]) + transformed_data.shape[0],
+            int(reference_centroid_voxel[0]) - int(paste_anchor_voxel[0]) + padded_shape[0],
         )
         in_end_y = min(
             reference_shape[1],
-            int(reference_centroid_voxel[1]) - int(paste_anchor_voxel[1]) + transformed_data.shape[1],
+            int(reference_centroid_voxel[1]) - int(paste_anchor_voxel[1]) + padded_shape[1],
         )
         in_end_z = min(
             reference_shape[2],
-            int(reference_centroid_voxel[2]) - int(paste_anchor_voxel[2]) + transformed_data.shape[2],
+            int(reference_centroid_voxel[2]) - int(paste_anchor_voxel[2]) + padded_shape[2],
         )
 
         out_start_x = max(0, int(paste_anchor_voxel[0]) - int(reference_centroid_voxel[0]))
@@ -3026,15 +3081,15 @@ class AlignToReferenceView(APIView):
         out_start_z = max(0, int(paste_anchor_voxel[2]) - int(reference_centroid_voxel[2]))
 
         out_end_x = min(
-            transformed_data.shape[0],
+            padded_shape[0],
             int(paste_anchor_voxel[0]) - int(reference_centroid_voxel[0]) + reference_shape[0],
         )
         out_end_y = min(
-            transformed_data.shape[1],
+            padded_shape[1],
             int(paste_anchor_voxel[1]) - int(reference_centroid_voxel[1]) + reference_shape[1],
         )
         out_end_z = min(
-            transformed_data.shape[2],
+            padded_shape[2],
             int(paste_anchor_voxel[2]) - int(reference_centroid_voxel[2]) + reference_shape[2],
         )
 
@@ -3049,15 +3104,49 @@ class AlignToReferenceView(APIView):
             print("z in width: ", in_end_z - in_start_z, "out width: ", out_end_z - out_start_z)
             return None
 
+        keep_lo = (out_start_x, out_start_y, out_start_z)
+        keep_hi = (out_end_x, out_end_y, out_end_z)
+        if parallelVolumeOps.fast_ops_enabled() and int(interpolation_order) in (0, 1):
+            # Same voxels, a fraction of the work: only the block that lands on the
+            # reference canvas is resampled (see _rigid_warp_kept_block).
+            kept_block = _rigid_warp_kept_block(
+                padded_scan_data, rotation, offset, residual_translation,
+                keep_lo, keep_hi, int(interpolation_order), background_value,
+            )
+        else:
+            transformed_data = ndimage.affine_transform(
+                padded_scan_data,
+                rotation,
+                offset=offset,
+                output_shape=padded_scan_data.shape,
+                order=interpolation_order,
+                mode='constant',
+                cval=background_value,
+            )
+
+            if np.any(residual_translation):
+                transformed_data = ndimage.shift(
+                    transformed_data,
+                    shift=residual_translation,
+                    order=interpolation_order,
+                    mode='constant',
+                    cval=background_value,
+                )
+            kept_block = transformed_data[
+                out_start_x:out_end_x,
+                out_start_y:out_end_y,
+                out_start_z:out_end_z,
+            ]
+            transformed_data = None
+        padded_scan_data = None
+
+        transformed_data_canvas = np.full_like(reference_data, background_value)
         transformed_data_canvas[
             in_start_x:in_end_x,
             in_start_y:in_end_y,
             in_start_z:in_end_z,
-        ] = transformed_data[
-            out_start_x:out_end_x,
-            out_start_y:out_end_y,
-            out_start_z:out_end_z,
-        ]
+        ] = kept_block
+        kept_block = None
         transformed_data = transformed_data_canvas
 
         if transformed_data.shape[0] > 2 * border_width:
@@ -3133,11 +3222,17 @@ class AlignToReferenceView(APIView):
         scan_name="",
     ):
         """Estimate ANTs/GPU pose, project to scipy parameters, apply unified warp."""
+        # Origin, direction and the union-canvas paste offset define the frame the
+        # .mat was estimated in; all of them are needed to bring it back to voxels.
         rotation, scan_centroid, reference_centroid, residual_translation = project_ants_mat_to_scipy_rigid_params(
             mat_path,
             scan_centroid_voxel,
             reference_centroid_voxel,
             fixed_spacing,
+            fixed_origin=fixed_origin,
+            fixed_direction=fixed_direction,
+            mov_paste=mov_paste,
+            ref_paste=ref_paste,
             scan_name=scan_name,
         )
         is_rigid, ortho_err, det = verify_ants_rigid_transform_mat(mat_path)
@@ -3576,78 +3671,82 @@ class AlignToReferenceView(APIView):
         Transform landmarks using the stored alignment embedding information.
         Properly accounts for resampling and scaling transformations.
         """
-        try:
-            # Determine source landmark base from the latest edit
-            source_landmark_base = f"{scan_name}_edit_{latest_edit}_*" if latest_edit >= 0 else scan_name
-            source_landmarks_paths = glob.glob(
-                os.path.join(directory, "extracted", scan_name, f"{source_landmark_base}_landmarks.json")
-            )
-            
-            if not source_landmarks_paths:
-                print(f"No landmarks found for {scan_name}, skipping landmark transformation")
-                return
-            
-            source_landmarks_path = source_landmarks_paths[0]
-            
-            print(f"Found landmarks for {scan_name}: {source_landmarks_path}")
-            with open(source_landmarks_path, 'r') as jf:
-                landmarks_list = json.load(jf)
-            
-            if not hasattr(self, '_alignment_embed'):
-                print("No alignment embedding stored, cannot transform landmarks")
-                return
-            
-            embed = self._alignment_embed
-            
-            # Transform landmarks based on alignment method
-            if embed['method'] == 'alpaca':
-                transformed_landmarks = self._transform_landmarks_alpaca(
-                    landmarks_list, embed, voxel_size
+        # Landmark schemes: carry every scheme's landmarks to the aligned edit (main and
+        # custom), each with its own distances file and summary key.
+        for scheme_id in all_scheme_ids(directory):
+            try:
+                # Determine source landmark base from the latest edit
+                source_landmark_base = f"{scan_name}_edit_{latest_edit}_*" if latest_edit >= 0 else scan_name
+                source_landmarks_paths = glob.glob(
+                    os.path.join(directory, "extracted", scan_name, landmarks_filename(source_landmark_base, scheme_id))
                 )
+            
+                if not source_landmarks_paths:
+                    print(f"No landmarks found for {scan_name} (scheme {scheme_id}), skipping landmark transformation")
+                    continue
+            
+                source_landmarks_path = source_landmarks_paths[0]
+            
+                print(f"Found landmarks for {scan_name}: {source_landmarks_path}")
+                with open(source_landmarks_path, 'r') as jf:
+                    landmarks_list = json.load(jf)
+            
+                if not hasattr(self, '_alignment_embed'):
+                    print("No alignment embedding stored, cannot transform landmarks")
+                    return
+            
+                embed = self._alignment_embed
+            
+                # Transform landmarks based on alignment method
+                if embed['method'] == 'alpaca':
+                    transformed_landmarks = self._transform_landmarks_alpaca(
+                        landmarks_list, embed, voxel_size
+                    )
                 
-            elif uses_scipy_centroid_embed_rigid(embed.get('method')):
-                transformed_landmarks = self._transform_landmarks_guidepoints(
-                    landmarks_list, embed, voxel_size
-                )
-            else:
-                transformed_landmarks = None
+                elif uses_scipy_centroid_embed_rigid(embed.get('method')):
+                    transformed_landmarks = self._transform_landmarks_guidepoints(
+                        landmarks_list, embed, voxel_size
+                    )
+                else:
+                    transformed_landmarks = None
             
-            if transformed_landmarks:
-                # Save transformed landmarks
-                new_landmark_base = f"{scan_name}_edit_{new_edit_number}_aligned"
-                dest_landmarks_path = os.path.join(
-                    directory, "extracted", scan_name, f"{new_landmark_base}_landmarks.json"
-                )
-                atomic_write_json(dest_landmarks_path, transformed_landmarks, indent=4)
-                print(f"Saved aligned landmarks: {dest_landmarks_path}")
+                if transformed_landmarks:
+                    # Save transformed landmarks
+                    new_landmark_base = f"{scan_name}_edit_{new_edit_number}_aligned"
+                    dest_landmarks_path = os.path.join(
+                        directory, "extracted", scan_name, landmarks_filename(new_landmark_base, scheme_id)
+                    )
+                    atomic_write_json(dest_landmarks_path, transformed_landmarks, indent=4)
+                    print(f"Saved aligned landmarks: {dest_landmarks_path}")
 
-                scan_dir = os.path.join(directory, "extracted", scan_name)
-                json_path = os.path.join(scan_dir, f"{scan_name}.json")
-                try:
-                    compute_and_save_landmark_distances(
-                        scan_dir,
-                        scan_name,
-                        new_landmark_base,
-                        transformed_landmarks,
-                        metadata=scan_metadata,
-                        json_path=json_path,
-                    )
-                except Exception as dist_error:
-                    print(f"Error recomputing aligned landmark distances for {scan_name}: {dist_error}")
-                    source_landmark_distances_paths = glob.glob(
-                        os.path.join(directory, "extracted", scan_name, f"{source_landmark_base}_landmark_distances.json")
-                    )
-                    if source_landmark_distances_paths:
-                        dest_landmark_distances_path = os.path.join(
-                            directory, "extracted", scan_name, f"{new_landmark_base}_landmark_distances.json"
+                    scan_dir = os.path.join(directory, "extracted", scan_name)
+                    json_path = os.path.join(scan_dir, f"{scan_name}.json")
+                    try:
+                        compute_and_save_landmark_distances(
+                            scan_dir,
+                            scan_name,
+                            new_landmark_base,
+                            transformed_landmarks,
+                            metadata=scan_metadata,
+                            json_path=json_path,
+                            scheme_id=scheme_id,
                         )
-                        atomic_copy(source_landmark_distances_paths[0], dest_landmark_distances_path)
-                        print(f"Copied landmark distances: {dest_landmark_distances_path}")
-            else:
-                print(f"No landmarks remained for {scan_name} after alignment")
+                    except Exception as dist_error:
+                        print(f"Error recomputing aligned landmark distances for {scan_name}: {dist_error}")
+                        source_landmark_distances_paths = glob.glob(
+                            os.path.join(directory, "extracted", scan_name, distances_filename(source_landmark_base, scheme_id))
+                        )
+                        if source_landmark_distances_paths:
+                            dest_landmark_distances_path = os.path.join(
+                                directory, "extracted", scan_name, distances_filename(new_landmark_base, scheme_id)
+                            )
+                            atomic_copy(source_landmark_distances_paths[0], dest_landmark_distances_path)
+                            print(f"Copied landmark distances: {dest_landmark_distances_path}")
+                else:
+                    print(f"No landmarks remained for {scan_name} after alignment")
         
-        except Exception as e:
-            print(f"Error transforming landmarks for {scan_name}: {e}")
+            except Exception as e:
+                print(f"Error transforming landmarks for {scan_name} (scheme {scheme_id}): {e}")
     
     def _transform_landmarks_alpaca(self, landmarks_list, embed, current_voxel_size):
         """
@@ -3958,7 +4057,8 @@ class AlignToReferenceView(APIView):
         from .gpuRigidDebug import resolve_gpu_rigid_debug_dir
         from .torchCompute import compute_provenance, error_response_body
         gpu_rigid_opts = normalize_gpu_rigid_options(request.data if request.data else {})
-        
+        dino_reg_opts = normalize_dino_reg_options(request.data if request.data else {})
+
         print(f"Using alignment method: {method}")
         print(f"Flag filter: {flag_filter}")
         if method.lower() == "ants":
@@ -4186,6 +4286,10 @@ class AlignToReferenceView(APIView):
         reference_faces = None
 
         reference_vertices_local = None
+        # Rigid alignment quality (rigidAlignmentQuality.py): the reference's thresholded
+        # foreground, taken from the raw voxels before the blur below. Stays None for a
+        # preserved-mesh reference (no voxel grid), so those subjects get no score.
+        rigid_quality_reference = None
 
         if reference_is_preserved_mesh:
             reference_vertices_local, reference_faces, _, reference_path = self._load_preserved_mesh_arrays(
@@ -4222,6 +4326,9 @@ class AlignToReferenceView(APIView):
             reference_affine_data = reference_img.affine
             reference_original_dtype = reference_img.get_data_dtype()
             reference_data = nifti_voxels(reference_img, reference_original_dtype)
+            rigid_quality_reference = rigidAlignmentQuality.reference_foreground(
+                reference, reference_path, reference_data, reference_threshold
+            )
             reference_data = gaussian_filter(reference_data, sigma=1.0)
             reference_shape = reference_data.shape
             reference_voxel_size = reference_metadata['voxel_size']
@@ -4389,6 +4496,7 @@ class AlignToReferenceView(APIView):
                                     print(f"Could not resolve siblings for {scan_name}: {sib_err}")
                                 elif siblings:
                                     print(f"Propagating stored alignment from {scan_name} to {len(siblings)} siblings: {siblings}")
+                                    rigid_linked_op, rigid_source_stem = self._linked_rigid_op(directory, scan_name)
                                     for sibling_name in siblings:
                                         try:
                                             sib_latest_edit, _ = self._latest_any_edit_stem(directory, sibling_name)
@@ -4403,6 +4511,15 @@ class AlignToReferenceView(APIView):
                                             sib_metadata = self._load_subject_metadata(directory, sibling_name)
                                             if self._is_preserved_mesh_metadata(sib_metadata):
                                                 linked_propagation_results.append({'scan_name': sibling_name, 'status': 'skipped', 'reason': 'preserved mesh'})
+                                                continue
+                                            # The stored transform is in the grid of the main's source edit:
+                                            # refuse a sibling whose chain no longer matches it.
+                                            sync_reason = check_linked_edit_in_sync(
+                                                directory, scan_name, rigid_source_stem, sibling_name, None
+                                            )
+                                            if sync_reason:
+                                                linked_propagation_results.append({'scan_name': sibling_name, 'status': 'skipped', 'reason': sync_reason})
+                                                print(f"  Sibling {sibling_name} skipped: {sync_reason}")
                                                 continue
                                             if sib_latest_edit >= 0:
                                                 sib_edit_files = glob.glob(os.path.join(directory, "extracted", sibling_name, f"{sibling_name}_edit_{sib_latest_edit}_*.nii.gz"))
@@ -4475,6 +4592,10 @@ class AlignToReferenceView(APIView):
                                                     json_file=sib_json_path,
                                                     output_file=sib_output_path.replace("_edit", "_lossy_edit"),
                                                 )
+                                            record_linked_edit_op(
+                                                directory, sibling_name,
+                                                f"{sibling_name}_edit_{sib_new_edit}_aligned", rigid_linked_op,
+                                            )
                                             linked_propagation_results.append({
                                                 'scan_name': sibling_name,
                                                 'status': 'success',
@@ -4556,6 +4677,8 @@ class AlignToReferenceView(APIView):
                                 os.path.join(directory, "extracted", scan_name, f"{scan_name}.json"),
                                 scaling_mode=False,
                                 outer_surface=outer_surface,
+                                resource_tier_callback=alpaca_resource_tier_progress(
+                                    scan_name, idx, total_scans),
                             )
                             # align_landmarks_to_mesh's 'transformation_matrix' field intentionally
                             # omits the source/target centroid terms (voxel-volume callers add those
@@ -5004,7 +5127,14 @@ class AlignToReferenceView(APIView):
                     
                         # Size was already matched by the centroid-size resample above.
                         # ALPACA stays rigid: rotation and translation only.
-                        transformation_data = alpaca.align_landmarks_to_mesh(reference_vertices, reference_faces, vertices, faces, os.path.join(directory, "extracted", scan_name, f"{scan_name}.json"), scaling_mode=False, outer_surface=outer_surface)
+                        transformation_data = alpaca.align_landmarks_to_mesh(
+                            reference_vertices, reference_faces, vertices, faces,
+                            os.path.join(directory, "extracted", scan_name, f"{scan_name}.json"),
+                            scaling_mode=False, outer_surface=outer_surface,
+                            # RANSAC pool's resource tier -> "Optimized" capsule (beta UI).
+                            resource_tier_callback=alpaca_resource_tier_progress(
+                                scan_name, idx, total_scans),
+                        )
                         with open(os.path.join(directory, "extracted", scan_name, f"{scan_name}.json"), 'r') as jf:
                             scan_metadata = json.load(jf)
                         transformation_matrix = transformation_data['transformation_matrix']
@@ -5374,6 +5504,15 @@ class AlignToReferenceView(APIView):
                             fixed_image_spacing,
                         )
                         ants_rotation_center_voxel = np.asarray(reference_centroid, dtype=np.float64)
+                        # Reference content centroid in the estimation frame (mm). Reference
+                        # voxel r sits at O + D @ (S r) on the union canvas whatever the stride.
+                        # Affine→rigid projection keeps the registration's action at this point.
+                        ants_rigid_pivot_physical = _ants_index_to_physical(
+                            ants_rotation_center_voxel,
+                            fixed_image_spacing,
+                            fixed_image_origin,
+                            fixed_image_direction,
+                        )
                         est_slices = tuple(slice(None, None, estimation_stride) for _ in range(3))
 
                         adjusted_background_value = self.registration_tools.get_adjusted_background_value(
@@ -5552,7 +5691,7 @@ class AlignToReferenceView(APIView):
                                 interval_sec=45.0,
                             )
                             rigid_transform, mat_path = project_affine_mat_path_to_rigid_transform(
-                                affine_reg, scan_name=scan_name
+                                affine_reg, scan_name=scan_name, pivot_physical=ants_rigid_pivot_physical
                             )
                             ok, mat_path, reg_ncc, reg_iou = _registration_quality_ok_from_mat(mat_path)
                             if not ok and fixed_image_mask is not None:
@@ -5568,7 +5707,7 @@ class AlignToReferenceView(APIView):
                                     interval_sec=45.0,
                                 )
                                 rigid_transform, mat_path = project_affine_mat_path_to_rigid_transform(
-                                    affine_reg, scan_name=scan_name
+                                    affine_reg, scan_name=scan_name, pivot_physical=ants_rigid_pivot_physical
                                 )
                                 ok, mat_path, reg_ncc, reg_iou = _registration_quality_ok_from_mat(mat_path)
                             if not ok and not started_from_initializer:
@@ -5585,7 +5724,7 @@ class AlignToReferenceView(APIView):
                                     interval_sec=45.0,
                                 )
                                 rigid_transform, mat_path = project_affine_mat_path_to_rigid_transform(
-                                    affine_reg, scan_name=scan_name
+                                    affine_reg, scan_name=scan_name, pivot_physical=ants_rigid_pivot_physical
                                 )
                                 ok, mat_path, reg_ncc, reg_iou = _registration_quality_ok_from_mat(mat_path)
                                 _ants_rigid_log(
@@ -5915,19 +6054,26 @@ class AlignToReferenceView(APIView):
                             )
 
                         def _dino_progress(message):
+                            from .dinoRegRigid import current_resource_tier
+
                             progress_layer = get_channel_layer()
                             if progress_layer is not None:
-                                async_to_sync(progress_layer.group_send)(
-                                    'progress_group',
-                                    {
-                                        'type': 'send_progress',
-                                        'progress': ((idx+(4/9)) / total_scans),
-                                        'scan_name': scan_name,
-                                        'custom_message': message,
-                                        'total': total_scans,
-                                        'current': idx + 1,
+                                event = {
+                                    'type': 'send_progress',
+                                    'progress': ((idx+(4/9)) / total_scans),
+                                    'scan_name': scan_name,
+                                    'custom_message': message,
+                                    'total': total_scans,
+                                    'current': idx + 1,
+                                }
+                                # Resource tier ("Optimized" capsule on the progress bar).
+                                tier = current_resource_tier()
+                                if tier:
+                                    event['resource_tier'] = {
+                                        'level': tier.get('level'),
+                                        'reason': tier.get('reason'),
                                     }
-                                )
+                                async_to_sync(progress_layer.group_send)('progress_group', event)
 
                         try:
                             from .dinoRegDebug import resolve_dino_reg_debug_dir
@@ -5944,8 +6090,12 @@ class AlignToReferenceView(APIView):
                                 debug_dir=dino_debug_dir,
                                 progress_callback=_dino_progress,
                                 allow_cpu=allow_cpu,
+                                intensity_refine=dino_reg_opts["intensity_refine"],
                             )
                         except DinoRegError as exc:
+                            from .dinoRegRigid import release_dino_reg_caches
+
+                            release_dino_reg_caches()
                             return Response(error_response_body(exc), status=status.HTTP_400_BAD_REQUEST)
 
                         if pose is None:
@@ -5968,6 +6118,9 @@ class AlignToReferenceView(APIView):
                                 "angle_deg",
                                 "refined_cosine",
                                 "label",
+                                "sweep_dominance",
+                                "frame_margin",
+                                "resource_tier",
                             )
                             if key in pose and pose[key] is not None
                         }
@@ -6224,7 +6377,15 @@ class AlignToReferenceView(APIView):
                         if latest_edit >= 0
                         else scan_name
                     )
-                    snapshot_previous_edit_threshold(scan_metadata, previous_stem, previous_threshold)
+                    # scan_dir given: pin every older edit so the shifted threshold
+                    # below reaches only the new aligned edit (per-edit thresholds).
+                    snapshot_previous_edit_threshold(
+                        scan_metadata,
+                        previous_stem,
+                        previous_threshold,
+                        scan_dir=os.path.join(directory, "extracted", scan_name),
+                        scan_name=scan_name,
+                    )
                     scan_metadata['threshold'] = int(scan_metadata['threshold']) + int(alignment_shift)
                     scan_metadata['alignment_to'] = reference
                     scan_metadata['alignment_shift'] = float(alignment_shift)
@@ -6241,6 +6402,7 @@ class AlignToReferenceView(APIView):
                         dino_reg_result if method.lower() == 'dino-reg' else None,
                         scale_factor=scale_match,
                         compute=rigid_compute_record,
+                        dino_reg_opts=dino_reg_opts if method.lower() == 'dino-reg' else None,
                     )
                     # Use original_voxel_size: voxel_size may have been overwritten when resampling to reference spacing
                     scan_metadata['alignment_previous_voxel_size'] = original_voxel_size
@@ -6249,6 +6411,22 @@ class AlignToReferenceView(APIView):
                         scan_metadata['alignment_scale'] = float(scale_match)
                     else:
                         scan_metadata.pop('alignment_scale', None)
+
+                    # Rigid alignment quality: Dice of the aligned volume vs the reference at
+                    # their thresholds, measured once here for every method (same post-step
+                    # for ALPACA, ANTs, DINO-Reg, GPU Rigid, ...). The explorer ranks it live
+                    # against the other subjects aligned to this reference. Saved with the
+                    # rest of this subject's metadata, inside its transaction.
+                    rigid_quality_record = rigidAlignmentQuality.measure_record(
+                        rigid_quality_reference,
+                        transformed_data,
+                        scan_metadata['threshold'],
+                        rigidAlignmentQuality.aligned_edit_stem_after(scan_name, latest_edit),
+                    )
+                    if rigid_quality_record is not None:
+                        scan_metadata[rigidAlignmentQuality.RECORD_KEY] = rigid_quality_record
+                    else:
+                        scan_metadata.pop(rigidAlignmentQuality.RECORD_KEY, None)
                 
                     # Store calculated alignment parameters for future landmark inversion
                     # Determine padding variable based on method
@@ -6530,6 +6708,7 @@ class AlignToReferenceView(APIView):
                                 print(f"Could not resolve siblings for {scan_name}: {sib_err}")
                             elif siblings:
                                 print(f"Propagating alignment from {scan_name} to {len(siblings)} siblings: {siblings}")
+                                rigid_linked_op, rigid_source_stem = self._linked_rigid_op(directory, scan_name)
                                 for sibling_name in siblings:
                                     try:
                                         # Skip if sibling is already aligned
@@ -6552,6 +6731,17 @@ class AlignToReferenceView(APIView):
                                         if self._is_preserved_mesh_metadata(sib_metadata):
                                             linked_propagation_results.append({'scan_name': sibling_name, 'status': 'skipped', 'reason': 'preserved mesh'})
                                             print(f"  Sibling {sibling_name} is preserved mesh, skipping")
+                                            continue
+
+                                        # Linked sync guard: the rotation, padding and canvas below are in
+                                        # the voxel grid of the main's source edit. A sibling whose chain
+                                        # diverged (missing crop, extra rotation) would be misaligned.
+                                        sync_reason = check_linked_edit_in_sync(
+                                            directory, scan_name, rigid_source_stem, sibling_name, None
+                                        )
+                                        if sync_reason:
+                                            linked_propagation_results.append({'scan_name': sibling_name, 'status': 'skipped', 'reason': sync_reason})
+                                            print(f"  Sibling {sibling_name} skipped: {sync_reason}")
                                             continue
                                     
                                         # Load sibling's latest volume
@@ -6860,6 +7050,10 @@ class AlignToReferenceView(APIView):
                                                 sib_lossy_mask_temp = os.path.join(directory, "extracted", sibling_name, f"{sib_lossy_mask_edit_base}_mask.nii.gz")
                                                 atomic_nib_save(nib.Nifti1Image(sib_lossy_mask, reference_affine_data), sib_lossy_mask_dest)
                                     
+                                        record_linked_edit_op(
+                                            directory, sibling_name,
+                                            f"{sibling_name}_edit_{sib_new_edit}_aligned", rigid_linked_op,
+                                        )
                                         linked_propagation_results.append({
                                             'scan_name': sibling_name,
                                             'status': 'success',
@@ -6902,7 +7096,13 @@ class AlignToReferenceView(APIView):
             except Exception as e:
                 print(f"Error processing scan {scan_name}: {str(e)}")
                 continue
-        
+
+        if method.lower() == 'dino-reg':
+            # Give back the reference token cache (resource tier) kept across the batch.
+            from .dinoRegRigid import release_dino_reg_caches
+
+            release_dino_reg_caches()
+
         # Send progress update after each scan is processed
         channel_layer = get_channel_layer()
         if channel_layer is not None:
@@ -6965,6 +7165,12 @@ class InvertAlignmentLandmarksView(APIView):
         overwrite_existing = request.data.get('overwriteExistingLandmarks', True)
         if isinstance(overwrite_existing, str):
             overwrite_existing = overwrite_existing.lower() in ('1', 'true', 'yes')
+        # Landmark schemes: invert the active scheme's landmarks onto that same scheme's
+        # pre-alignment slot (other schemes are left untouched).
+        try:
+            scheme_id = resolve_request_scheme(request, directory)
+        except LandmarkSchemeError as exc:
+            return scheme_error_response(exc)
 
         extracted_path = os.path.join(directory, 'extracted')
         reference_subject = None
@@ -7040,6 +7246,7 @@ class InvertAlignmentLandmarksView(APIView):
                 result = self._process_subject(
                     directory, extracted_path, scan_name,
                     overwrite_existing=overwrite_existing,
+                    scheme_id=scheme_id,
                 )
                 results[scan_name] = result
             except Exception as e:
@@ -7067,6 +7274,7 @@ class InvertAlignmentLandmarksView(APIView):
     # new derivative file? Use an atomic_* helper and keep it inside that transaction.
     def _write_pre_alignment_landmarks(
         self, scan_dir, scan_name, landmarks_mm, overwrite_existing,
+        scheme_id=MAIN_SCHEME_ID,
     ):
         """
         Write inverted landmarks onto the pre-alignment edit/raw slot.
@@ -7075,7 +7283,7 @@ class InvertAlignmentLandmarksView(APIView):
         Returns status metadata for the response payload.
         """
         stem = resolve_pre_alignment_landmark_stem(scan_dir, scan_name)
-        attach_path = os.path.join(scan_dir, f'{stem}_landmarks.json')
+        attach_path = os.path.join(scan_dir, landmarks_filename(stem, scheme_id))
         if os.path.exists(attach_path) and not overwrite_existing:
             print(
                 f"[InvertAlignment] {scan_name}: pre-alignment landmarks already exist "
@@ -7119,6 +7327,7 @@ class InvertAlignmentLandmarksView(APIView):
                 update_landmarks_metadata=False,
                 metadata=metadata,
                 json_path=json_path,
+                scheme_id=scheme_id,
             )
             result['landmark_distances'] = distance_info
         except Exception as e:
@@ -7133,8 +7342,14 @@ class InvertAlignmentLandmarksView(APIView):
     def _process_subject(
         self, directory, extracted_path, scan_name,
         overwrite_existing=True,
+        scheme_id=MAIN_SCHEME_ID,
     ):
-        """Process a single subject: find latest pre-elastic landmarks and invert them."""
+        """Process a single subject: find latest pre-elastic landmarks and invert them.
+
+        scheme_id: landmark scheme read and written (landmarkSchemes.py).
+        """
+        # File-name tail of this scheme's landmark files, for the edit-number regexes below.
+        lm_tail = re.escape(landmarks_suffix(scheme_id))
         def _skip(reason):
             print(f"[InvertAlignment] {scan_name}: skipped ({reason})")
             return {'status': 'skipped', 'reason': reason}
@@ -7147,7 +7362,7 @@ class InvertAlignmentLandmarksView(APIView):
 
         # Respect overwrite guard before doing expensive inversion work.
         pre_stem = resolve_pre_alignment_landmark_stem(scan_dir, scan_name)
-        pre_landmarks_path = os.path.join(scan_dir, f'{pre_stem}_landmarks.json')
+        pre_landmarks_path = os.path.join(scan_dir, landmarks_filename(pre_stem, scheme_id))
         if os.path.exists(pre_landmarks_path) and not overwrite_existing:
             return _skip('pre-alignment landmarks already exist')
 
@@ -7157,13 +7372,13 @@ class InvertAlignmentLandmarksView(APIView):
         if _is_reference_subject(directory, scan_name):
             all_landmark_files = [
                 lf for lf in glob.glob(
-                    os.path.join(scan_dir, f'{scan_name}_edit_*_landmarks.json')
+                    os.path.join(scan_dir, landmarks_filename(f'{scan_name}_edit_*', scheme_id))
                 )
                 if '_landmark_distances' not in os.path.basename(lf)
             ]
             valid_candidates = []
             for lf in all_landmark_files:
-                m = re.search(r'_edit_(\d+)_[^.]+_landmarks\.json$', os.path.basename(lf))
+                m = re.search(r'_edit_(\d+)_[^.]+' + lm_tail + '$', os.path.basename(lf))
                 if not m:
                     continue
                 valid_candidates.append((int(m.group(1)), lf))
@@ -7181,6 +7396,7 @@ class InvertAlignmentLandmarksView(APIView):
 
             write_info = self._write_pre_alignment_landmarks(
                 scan_dir, scan_name, landmarks_mm, overwrite_existing,
+                scheme_id=scheme_id,
             )
             if write_info.get('status') == 'skipped':
                 return write_info
@@ -7205,7 +7421,7 @@ class InvertAlignmentLandmarksView(APIView):
         # --- Find all landmark files (excluding distance sidecars) ---
         all_landmark_files = [
             lf for lf in glob.glob(
-                os.path.join(scan_dir, f'{scan_name}_edit_*_landmarks.json')
+                os.path.join(scan_dir, landmarks_filename(f'{scan_name}_edit_*', scheme_id))
             )
             if '_landmark_distances' not in os.path.basename(lf)
         ]
@@ -7225,7 +7441,7 @@ class InvertAlignmentLandmarksView(APIView):
                 elastic_edit_nums.add(int(m.group(1)))
 
         for lf in all_landmark_files:
-            m = re.search(r'_edit_(\d+)_elastic_landmarks\.json$', os.path.basename(lf))
+            m = re.search(r'_edit_(\d+)_elastic' + lm_tail + '$', os.path.basename(lf))
             if m:
                 elastic_edit_nums.add(int(m.group(1)))
 
@@ -7234,7 +7450,7 @@ class InvertAlignmentLandmarksView(APIView):
         # --- Pick latest landmark file before elastic edits ---
         valid_candidates = []
         for lf in all_landmark_files:
-            m = re.search(r'_edit_(\d+)_[^.]+_landmarks\.json$', os.path.basename(lf))
+            m = re.search(r'_edit_(\d+)_[^.]+' + lm_tail + '$', os.path.basename(lf))
             if not m:
                 continue
             edit_num = int(m.group(1))
@@ -7263,6 +7479,7 @@ class InvertAlignmentLandmarksView(APIView):
 
         write_info = self._write_pre_alignment_landmarks(
             scan_dir, scan_name, inverted_mm, overwrite_existing,
+            scheme_id=scheme_id,
         )
         if write_info.get('status') == 'skipped':
             return write_info
@@ -7631,6 +7848,11 @@ class ExportInvertedLandmarksView(APIView):
                     {'error': 'No directory provided'},
                     status=status.HTTP_400_BAD_REQUEST
                 )
+            # Landmark schemes: export the active scheme's pre-alignment landmarks only.
+            try:
+                scheme_id = resolve_request_scheme(request, directory)
+            except LandmarkSchemeError as exc:
+                return scheme_error_response(exc)
 
             extracted_dir = os.path.join(directory, 'extracted')
             if not os.path.exists(extracted_dir):
@@ -7667,7 +7889,7 @@ class ExportInvertedLandmarksView(APIView):
                     continue
 
                 stem = resolve_pre_alignment_landmark_stem(sub_path, scan_name)
-                landmarks_path = os.path.join(sub_path, f'{stem}_landmarks.json')
+                landmarks_path = os.path.join(sub_path, landmarks_filename(stem, scheme_id))
                 if not os.path.exists(landmarks_path):
                     print(
                         f"Skipping {scan_name}: no pre-alignment landmarks "
@@ -7686,6 +7908,10 @@ class ExportInvertedLandmarksView(APIView):
                             landmarks_dict[f'{prefix}landmark_{i}'] = lm['position']
                         else:
                             landmarks_dict[f'landmark_{i}'] = lm
+
+                    # Export frame (X, Y, Z): voxel subjects swap axes 0 and 2 so the
+                    # coordinates sit on Download Mesh (coordinateFrames landmark export frame).
+                    landmarks_dict = landmark_positions_to_export_frame(landmarks_dict, metadata)
 
                     if landmarks_dict:
                         row = {'Subject': scan_name}
@@ -7723,7 +7949,8 @@ class ExportInvertedLandmarksView(APIView):
             temp_dir = os.path.join(directory, '.temp')
             os.makedirs(temp_dir, exist_ok=True)
 
-            csv_filename = f"pre_alignment_landmarks_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+            # Custom schemes tag the name so exports of different schemes never collide.
+            csv_filename = f"pre_alignment_landmarks{export_name_tag(directory, scheme_id)}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
             csv_path = os.path.join(temp_dir, csv_filename)
 
             print(f"Writing CSV to temporary file: {csv_path}")

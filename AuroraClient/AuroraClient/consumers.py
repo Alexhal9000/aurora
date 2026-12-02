@@ -11,12 +11,14 @@ class ProgressConsumer(AsyncWebsocketConsumer):
         await self.channel_layer.group_discard("progress_group", self.channel_name)
 
     async def send_progress(self, event):
-        progress = event['progress']
-        scan_name = event['scan_name']
-        thetype = event['type']
-        current = event['current']
-        total = event['total']
-        custom_message = event['custom_message']
+        # Tolerant of incomplete events (2026-11-27): a missing key used to raise KeyError,
+        # which killed this socket and with it every tool's progress bar.
+        progress = event.get('progress', 0)
+        scan_name = event.get('scan_name', '')
+        thetype = event.get('type', 'send_progress')
+        current = event.get('current', 0)
+        total = event.get('total', 0)
+        custom_message = event.get('custom_message', '')
         payload = {
             'type': thetype,
             'progress': progress,
@@ -32,6 +34,7 @@ class ProgressConsumer(AsyncWebsocketConsumer):
             'best_checkpoint',
             'run_status',
             'timing',  # 'elapsed': staged tool, show time elapsed instead of an ETA
+            'resource_tier',  # {level, reason}: "Optimized" capsule (resource-aware tools)
         ):
             if extra_key in event:
                 payload[extra_key] = event[extra_key]

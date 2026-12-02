@@ -3,15 +3,22 @@ DINO-Reg rigid alignment (inspired by Song et al., IEEE TMI 2025 / MICCAI 2024).
 
 Two-pass orientation (centroid-locked, proper rotations only — no mirrors):
 
-  Pass 1 (cheap, image-space): 24 octahedral 90° relabels of a small FG canvas
-  (≈96³, axial DINO at 32×24, ~10 slices). Encode *after* posing so ViT sees
-  the candidate slice geometry. Pick the cube with best masked token cosine.
+  Pass 1 (orientation; DINOv3 only, see ``_semantic_plane_sweep``):
+    propose — semantic plane sweep: for ~512 near-uniform 3D rotations, the
+      moving scan's oblique centroid planes (mean-projected slabs) are compared
+      with the reference's three canonical planes by masked DINO token cosine;
+      the best rotations are clustered statistically, and the top clusters plus
+      their 180° flips are re-scored with depth-ordered slices and hill-climbed;
+    decide — each hypothesis frame (best seed, its 180° flips, runner-up) gets a
+      cheap tri-planar joint-PCA encode; the highest 3D feature cosine wins
+      (2D views cannot separate flips of near-symmetric anatomy).
+    This replaced 24 octahedral 90° relabels (2026-11): scans ~45° off the array
+    axes were 43-44° from every relabel and failed (Bmp6 V3359, C57 #134).
 
-  Pass 2 (expensive, once): tri-planar DINOv3 at the highest grid that fits,
-  streamed into one ``(H,W,D,24)`` PCA buffer (never a full 1024-D RAM volume).
-  Adam refines the winning cube. If the cube is a weak winner or refine cosine
-  stays poor, multi-K cluster CoM Kabsch (the path that already worked for
-  ~80% of subjects) is scored on the same cosine and refined.
+  Pass 2 (expensive, once): rotate the moving scan into the chosen frame,
+  tri-planar DINOv3 at the highest grid that fits, streamed into one
+  ``(H,W,D,24)`` PCA buffer (never a full 1024-D RAM volume), then multi-K
+  cluster CoM Kabsch (residual) scored on feature cosine and Adam refine.
 
   Last resort: patch-NN feature pyramid.
   Apply: ``p_fixed = R @ p_moving + t`` via the shared scipy canvas warp.
@@ -36,18 +43,45 @@ from .dinoReg.loader import (
 )
 from .registrationTools import RegistrationTools
 from .lowMemoryVolumeOps import normalize_input_without_float_copy  # identical lower-memory volume steps
-from .torchCompute import cuda_free_and_total_bytes, empty_device_cache, is_cuda_memory_error
+from .torchCompute import (
+    empty_device_cache,
+    gpu_free_and_total_bytes,
+    gpu_memory_held_bytes,
+    gpu_memory_summary,
+    is_cuda_memory_error,
+    memory_error_summary,
+    synchronize_device,
+)
 REG_FEATURE_DIM = 24
+# Minimum slice spacing of the pass-2 tri-planar encode. The actual spacing is
+# matched to the in-plane DINO token pitch (``_token_pitch_slice_gap``): sampling
+# slices more densely than one token is wide re-encodes the same features.
 SLICE_GAP = 2
 # Pass 2: try the largest ViT grid first (112×96 ≈ paper's high setting).
 # Smaller entries are CUDA/host OOM fallbacks only.
 FEAT_GRID_CANDIDATES = ((112, 96), (96, 84), (80, 70), (48, 40))
-# Pass 1 octahedral: tiny isotropic FG canvas + few axial slices + modest tokens.
-OCTAHEDRAL_CANVAS = 96
-OCTAHEDRAL_SLICES = 10
-OCTAHEDRAL_FEAT_GRID = (32, 24)
-OCTAHEDRAL_SCORE_MARGIN = 0.02
-OCTAHEDRAL_MIN_COSINE = 0.12
+# Pass 1 semantic plane sweep (``_semantic_plane_sweep``). Benchmarked 2026-11
+# (dino_bench_20261117): 23/23 ground-truth pairs within 3° at low resolution.
+SWEEP_SOURCE_MAX_SIDE = 192  # stride each foreground crop to <= this many voxels
+SWEEP_PLANE_PIXELS = 96  # plane images are sampled on a 96×96 mm-isotropic grid
+SWEEP_FEAT_GRID = 32  # fine stage token grid (32×32)
+SWEEP_SLAB_OFFSETS = (-0.08, 0.0, 0.08)  # fine stage: depth-ordered slices (× extent)
+SWEEP_COARSE_N = 512  # coarse rotations (worst-case gap to the truth ≈ 29°)
+SWEEP_COARSE_SLAB_HALF = 0.25  # coarse stage: mean projection of ±25% of the extent
+SWEEP_COARSE_FEAT_GRID = 24
+SWEEP_PROJECTION_PLANES = 9  # planes averaged per projected slab
+SWEEP_TOKEN_MIN_COVER = 0.05  # token is foreground when >= 5% of its footprint is
+SWEEP_TOP_FRACTION = 0.06
+SWEEP_CLUSTER_DEG = 25.0
+SWEEP_SOFTMAX_TAU = 0.01
+SWEEP_SEEDS = 3
+SWEEP_LOCAL_STEPS = (10.0, 5.0)  # hill-climb step sizes (degrees)
+SWEEP_LOCAL_MAX_MOVES = 3
+# Pass 1 decision: cheap tri-planar encode per orientation hypothesis.
+HYPOTHESIS_FEAT_GRID = (48, 40)
+HYPOTHESIS_SLICE_GAP = 6
+# Sweep seeds closer than this in score are reported as a weak (close) orientation.
+ORIENTATION_WEAK_MARGIN = 0.02
 # After Adam, below this we still try multi-K cluster CoMs.
 REFINED_COSINE_CLUSTER_FALLBACK = 0.28
 # Starting hint only — actual batch is probed per (feat_h, feat_w) and shrunk on OOM.
@@ -59,7 +93,8 @@ CPU_ENCODE_BATCH = 4
 # Apple GPU (MPS) shares system RAM and may page instead of raising OOM, so the
 # probe stops here rather than at ENCODE_BATCH_MAX.
 MPS_ENCODE_BATCH_MAX = 8
-# VRAM headroom kept free on CUDA: the probe only accepts a batch whose
+# VRAM headroom kept free on CUDA and on the Apple GPU (MPS, unified memory,
+# budget from torchCompute.mps_free_and_total_bytes): the probe only accepts a batch whose
 # measured peak (encoder forward + the L2-normalised float32 copy made right
 # after it) fits in the driver's free memory minus this margin. Without it the
 # probe took the largest batch that *just* fitted, and the desktop / browser
@@ -239,18 +274,24 @@ def _is_cuda_oom(exc) -> bool:
     return is_cuda_memory_error(exc)
 
 
-def _batch_oom_exhausted(label, input_h, input_w):
+def _batch_oom_exhausted(label, input_h, input_w, cause=None):
     """Raised when even a single slice does not fit: the caller's grid fallback
-    (``_encode_pair_highest_res``) catches the "out of memory" text."""
+    (``_encode_pair_highest_res``) catches the "out of memory" text.
+
+    ``cause``: first line of the original PyTorch error, kept in the message so
+    the log shows what really failed (CUDA OOM, MPS OOM, cuBLAS alloc, ...).
+    """
     return RuntimeError(
         f"CUDA out of memory: {label} cannot encode one {int(input_h)}x{int(input_w)} "
         "slice in the free GPU memory"
+        + (f" ({cause})" if cause else "")
     )
 
 
-def _shrink_encode_batch(bs, scan_name=None, label="encode"):
+def _shrink_encode_batch(bs, scan_name=None, label="encode", reason=None):
     """
-    After a CUDA OOM: free cache and return a smaller batch size.
+    After a GPU OOM (CUDA or MPS): free cache and return a smaller batch size.
+    ``reason`` (the error's first line) is logged with the retry.
 
     Returns the new size, or ``None`` if already at 1 (caller should re-raise).
     Caller must NOT advance the slice cursor — retry the same unprocessed range.
@@ -263,7 +304,8 @@ def _shrink_encode_batch(bs, scan_name=None, label="encode"):
         return None
     _log(
         scan_name,
-        f"{label}: CUDA OOM at batch={bs}, retrying unprocessed slices with batch={new_bs}",
+        f"{label}: GPU OOM at batch={bs}, retrying unprocessed slices with batch={new_bs}"
+        + (f" [{reason}]" if reason else ""),
     )
     return new_bs
 
@@ -283,7 +325,10 @@ def _probe_encode_batch_size(
 
     Tries 1, 2, 4, … up to ``max_bs`` (and ``max_bs`` itself if not a power of two).
     On OOM, keeps the last successful size. A failed probe never advances work —
-    it only discards the trial batch.
+    it only discards the trial batch. If even one slice does not fit, raises the
+    same "out of memory" error as the encode loops (``_batch_oom_exhausted``),
+    so the grid fallback moves on at once instead of running the real encode
+    with a batch of 1 that has just failed.
     """
     import torch
 
@@ -309,26 +354,33 @@ def _probe_encode_batch_size(
             break
         c = nxt
 
-    # CUDA: VRAM budget = driver-reported free memory minus a safety margin
-    # (VRAM_MARGIN_*). mem_get_info counts every process, so memory taken by
-    # the desktop or the browser is respected too. Each candidate's cost is the
-    # growth of this process's reserved memory over the trial, i.e. what it
-    # really takes from the driver. A batch is accepted only if that cost fits
-    # the budget; batches predicted (linearly) to exceed it are never tried, so
-    # the probe never pushes the GPU to its limit (on Windows an over-full GPU
-    # spills into slow shared system memory instead of failing).
-    is_cuda = torch.device(device).type == "cuda"
+    # VRAM budget = free device memory minus a safety margin (VRAM_MARGIN_*).
+    # CUDA: driver-reported free memory (mem_get_info counts every process, so
+    # memory taken by the desktop or the browser is respected too).
+    # Apple GPU (MPS): unified memory, so free = Metal's recommended working
+    # set minus what this process already holds, capped by the RAM macOS still
+    # reports available (torchCompute.mps_free_and_total_bytes).
+    # Each candidate's cost is the growth of this process's held device memory
+    # over the trial (CUDA: peak reserved; MPS: Metal memory incl. the cache,
+    # which keeps the trial's freed intermediates until _empty_cache), i.e.
+    # what it really takes. A batch is accepted only if that cost fits the
+    # budget; batches predicted (linearly) to exceed it are never tried, so the
+    # probe never pushes the GPU to its limit (on Windows an over-full GPU
+    # spills into slow shared system memory, on a Mac it swaps, instead of failing).
+    kind = torch.device(device).type
+    is_cuda = kind == "cuda"
+    measures = kind in ("cuda", "mps")
     budget = None
-    if is_cuda:
+    if measures:
         _empty_cache()
-        info = cuda_free_and_total_bytes(device)
+        info = gpu_free_and_total_bytes(device)
         if info is not None:
             free_b, total_b = info
             margin = max(VRAM_MARGIN_MIN_BYTES, int(VRAM_MARGIN_FRACTION * total_b))
             budget = max(0, free_b - margin)
             _log(
                 scan_name,
-                f"{label}: GPU free {free_b / 1024 ** 3:.2f} of {total_b / 1024 ** 3:.2f} GB, "
+                f"{label}: {kind.upper()} free {free_b / 1024 ** 3:.2f} of {total_b / 1024 ** 3:.2f} GB, "
                 f"margin {margin / 1024 ** 3:.2f} GB -> encode budget {budget / 1024 ** 3:.2f} GB",
             )
 
@@ -336,27 +388,39 @@ def _probe_encode_batch_size(
     best_cost = 0
     tried = set()
 
+    failure = {}
+
     def _trial(n):
-        """Encode n copies of the sample; return the reserved-memory cost or None on OOM."""
+        """Encode n copies of the sample; return the held-memory cost or None on OOM.
+
+        On OOM the error's first line is kept in ``failure["cause"]``.
+        """
         failed = False
         cost = 0
         batch = np.stack([sample] * int(n), axis=0)
-        if is_cuda:
-            torch.cuda.synchronize(device)
-            reserved0 = torch.cuda.memory_reserved(device)
-            torch.cuda.reset_peak_memory_stats(device)
+        held0 = None
+        if measures:
+            synchronize_device(device)
+            held0 = gpu_memory_held_bytes(device)
+            if is_cuda:
+                torch.cuda.reset_peak_memory_stats(device)
         try:
             toks = _encode_slice_batch_gpu(model, device, batch, input_h, input_w)
             # The real loops normalise right after encoding; include that copy.
             toks = _l2_normalize_tokens_bnC(toks)
-            if is_cuda:
-                torch.cuda.synchronize(device)
-                cost = int(torch.cuda.max_memory_reserved(device) - reserved0)
+            if measures and held0 is not None:
+                synchronize_device(device)
+                if is_cuda:
+                    cost = int(torch.cuda.max_memory_reserved(device) - held0)
+                else:
+                    held1 = gpu_memory_held_bytes(device)
+                    cost = int(held1 - held0) if held1 is not None else 0
             del toks
         except RuntimeError as exc:
             if not _is_cuda_oom(exc):
                 raise
             failed = True
+            failure["cause"] = memory_error_summary(exc)
         # Freed outside the except block so the traceback does not pin tensors.
         _empty_cache()
         return None if failed else max(cost, 0)
@@ -374,6 +438,15 @@ def _probe_encode_batch_size(
         tried.add(cand)
         cost = _trial(cand)
         if cost is None:
+            if cand == 1:
+                # Not even one slice fits at this grid: say why and let the
+                # caller's grid fallback try a smaller grid right away.
+                _log(
+                    scan_name,
+                    f"{label}: one {int(input_h)}x{int(input_w)} slice does not fit "
+                    f"[{failure.get('cause', 'out of memory')}]; {gpu_memory_summary(device)}",
+                )
+                raise _batch_oom_exhausted(label, input_h, input_w, cause=failure.get("cause"))
             break
         if budget is not None and cost > budget and cand > 1:
             break
@@ -521,6 +594,175 @@ def _project_tokens_gpu(tokens_bnC, mean_1C, basis_Ck):
     return (tokens_bnC - mean_1C.view(1, 1, -1)) @ basis_Ck
 
 
+# ---------------------------------------------------------------------------
+# Resource-aware reference token cache (see torchCompute.choose_resource_tier)
+# ---------------------------------------------------------------------------
+# The reference (fixed) scan is encoded identically for every orientation
+# hypothesis and for every scan of a batch aligned to it. When spare host RAM
+# allows, its L2-normalized float32 DINOv3 patch tokens are kept and reused:
+# the same tokens the GPU produced, so poses do not change (up to GPU kernel
+# choice for different batch sizes, which already varies run to run).
+# Only reference tokens are cached; anything that depends on the moving scan
+# (the joint PCA basis, projections) is always recomputed.
+
+
+class _ReferenceTokenCache:
+    """Raw reference tokens keyed by (reference key, plane, token grid) and slice index."""
+
+    def __init__(self):
+        self.ref_key = None
+        self.limit = 0
+        self.nbytes = 0
+        self.store = {}
+
+    def configure(self, ref_key, limit_bytes):
+        """Use for ``ref_key`` with at most ``limit_bytes``; a new reference clears it."""
+        if ref_key != self.ref_key:
+            self.clear()
+            self.ref_key = ref_key
+        self.limit = max(0, int(limit_bytes))
+        if self.nbytes > self.limit:
+            # RAM got tight since the last scan: give everything back.
+            self.store.clear()
+            self.nbytes = 0
+
+    def get(self, ns, sid):
+        return self.store.get((ns, int(sid)))
+
+    def put(self, ns, sid, tokens):
+        if self.nbytes + tokens.nbytes <= self.limit:
+            self.store[(ns, int(sid))] = tokens
+            self.nbytes += tokens.nbytes
+
+    def clear(self):
+        self.store.clear()
+        self.nbytes = 0
+        self.limit = 0
+        self.ref_key = None
+
+
+_REF_TOKEN_CACHE = _ReferenceTokenCache()
+_RESOURCE_TIER = None  # tier dict of the current/last run (progress UI, provenance)
+
+
+def current_resource_tier():
+    """Resource tier of the running DINO-Reg job ({level, reason, ...}) or None."""
+    return dict(_RESOURCE_TIER) if _RESOURCE_TIER else None
+
+
+def release_dino_reg_caches():
+    """Free the cached reference tokens (call when a batch of alignments ends)."""
+    global _RESOURCE_TIER
+    _REF_TOKEN_CACHE.clear()
+    _RESOURCE_TIER = None
+    import gc
+
+    gc.collect()
+
+
+# Tests may force a tier ("generous" / "standard" / "limited"); None = decide from RAM.
+RESOURCE_TIER_OVERRIDE = None
+
+
+def _reference_token_bytes(fixed_shape, feat_hw, gap, embed_dim):
+    """Upper bound of the float32 raw tokens of one tri-planar encode of the reference."""
+    h, w, d = (int(v) for v in fixed_shape)
+    fh, fw = (int(v) for v in feat_hw)
+    fd = _feat_depth_for_axis(fh, h, w, d)
+    g = max(1, int(gap))
+    n_tokens = (
+        int(np.ceil(d / g)) * fh * fw      # axial slices
+        + int(np.ceil(w / g)) * fh * fd    # coronal slices
+        + int(np.ceil(h / g)) * fw * fd    # sagittal slices
+    )
+    return int(n_tokens) * int(embed_dim) * 4
+
+
+def _plan_reference_cache(fixed_crop, fixed_mask_c, fixed_vs, working_voxels, embed_dim, scan_name=None):
+    """
+    Choose the resource tier for this scan and (re)configure the reference token cache.
+
+    generous: the reference's tokens for the orientation decision and pass 2 fit;
+    standard: only the orientation-decision tokens fit; limited: no cache.
+    Re-evaluated for every scan: RAM the cache already holds counts as available
+    to it, and a shrinking budget empties the cache. Returns (cache key or None, tier).
+    """
+    global _RESOURCE_TIER
+    import hashlib
+
+    from .torchCompute import (
+        RESOURCE_TIER_GENEROUS,
+        RESOURCE_TIER_LIMITED,
+        RESOURCE_TIER_STANDARD,
+        choose_resource_tier,
+    )
+
+    hyp_bytes = _reference_token_bytes(fixed_crop.shape, HYPOTHESIS_FEAT_GRID, HYPOTHESIS_SLICE_GAP, embed_dim)
+    full_gap = _token_pitch_slice_gap(fixed_crop.shape, fixed_crop.shape, *FEAT_GRID_CANDIDATES[0])
+    full_bytes = _reference_token_bytes(fixed_crop.shape, FEAT_GRID_CANDIDATES[0], full_gap, embed_dim)
+    # Working memory the run still needs (float32 copies, rotated canvases, feature grids).
+    reserve = 6 * int(working_voxels) * 4 - int(_REF_TOKEN_CACHE.nbytes)
+    options = [
+        (RESOURCE_TIER_GENEROUS, full_bytes + hyp_bytes,
+         "reference DINOv3 tokens kept in RAM for the orientation decision and pass 2"),
+        (RESOURCE_TIER_STANDARD, hyp_bytes,
+         "reference DINOv3 tokens kept in RAM for the orientation decision"),
+        (RESOURCE_TIER_LIMITED, 0, "streaming encode, no spare RAM for caches"),
+    ]
+    if RESOURCE_TIER_OVERRIDE:
+        need = {t: b for t, b, _ in options}[RESOURCE_TIER_OVERRIDE]
+        desc = {t: d for t, _, d in options}[RESOURCE_TIER_OVERRIDE]
+        tier = {"level": RESOURCE_TIER_OVERRIDE, "bytes": int(need), "budget": None,
+                "reason": f"{desc} (forced)"}
+    else:
+        tier = choose_resource_tier(options, reserve_bytes=reserve)
+    if tier["level"] == RESOURCE_TIER_LIMITED:
+        _REF_TOKEN_CACHE.clear()
+        key = None
+    else:
+        h = hashlib.blake2b(digest_size=16)
+        h.update(repr((fixed_crop.shape, float(fixed_vs), REG_FEATURE_DIM)).encode())
+        h.update(np.ascontiguousarray(fixed_crop, dtype=np.float32).tobytes())
+        h.update(np.packbits(np.asarray(fixed_mask_c, dtype=bool)).tobytes())
+        key = h.hexdigest()
+        reused = _REF_TOKEN_CACHE.ref_key == key and _REF_TOKEN_CACHE.nbytes > 0
+        _REF_TOKEN_CACHE.configure(key, int(tier["bytes"] * 1.05))
+        tier["reused_bytes"] = int(_REF_TOKEN_CACHE.nbytes) if reused else 0
+    _RESOURCE_TIER = tier
+    _log(scan_name, f"resource tier: {tier['level']} — {tier['reason']}")
+    return key, tier
+
+
+def _encode_tokens_l2(model, device, volume, batch_ids, input_h, input_w, cache_ns=None):
+    """
+    L2-normalized DINOv3 patch tokens (B, N, C) on ``device`` for the axial slices
+    ``batch_ids`` of ``volume``. With ``cache_ns`` (reference scan only), slices
+    already in the reference token cache are not re-encoded, and new ones are
+    stored while the cache budget lasts.
+    """
+    import torch
+
+    if cache_ns is None or _REF_TOKEN_CACHE.limit <= 0:
+        batch = np.stack([volume[:, :, sid] for sid in batch_ids], axis=0)
+        return _l2_normalize_tokens_bnC(
+            _encode_slice_batch_gpu(model, device, batch, input_h, input_w)
+        )
+    found = {sid: _REF_TOKEN_CACHE.get(cache_ns, sid) for sid in batch_ids}
+    missing = [sid for sid in batch_ids if found[sid] is None]
+    if missing:
+        batch = np.stack([volume[:, :, sid] for sid in missing], axis=0)
+        toks = _l2_normalize_tokens_bnC(
+            _encode_slice_batch_gpu(model, device, batch, input_h, input_w)
+        )
+        toks_np = toks.detach().cpu().numpy()
+        del toks
+        for row, sid in enumerate(missing):
+            # A copy, so the cache's byte count is the memory it really holds.
+            found[sid] = np.array(toks_np[row], copy=True)
+            _REF_TOKEN_CACHE.put(cache_ns, sid, found[sid])
+    return torch.from_numpy(np.stack([found[sid] for sid in batch_ids], axis=0)).to(device)
+
+
 def _sample_axial_tokens_for_pca(
     volume,
     model,
@@ -534,10 +776,12 @@ def _sample_axial_tokens_for_pca(
     label="sample",
     batch_size=ENCODE_BATCH_SIZE,
     rng=None,
+    cache_ns=None,
 ):
     """
     Encode a sparse set of axial slices and return up to ``max_tokens`` L2-normalized
     FG patch tokens (N, C) on CPU — never allocates a full feature volume.
+    ``cache_ns``: reference-token cache namespace (reference scan only).
     """
     import torch
 
@@ -558,21 +802,21 @@ def _sample_axial_tokens_for_pca(
     i0 = 0
     while i0 < len(encode_idx) and n_kept < int(max_tokens):
         batch_ids = encode_idx[i0:i0 + bs]
-        batch = np.stack([volume[:, :, sid] for sid in batch_ids], axis=0)
         oom = False
         try:
-            toks = _encode_slice_batch_gpu(model, device, batch, input_h, input_w)
-            toks = _l2_normalize_tokens_bnC(toks)
+            toks = _encode_tokens_l2(
+                model, device, volume, batch_ids, input_h, input_w, cache_ns=cache_ns
+            )
         except RuntimeError as exc:
             if not _is_cuda_oom(exc):
                 raise
-            oom = True
+            oom = memory_error_summary(exc)
         if oom:
             # Shrink outside the except block so the traceback frees its tensors.
             toks = None
-            new_bs = _shrink_encode_batch(bs, scan_name=scan_name, label=label)
+            new_bs = _shrink_encode_batch(bs, scan_name=scan_name, label=label, reason=oom)
             if new_bs is None:
-                raise _batch_oom_exhausted(label, input_h, input_w)
+                raise _batch_oom_exhausted(label, input_h, input_w, cause=oom)
             bs = new_bs
             continue  # retry same unprocessed encode_idx[i0:]
         # toks: (B, feat_h*feat_w, C)
@@ -629,10 +873,12 @@ def _encode_axial_project_into(
     scan_name=None,
     label="volume",
     batch_size=ENCODE_BATCH_SIZE,
+    cache_ns=None,
 ):
     """
     Encode axial slices, L2-normalize, PCA-project on GPU, write into ``out_hwzd``
-    of shape (feat_h, feat_w, D, k). Only one batch of 1024-D tokens exists at a time.
+    of shape (feat_h, feat_w, D, k). Only one batch of 1024-D tokens exists at a time
+    (plus, for the reference scan, its cached tokens when ``cache_ns`` is given).
     """
     import torch
 
@@ -648,23 +894,23 @@ def _encode_axial_project_into(
     step = 0
     while i0 < len(encode_idx):
         batch_ids = encode_idx[i0:i0 + bs]
-        batch = np.stack([volume[:, :, sid] for sid in batch_ids], axis=0)
         oom = False
         try:
-            toks = _encode_slice_batch_gpu(model, device, batch, input_h, input_w)
-            toks = _l2_normalize_tokens_bnC(toks)
+            toks = _encode_tokens_l2(
+                model, device, volume, batch_ids, input_h, input_w, cache_ns=cache_ns
+            )
             proj = _project_tokens_gpu(toks, mean_1C, basis_Ck)
             proj_np = proj.detach().cpu().numpy().astype(np.float32)
             del toks, proj
         except RuntimeError as exc:
             if not _is_cuda_oom(exc):
                 raise
-            oom = True
+            oom = memory_error_summary(exc)
         if oom:
             toks = proj = None
-            new_bs = _shrink_encode_batch(bs, scan_name=scan_name, label=label)
+            new_bs = _shrink_encode_batch(bs, scan_name=scan_name, label=label, reason=oom)
             if new_bs is None:
-                raise _batch_oom_exhausted(label, input_h, input_w)
+                raise _batch_oom_exhausted(label, input_h, input_w, cause=oom)
             bs = new_bs
             continue  # retry same unprocessed encode_idx[i0:] — do not skip
         for row, sid in enumerate(batch_ids):
@@ -694,6 +940,7 @@ def encode_volume_axial_pca_stream(
     scan_name=None,
     label="volume",
     batch_size=ENCODE_BATCH_SIZE,
+    cache_ns=None,
 ):
     """Axial DINOv2 → PCA-k grid ``(feat_h, feat_w, D, k)`` without a 1024-D RAM volume."""
     volume = np.asarray(volume, dtype=np.float32)
@@ -703,6 +950,7 @@ def encode_volume_axial_pca_stream(
         volume, model, device, feat_h, feat_w, gap, mask,
         mean_1C, basis_Ck, out,
         scan_name=scan_name, label=label, batch_size=batch_size,
+        cache_ns=None if cache_ns is None else (cache_ns, "ax", feat_h, feat_w),
     )
     return out
 
@@ -720,6 +968,7 @@ def encode_volume_coronal_pca_stream(
     scan_name=None,
     label="volume",
     batch_size=ENCODE_BATCH_SIZE,
+    cache_ns=None,
 ):
     """Coronal DINOv2 → PCA-k, resized onto the axial ``(feat_h, feat_w, D, k)`` grid."""
     volume = np.asarray(volume, dtype=np.float32)
@@ -734,6 +983,7 @@ def encode_volume_coronal_pca_stream(
         vol_p, model, device, feat_h, feat_d, gap, mask_p,
         mean_1C, basis_Ck, tmp,
         scan_name=scan_name, label=f"{label}-cor", batch_size=batch_size,
+        cache_ns=None if cache_ns is None else (cache_ns, "cor", feat_h, feat_d),
     )
     feat = np.transpose(tmp, (0, 2, 1, 3))  # (feat_h, W, feat_d, k)
     del tmp
@@ -753,6 +1003,7 @@ def encode_volume_sagittal_pca_stream(
     scan_name=None,
     label="volume",
     batch_size=ENCODE_BATCH_SIZE,
+    cache_ns=None,
 ):
     """Sagittal DINOv2 → PCA-k, resized onto the axial ``(feat_h, feat_w, D, k)`` grid."""
     volume = np.asarray(volume, dtype=np.float32)
@@ -766,6 +1017,7 @@ def encode_volume_sagittal_pca_stream(
         vol_p, model, device, feat_w, feat_d, gap, mask_p,
         mean_1C, basis_Ck, tmp,
         scan_name=scan_name, label=f"{label}-sag", batch_size=batch_size,
+        cache_ns=None if cache_ns is None else (cache_ns, "sag", feat_w, feat_d),
     )
     feat = np.transpose(tmp, (2, 0, 1, 3))  # (H, feat_w, feat_d, k)
     del tmp
@@ -785,6 +1037,7 @@ def encode_pair_triplanar_joint_pca(
     n_components=REG_FEATURE_DIM,
     scan_name=None,
     batch_size=ENCODE_BATCH_SIZE,
+    fixed_cache_key=None,
 ):
     """
     Memory-efficient tri-planar encode + joint PCA for a moving/fixed pair.
@@ -798,6 +1051,9 @@ def encode_pair_triplanar_joint_pca(
 
     Batch size is ramp-probed per feature grid shape (largest that fits VRAM).
     Mid-run OOMs shrink the batch and retry the same unprocessed slices.
+
+    ``fixed_cache_key`` (content key of ``fixed_volume`` + ``fixed_mask``) lets the
+    reference scan's raw tokens come from / go to the reference token cache.
 
     Returns ``(mov_feat_hwzk, fix_feat_hwzk)``.
     """
@@ -842,9 +1098,9 @@ def encode_pair_triplanar_joint_pca(
     # One sparse harvest per subject × plane (6 views), then a single PCA fit.
     budget = max(8_000, int(MAX_PCA_FIT_TOKENS) // 6)
     samples = []
-    for vol, msk, tag in (
-        (moving_volume, moving_mask, "moving"),
-        (fixed_volume, fixed_mask, "fixed"),
+    for vol, msk, tag, ckey in (
+        (moving_volume, moving_mask, "moving", None),
+        (fixed_volume, fixed_mask, "fixed", fixed_cache_key),
     ):
         vol = np.asarray(vol, dtype=np.float32)
         hh, ww, dd = vol.shape
@@ -853,6 +1109,7 @@ def encode_pair_triplanar_joint_pca(
             _sample_axial_tokens_for_pca(
                 vol, model, device, feat_h, feat_w, gap, msk, budget,
                 scan_name=scan_name, label=f"{tag}-ax-pca", batch_size=bs_ax, rng=rng,
+                cache_ns=None if ckey is None else (ckey, "ax", feat_h, feat_w),
             )
         )
         vol_c = np.transpose(vol, (0, 2, 1))
@@ -861,6 +1118,7 @@ def encode_pair_triplanar_joint_pca(
             _sample_axial_tokens_for_pca(
                 vol_c, model, device, feat_h, fd, gap, msk_c, budget,
                 scan_name=scan_name, label=f"{tag}-cor-pca", batch_size=bs_cor, rng=rng,
+                cache_ns=None if ckey is None else (ckey, "cor", feat_h, fd),
             )
         )
         vol_s = np.transpose(vol, (1, 2, 0))
@@ -869,6 +1127,7 @@ def encode_pair_triplanar_joint_pca(
             _sample_axial_tokens_for_pca(
                 vol_s, model, device, feat_w, fd, gap, msk_s, budget,
                 scan_name=scan_name, label=f"{tag}-sag-pca", batch_size=bs_sag, rng=rng,
+                cache_ns=None if ckey is None else (ckey, "sag", feat_w, fd),
             )
         )
 
@@ -884,23 +1143,23 @@ def encode_pair_triplanar_joint_pca(
     del fit
     gc.collect()
 
-    def _fuse_one(volume, mask, tag):
+    def _fuse_one(volume, mask, tag, ckey=None):
         ax = encode_volume_axial_pca_stream(
             volume, model, device, feat_h, feat_w, mean_1C, basis_Ck,
             gap=gap, mask=mask, scan_name=scan_name, label=f"{tag}-ax",
-            batch_size=bs_ax,
+            batch_size=bs_ax, cache_ns=ckey,
         )
         co = encode_volume_coronal_pca_stream(
             volume, model, device, feat_h, feat_w, mean_1C, basis_Ck,
             gap=gap, mask=mask, scan_name=scan_name, label=tag,
-            batch_size=bs_cor,
+            batch_size=bs_cor, cache_ns=ckey,
         )
         ax += co
         del co
         sg = encode_volume_sagittal_pca_stream(
             volume, model, device, feat_h, feat_w, mean_1C, basis_Ck,
             gap=gap, mask=mask, scan_name=scan_name, label=tag,
-            batch_size=bs_sag,
+            batch_size=bs_sag, cache_ns=ckey,
         )
         ax += sg
         del sg
@@ -908,7 +1167,7 @@ def encode_pair_triplanar_joint_pca(
         return ax
 
     mov_feat = _fuse_one(moving_volume, moving_mask, "moving")
-    fix_feat = _fuse_one(fixed_volume, fixed_mask, "fixed")
+    fix_feat = _fuse_one(fixed_volume, fixed_mask, "fixed", ckey=fixed_cache_key)
     del mean_1C, basis_Ck
     _empty_cache()
     return mov_feat, fix_feat
@@ -962,11 +1221,11 @@ def encode_volume_axial(
         except RuntimeError as exc:
             if not _is_cuda_oom(exc):
                 raise
-            oom = True
+            oom = memory_error_summary(exc)
         if oom:
-            new_bs = _shrink_encode_batch(bs, scan_name=scan_name, label=label)
+            new_bs = _shrink_encode_batch(bs, scan_name=scan_name, label=label, reason=oom)
             if new_bs is None:
-                raise _batch_oom_exhausted(label, input_h, input_w)
+                raise _batch_oom_exhausted(label, input_h, input_w, cause=oom)
             bs = new_bs
             continue  # retry same unprocessed slices
         for row, sid in enumerate(batch_ids):
@@ -2539,48 +2798,6 @@ def _foreground_bbox_slices(mask, pad=2):
     return tuple(slice(int(a), int(b)) for a, b in zip(lo, hi))
 
 
-def _fg_crop_to_padded_cube(volume, mask, cube=OCTAHEDRAL_CANVAS):
-    """
-    Isotropic thumbnail of the FG: preserve aspect, pad to ``cube³``.
-
-    Independent per-axis squash into a cube would destroy the layout octahedral
-    search is trying to match.
-    """
-    volume = np.asarray(volume, dtype=np.float32)
-    mask = np.asarray(mask, dtype=bool)
-    sl = _foreground_bbox_slices(mask, pad=1)
-    crop_v = volume[sl]
-    crop_m = mask[sl]
-    shape = np.array(crop_v.shape, dtype=np.float64)
-    cube = int(cube)
-    inner = max(int(cube) - 2, 8)
-    scale = float(inner) / max(float(shape.max()), 1.0)
-    new_shape = np.maximum(1, np.round(shape * scale).astype(np.int32))
-    resized_v = resize(
-        crop_v,
-        tuple(int(s) for s in new_shape),
-        anti_aliasing=False,
-        preserve_range=True,
-    ).astype(np.float32)
-    resized_m = (
-        resize(
-            crop_m.astype(np.float32),
-            tuple(int(s) for s in new_shape),
-            order=0,
-            anti_aliasing=False,
-            preserve_range=True,
-        )
-        > 0.5
-    )
-    out_v = np.zeros((cube, cube, cube), dtype=np.float32)
-    out_m = np.zeros((cube, cube, cube), dtype=bool)
-    start = (np.array([cube, cube, cube]) - new_shape) // 2
-    end = start + new_shape
-    out_v[start[0]:end[0], start[1]:end[1], start[2]:end[2]] = resized_v
-    out_m[start[0]:end[0], start[1]:end[1], start[2]:end[2]] = resized_m
-    return out_v, out_m
-
-
 def _apply_octahedral_relabel(vol, R):
     """
     Exact 90° axis permute + sign flip: ``out[q] = in[R.T @ (q-c) + c]``.
@@ -2619,237 +2836,465 @@ def _rotate_volume_about_center(vol, R, order=1):
     )
 
 
-def _cube_slice_indices(mask_cube, n_slices):
-    """Even Z samples through the cube FG (fallback: whole cube)."""
-    mask = np.asarray(mask_cube, dtype=bool)
-    n_slices = max(3, int(n_slices))
-    z_n = int(mask.shape[2])
-    proj = mask.any(axis=(0, 1))
-    if proj.any():
-        z0 = int(np.flatnonzero(proj)[0])
-        z1 = int(np.flatnonzero(proj)[-1])
-    else:
-        z0, z1 = 0, z_n - 1
-    if z1 <= z0:
-        return np.array([min(z0, z_n - 1)], dtype=np.int32)
-    idx = np.linspace(z0, z1, n_slices)
-    return np.unique(np.clip(np.round(idx).astype(np.int32), 0, z_n - 1))
+def _is_octahedral_relabel(R, tol=1e-6):
+    """True when R is one of the 24 exact 90° axis relabels (signed permutation)."""
+    R = np.asarray(R, dtype=np.float64).reshape(3, 3)
+    return bool(np.all(np.abs(np.abs(R) - np.round(np.abs(R))) < tol))
 
 
-def _encode_cube_axial_tokens(
-    volume_cube,
-    mask_cube,
-    model,
-    device,
-    feat_h,
-    feat_w,
-    z_index,
-    batch_size,
-    scan_name=None,
-    label="oct-ax",
+def _rotate_foreground_to_canvas(volume, mask, R, pad=4, order=1):
+    """
+    Rotate a scan's foreground crop by R (about the crop centre) onto a canvas
+    that holds the whole rotated crop: ``out[q] = in[R.T @ (q - c_out) + c_in]``.
+
+    Returns (rotated volume in the stored dtype, rotated boolean mask). Voxels
+    outside the source get the median of the crop border (the scan background).
+    The map is rigid, so the centroid-locked pose composition used by pass 2
+    (p2 = R @ (p - c_m) + c_m_p2) holds exactly as for a 90° relabel.
+    """
+    R = np.asarray(R, dtype=np.float64).reshape(3, 3)
+    sl = _foreground_bbox_slices(mask, pad=pad)
+    vol_c = np.asarray(volume)[sl]
+    mask_c = np.asarray(mask, dtype=bool)[sl]
+    shape = np.array(vol_c.shape, dtype=np.float64)
+    c_in = (shape - 1.0) * 0.5
+    corners = np.array(
+        [[x, y, z] for x in (0, shape[0] - 1) for y in (0, shape[1] - 1) for z in (0, shape[2] - 1)]
+    ) - c_in
+    rc = (R @ corners.T).T
+    out_shape = tuple(int(v) for v in np.ceil(rc.max(axis=0) - rc.min(axis=0)).astype(int) + 3)
+    c_out = (np.array(out_shape, dtype=np.float64) - 1.0) * 0.5
+    M = R.T
+    offset = c_in - M @ c_out
+    border = np.concatenate([
+        vol_c[0].ravel(), vol_c[-1].ravel(), vol_c[:, 0].ravel(),
+        vol_c[:, -1].ravel(), vol_c[:, :, 0].ravel(), vol_c[:, :, -1].ravel(),
+    ])
+    bg = float(np.median(border)) if border.size else 0.0
+    rot = ndimage.affine_transform(
+        vol_c.astype(np.float32), M, offset=offset, output_shape=out_shape,
+        order=int(order), mode="constant", cval=bg,
+    )
+    if np.issubdtype(vol_c.dtype, np.integer):
+        info = np.iinfo(vol_c.dtype)
+        rot = np.clip(np.rint(rot), info.min, info.max).astype(vol_c.dtype)
+    rot_m = ndimage.affine_transform(
+        mask_c.astype(np.uint8), M, offset=offset, output_shape=out_shape,
+        order=0, mode="constant", cval=0,
+    ).astype(bool)
+    return rot, rot_m
+
+
+# ---------------------------------------------------------------------------
+# Pass 1: semantic plane sweep (propose) + per-frame 3D encode (decide)
+# ---------------------------------------------------------------------------
+# Why not 24 octahedral relabels: a scan sitting ~45° off the array axes (e.g.
+# Bmp6 V3359, C57 #134) is 43-44° from every 90° relabel, every relabel shows a
+# diagonal cut, neighbouring relabels score alike, and the true residual lies
+# beyond the refine's 35° cap. The sweep samples all of SO(3) instead (worst-case
+# gap ~29° on the coarse grid, then a local hill-climb), and DINOv3 decides.
+
+
+def _super_fibonacci_rotations(n):
+    """
+    ``n`` near-uniform rotations (super-Fibonacci spiral on unit quaternions,
+    Alexa, CVPR 2022). Deterministic, no seed needed.
+    """
+    phi = np.sqrt(2.0)
+    psi = 1.533751168755204288118041
+    out = []
+    for i in range(int(n)):
+        s = i + 0.5
+        r = np.sqrt(s / n)
+        rr = np.sqrt(1.0 - s / n)
+        a = 2.0 * np.pi * s / phi
+        b = 2.0 * np.pi * s / psi
+        w, x, y, z = r * np.sin(a), r * np.cos(a), rr * np.sin(b), rr * np.cos(b)
+        out.append(np.array([
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ], dtype=np.float64))
+    return out
+
+
+def _chordal_mean_rotation(Rs, weights):
+    """Weighted chordal L2 mean of rotations (SVD projection of the weighted sum)."""
+    M = sum(float(w) * np.asarray(R, dtype=np.float64) for R, w in zip(Rs, weights))
+    U, _, Vt = np.linalg.svd(M)
+    D = np.diag([1.0, 1.0, float(np.sign(np.linalg.det(U @ Vt)))])
+    return U @ D @ Vt
+
+
+def _downsampled_foreground_with_step(volume, mask, max_side):
+    """Foreground crop strided to <= ``max_side`` voxels (mask max-pooled first) + stride."""
+    sl = _foreground_bbox_slices(mask, pad=2)
+    vol_c = np.asarray(volume)[sl]
+    mask_c = np.asarray(mask, dtype=bool)[sl]
+    f = max(1, int(np.ceil(max(vol_c.shape) / float(max_side))))
+    if f > 1:
+        mask_c = ndimage.maximum_filter(mask_c, size=f)[::f, ::f, ::f]
+        vol_c = vol_c[::f, ::f, ::f]
+    return vol_c, mask_c, float(f)
+
+
+class _PlaneSweepScorer:
+    """
+    DINOv3 token cosine of the moving scan's oblique centroid planes against the
+    reference's three canonical centroid planes.
+
+    For a candidate rotation R (``p_fixed = R p_moving + t``), reference plane k
+    with in-plane axes (u_k, v_k) and normal n_k is compared with the moving
+    plane through the moving centroid spanned by (R.T u_k, R.T v_k). Both scans
+    are sampled on the same physical (mm) grid. Score(R) = mean over planes of
+    the masked mean patch-token cosine (tokens on the same grid).
+
+    ``projection="mean"``: each image is the mean projection of a slab of
+    ±``slab_half`` × extent (anatomical context, robust to depth shifts from a
+    bulge or crop). ``projection=None``: separate thin-slab slices at
+    SWEEP_SLAB_OFFSETS (depth-ordered, so a 180° flip about an in-plane axis,
+    which turns a projection into its own mirror image, is still penalised).
+    """
+
+    def __init__(self, moving_norm, fixed_norm, moving_mask, fixed_mask, moving_vs, fixed_vs,
+                 model, device, scan_name=None, projection=None, slab_half=0.0, feat_grid=None):
+        import torch
+
+        self.model = model
+        self.device = device
+        self.n_encoded = 0
+        self.S = int(SWEEP_PLANE_PIXELS)
+        self.fh = self.fw = int(feat_grid or SWEEP_FEAT_GRID)
+        self.projection = projection
+        self.vols = []
+        side = 0.0
+        for vol, mask, vs in ((moving_norm, moving_mask, moving_vs), (fixed_norm, fixed_mask, fixed_vs)):
+            v, m, step = _downsampled_foreground_with_step(vol, mask, SWEEP_SOURCE_MAX_SIDE)
+            c = np.argwhere(m).mean(axis=0) * step * float(vs)
+            side = max(side, float(max(m.shape)) * step * float(vs))
+            vt = torch.from_numpy(np.ascontiguousarray(v, dtype=np.float32)).to(device)[None, None]
+            mt = torch.from_numpy(np.ascontiguousarray(m, dtype=np.float32)).to(device)[None, None]
+            self.vols.append((vt, mt, step * float(vs), c, np.array(m.shape, dtype=np.float64)))
+        self.side = side
+        if projection:
+            self.offsets = [0.0]
+            self.slab = np.linspace(-float(slab_half), float(slab_half), int(SWEEP_PROJECTION_PLANES)) * side
+        else:
+            self.offsets = [float(o) * side for o in SWEEP_SLAB_OFFSETS]
+            self.slab = np.zeros(1)
+        # Reference planes: k = 0, 1, 2 with normal along array axis k.
+        E = np.eye(3)
+        self.ref_frames = [(E[1], E[2], E[0]), (E[0], E[2], E[1]), (E[0], E[1], E[2])]
+        self.bs = max(1, int(_cached_encode_batch_size(
+            model, device, self.fh, self.fw,
+            np.zeros((self.S, self.S), dtype=np.float32), {},
+            max_bs=int(ENCODE_BATCH_MAX), scan_name=scan_name, label="plane-sweep",
+        )))
+        ref = [(u, v, n, o) for (u, v, n) in self.ref_frames for o in self.offsets]
+        self.ref_tok, self.ref_mask = self._encode_planes(1, ref)
+
+    def _grid(self, which, planes):
+        """grid_sample coordinates (1, B, S, S, 3) for planes (u, v, n, offset_mm) of scan ``which``."""
+        import torch
+
+        _vt, _mt, step, c, shape = self.vols[which]
+        ab = torch.linspace(-0.5 * self.side, 0.5 * self.side, self.S, device=self.device)
+        A, Bm = torch.meshgrid(ab, ab, indexing="ij")
+        sz = torch.as_tensor(shape - 1.0, dtype=torch.float32, device=self.device).clamp_min(1.0)
+        grids = []
+        for (u, v, n, o) in planes:
+            u_t = torch.as_tensor(u, dtype=torch.float32, device=self.device)
+            v_t = torch.as_tensor(v, dtype=torch.float32, device=self.device)
+            base = torch.as_tensor(c + o * np.asarray(n), dtype=torch.float32, device=self.device)
+            idx = (base + A[..., None] * u_t + Bm[..., None] * v_t) / float(step)  # voxel (i, j, k)
+            nrm = 2.0 * idx / sz - 1.0
+            grids.append(torch.stack([nrm[..., 2], nrm[..., 1], nrm[..., 0]], dim=-1))
+        return torch.stack(grids, dim=0)[None]
+
+    def _encode_planes(self, which, planes):
+        """Encode planes of scan ``which`` (0 moving, 1 fixed) → L2 tokens (B, N, C), token masks (B, N)."""
+        import torch
+        import torch.nn.functional as F
+
+        vt, mt = self.vols[which][0], self.vols[which][1]
+        n_sl = len(self.slab)
+        toks, masks = [], []
+        for i0 in range(0, len(planes), self.bs):
+            chunk = planes[i0:i0 + self.bs]
+            # Every logical plane expands into its slab of parallel planes.
+            sub = [(u, v, n, o + d) for (u, v, n, o) in chunk for d in self.slab]
+            g = self._grid(which, sub)
+            img = F.grid_sample(vt, g, mode="bilinear", padding_mode="border", align_corners=True)[0, 0]
+            msk = F.grid_sample(mt, g, mode="bilinear", padding_mode="zeros", align_corners=True)[0, 0]
+            img = img.reshape(len(chunk), n_sl, self.S, self.S)
+            msk = msk.reshape(len(chunk), n_sl, self.S, self.S).amax(dim=1)
+            if self.projection:
+                img = img.mean(dim=1)
+                # Percentile-stretch each projection to the encoder's [-1, 1] input range
+                # (a mean projection of a sparse object is otherwise washed out).
+                flat = img.reshape(len(img), -1)
+                lo = torch.quantile(flat, 0.01, dim=1).view(-1, 1, 1)
+                hi = torch.quantile(flat, 0.995, dim=1).view(-1, 1, 1)
+                img = ((img - lo) / (hi - lo).clamp_min(1e-6)).clamp(0.0, 1.0) * 2.0 - 1.0
+            else:
+                img = img[:, 0]
+            tok = _encode_slice_batch_gpu(
+                self.model, self.device, img.detach().cpu().numpy(),
+                self.fh * PATCH_SIZE, self.fw * PATCH_SIZE,
+            )
+            toks.append(_l2_normalize_tokens_bnC(tok))
+            # Token foreground by area coverage: a point sample of a thin bone shell
+            # misses most of it, and then moving and fixed masks barely intersect.
+            cover = F.adaptive_avg_pool2d(msk[:, None], (self.fh, self.fw))[:, 0]
+            masks.append((cover >= SWEEP_TOKEN_MIN_COVER).reshape(len(img), -1))
+            self.n_encoded += len(img)
+        return torch.cat(toks, 0), torch.cat(masks, 0)
+
+    def score(self, rotations):
+        """Mean masked token cosine per candidate rotation (planes with < 8 shared tokens skipped)."""
+        import torch
+
+        n_ref = len(self.ref_frames) * len(self.offsets)
+        per_rot = max(1, int(self.bs) // n_ref)
+        out = []
+        for r0 in range(0, len(rotations), per_rot):
+            chunk = rotations[r0:r0 + per_rot]
+            planes = []
+            for R in chunk:
+                Rt = np.asarray(R, dtype=np.float64).T
+                for (u, v, n) in self.ref_frames:
+                    for o in self.offsets:
+                        planes.append((Rt @ u, Rt @ v, Rt @ n, o))
+            # Reduced per batch: tokens of all candidates never coexist in memory.
+            tok, msk = self._encode_planes(0, planes)
+            both = (msk & self.ref_mask.repeat(len(chunk), 1)).float()
+            cos = (tok * self.ref_tok.repeat(len(chunk), 1, 1)).sum(-1)
+            cnt = both.sum(-1)
+            per = torch.where(
+                cnt >= 8, (cos * both).sum(-1) / cnt.clamp_min(1.0), torch.full_like(cnt, float("nan"))
+            )
+            out.append(per.reshape(len(chunk), n_ref).detach().cpu().numpy())
+            tok = msk = both = cos = None
+        per = np.concatenate(out, axis=0)
+        valid = np.isfinite(per)
+        sums = np.where(valid, per, 0.0).sum(axis=1)
+        counts = valid.sum(axis=1)
+        return np.where(counts > 0, sums / np.maximum(counts, 1), -1.0)
+
+
+def _semantic_plane_sweep(
+    moving_norm, fixed_norm, moving_mask, fixed_mask, moving_vs, fixed_vs,
+    model, device, scan_name=None,
 ):
     """
-    Axial DINO on selected cube slices → L2-normalized tokens (S, HW, C) + FG mask.
-    """
-    import torch
+    Propose orientations by a DINOv3 semantic plane search over all 3D rotations.
 
-    volume_cube = np.asarray(volume_cube, dtype=np.float32)
-    mask_cube = np.asarray(mask_cube, dtype=bool)
-    z_index = np.asarray(z_index, dtype=np.int32)
-    input_h = int(feat_h) * PATCH_SIZE
-    input_w = int(feat_w) * PATCH_SIZE
-    hw = int(feat_h) * int(feat_w)
-    embed_dim = int(getattr(model, "embed_dim", 1024))
-    n = int(len(z_index))
-    tokens = np.zeros((n, hw, embed_dim), dtype=np.float32)
-    tok_mask = np.zeros((n, hw), dtype=bool)
-    bs = max(1, int(batch_size))
-    i0 = 0
-    while i0 < n:
-        batch_ids = list(range(i0, min(i0 + bs, n)))
-        sl = np.stack([volume_cube[:, :, int(z_index[j])] for j in batch_ids], axis=0)
-        oom = False
-        try:
-            toks = _encode_slice_batch_gpu(model, device, sl, input_h, input_w)
-            toks = _l2_normalize_tokens_bnC(toks)
-            tokens[batch_ids] = toks.detach().cpu().numpy().astype(np.float32)
-            del toks
-        except RuntimeError as exc:
-            if not _is_cuda_oom(exc):
-                raise
-            oom = True
-        if oom:
-            toks = None
-            new_bs = _shrink_encode_batch(bs, scan_name=scan_name, label=label)
-            if new_bs is None:
-                raise _batch_oom_exhausted(label, input_h, input_w)
-            bs = new_bs
+    1. Coarse: score SWEEP_COARSE_N near-uniform rotations with mean-projected
+       slabs (±SWEEP_COARSE_SLAB_HALF of the extent) on a SWEEP_COARSE_FEAT_GRID
+       token grid.
+    2. Statistics: cluster the best SWEEP_TOP_FRACTION of rotations (members within
+       SWEEP_CLUSTER_DEG); each cluster's support is sum(exp((s - s_max) / τ)) and its
+       representative is the weighted chordal mean rotation.
+    3. Fine: the SWEEP_SEEDS best clusters and their 180° flips about the reference
+       axes (near-symmetric anatomy) are scored with depth-ordered slices, and the
+       best are hill-climbed on a local axis-angle grid (SWEEP_LOCAL_STEPS).
+
+    Returns (seeds, record): seeds are dicts {R, score, support}, best score first.
+    """
+    from .rigidAlignment import _rigid_rotation_angle_deg
+    import time
+
+    t0 = time.time()
+    args = (moving_norm, fixed_norm, moving_mask, fixed_mask, moving_vs, fixed_vs, model, device)
+    coarse = _PlaneSweepScorer(*args, scan_name=scan_name, projection="mean",
+                               slab_half=SWEEP_COARSE_SLAB_HALF, feat_grid=SWEEP_COARSE_FEAT_GRID)
+    fine = _PlaneSweepScorer(*args, scan_name=scan_name)
+    rots = _super_fibonacci_rotations(SWEEP_COARSE_N)
+    scores = coarse.score(rots)
+    order = np.argsort(-scores)
+    n_top = max(8, int(round(SWEEP_TOP_FRACTION * len(rots))))
+    top = [int(i) for i in order[:n_top]]
+    s_max = float(scores[top[0]])
+    clusters = []
+    used = set()
+    for i in top:
+        if i in used:
             continue
-        for j in batch_ids:
-            sm = resize(
-                mask_cube[:, :, int(z_index[j])].astype(np.float32),
-                (feat_h, feat_w),
-                order=0,
-                anti_aliasing=False,
-                preserve_range=True,
-            ) > 0.5
-            tok_mask[j] = sm.reshape(-1)
-        i0 += len(batch_ids)
-    return tokens, tok_mask
+        members = [j for j in top if j not in used
+                   and _rigid_rotation_angle_deg(rots[j] @ rots[i].T) <= SWEEP_CLUSTER_DEG]
+        used.update(members)
+        w = np.exp((scores[members] - s_max) / SWEEP_SOFTMAX_TAU)
+        clusters.append({
+            "R": _chordal_mean_rotation([rots[j] for j in members], w),
+            "support": float(w.sum()),
+            "n": len(members),
+            "best": float(scores[members].max()),
+        })
+    clusters.sort(key=lambda c: c["support"], reverse=True)
+    total_support = float(sum(c["support"] for c in clusters)) or 1.0
+
+    cands = []
+    for cl in clusters[: int(SWEEP_SEEDS)]:
+        for F_ in [np.eye(3)] + [_rotation_180_about_axis(e) for e in np.eye(3)]:
+            R_c = F_ @ cl["R"]
+            if all(_rigid_rotation_angle_deg(R_c @ c["R"].T) > SWEEP_CLUSTER_DEG for c in cands):
+                cands.append({"R": R_c, "support": cl["support"]})
+    for c, sc in zip(cands, fine.score([c["R"] for c in cands])):
+        c["score"] = float(sc)
+    cands.sort(key=lambda c: c["score"], reverse=True)
+
+    seeds = []
+    for cl in cands[: int(SWEEP_SEEDS)]:
+        R = cl["R"]
+        best = float(cl["score"])
+        for step in SWEEP_LOCAL_STEPS:
+            d = np.deg2rad(float(step))
+            for _move in range(int(SWEEP_LOCAL_MAX_MOVES)):
+                nbrs = [
+                    _numpy_rodrigues(np.array([a, b, c_], dtype=np.float64) * d) @ R
+                    for a in (-1, 0, 1) for b in (-1, 0, 1) for c_ in (-1, 0, 1)
+                    if (a, b, c_) != (0, 0, 0)
+                ]
+                sc = fine.score(nbrs)
+                j = int(np.argmax(sc))
+                if sc[j] <= best:
+                    break
+                best, R = float(sc[j]), nbrs[j]
+        seeds.append({"R": R, "score": best, "support": cl["support"]})
+    seeds.sort(key=lambda s: s["score"], reverse=True)
+    record = {
+        "n_rotations": len(rots),
+        "n_encoded_images": int(coarse.n_encoded + fine.n_encoded),
+        "seconds": round(time.time() - t0, 1),
+        "coarse_best": round(s_max, 4),
+        # Share of the coarse evidence held by the strongest orientation cluster.
+        "top_cluster_dominance": round(float(clusters[0]["support"]) / total_support, 3),
+        "clusters": [
+            {"support": round(c["support"], 3), "n": c["n"], "best": round(c["best"], 4)}
+            for c in clusters[:6]
+        ],
+        "seeds": [
+            {"score": round(s["score"], 4),
+             "angle_deg": round(float(_rigid_rotation_angle_deg(s["R"])), 1)}
+            for s in seeds
+        ],
+    }
+    _log(scan_name, f"semantic plane sweep: {record['n_encoded_images']} images in "
+                    f"{record['seconds']}s, dominance={record['top_cluster_dominance']}, "
+                    f"seeds={record['seeds']}")
+    coarse = fine = None
+    _empty_cache()
+    return seeds, record
 
 
-def _masked_token_cosine(mov_tok, mov_mask, fix_tok, fix_mask):
-    overlap = np.asarray(mov_mask, dtype=bool) & np.asarray(fix_mask, dtype=bool)
-    n = int(overlap.sum())
-    if n < 8:
-        return float("nan")
-    a = np.asarray(mov_tok, dtype=np.float32)[overlap]
-    b = np.asarray(fix_tok, dtype=np.float32)[overlap]
-    return float((a * b).sum(axis=-1).mean())
-
-
-def _octahedral_cheap_encode_search(
-    moving_volume,
-    fixed_volume,
-    moving_mask,
-    fixed_mask,
-    c_m,
-    c_f,
-    model,
-    device,
-    scan_name=None,
-    debug=None,
+def _frame_semantic_cosine(
+    mov_vol_p2, mov_mask_p2, fixed_crop, fixed_mask_c, moving_vs, fixed_vs, z0_f, c_f,
+    model, device, scan_name=None, fixed_cache_key=None,
 ):
     """
-    Pass 1: pose the moving thumbnail with each of 24 proper octahedral rotations,
-    axial-encode, masked cosine vs the fixed thumbnail (encoded once).
+    3D DINOv3 agreement of one candidate frame: cheap tri-planar joint-PCA encode
+    (HYPOTHESIS_FEAT_GRID, every HYPOTHESIS_SLICE_GAP-th slice) of the moving scan
+    already rotated into the frame, scored as the masked feature cosine at identity.
 
-    Returns dict with R, t (centroid-locked mm), scores, and ``weak`` when the
-    top cubes are too close or the best cosine is too low.
+    Tri-planar features depend on the slicing frame (a frame flipped by 180° does
+    not reveal the truth from its own encode), but the correct frame scores
+    clearly higher than its flips, so frames are compared by encoding each.
+    """
+    z0, z1 = _foreground_z_extent(mov_mask_p2)
+    mc = _normalize_volume(mov_vol_p2)[:, :, z0:z1]
+    mmc = mov_mask_p2[:, :, z0:z1]
+    fh, fw = HYPOTHESIS_FEAT_GRID
+    try:
+        mf, ff = encode_pair_triplanar_joint_pca(
+            mc, fixed_crop, model, device, fh, fw,
+            moving_mask=mmc, fixed_mask=fixed_mask_c,
+            gap=HYPOTHESIS_SLICE_GAP, n_components=REG_FEATURE_DIM,
+            scan_name=scan_name, batch_size=ENCODE_BATCH_SIZE,
+            fixed_cache_key=fixed_cache_key,
+        )
+    except (RuntimeError, MemoryError) as exc:
+        if isinstance(exc, MemoryError) or _is_cuda_oom(exc):
+            _log(scan_name, f"frame hypothesis encode OOM ({memory_error_summary(exc)}); skipped")
+            _empty_cache()
+            return float("nan")
+        raise
+    if mf is None or ff is None:
+        return float("nan")
+    mmf = _resize_mask_to_feat(mmc, fh, fw)
+    fmf = _resize_mask_to_feat(fixed_mask_c, fh, fw)
+    ms, mo = _feat_scales_mm(mc.shape, mf.shape[:3], moving_vs, z0)
+    fs, fo = _feat_scales_mm(fixed_crop.shape, ff.shape[:3], fixed_vs, z0_f)
+    c_m_p2 = _mask_centroid_mm(mov_mask_p2, moving_vs, z0=0)
+    cos = _score_feature_cosine_at_R(mf, ff, mmf, fmf, ms, mo, fs, fo, np.eye(3), c_m_p2, c_f)
+    mf = ff = None
+    _empty_cache()
+    return float(cos)
+
+
+def _select_frame_by_semantic_encode(
+    seeds, moving_volume, moving_mask, fixed_crop, fixed_mask_c, moving_vs, fixed_vs,
+    z0_f, c_f, model, device, scan_name=None, debug=None, fixed_cache_key=None,
+):
+    """
+    Decide among orientation hypotheses with 3D DINOv3 evidence.
+
+    Hypotheses: the best sweep seed, its three 180° flips about the reference
+    axes (2D views cannot separate them: near-symmetric anatomy, mirror-tolerant
+    features), and the runner-up seed when it is a distinct pose. The best
+    seed's frame is rotated once; flip frames are exact axis flips of that canvas.
+    Returns (R, record) with the cosine of every hypothesis and the winning margin.
     """
     from .rigidAlignment import _rigid_rotation_angle_deg
 
-    feat_h, feat_w = OCTAHEDRAL_FEAT_GRID
-    mov_c, mov_m = _fg_crop_to_padded_cube(moving_volume, moving_mask, OCTAHEDRAL_CANVAS)
-    fix_c, fix_m = _fg_crop_to_padded_cube(fixed_volume, fixed_mask, OCTAHEDRAL_CANVAS)
-    z_index = _cube_slice_indices(fix_m, OCTAHEDRAL_SLICES)
-    _log(
-        scan_name,
-        f"octahedral pass-1 canvas={OCTAHEDRAL_CANVAS}³ slices={len(z_index)} "
-        f"grid={feat_h}x{feat_w} (axial DINO after each 90° relabel)",
-    )
-    sample = fix_c[:, :, int(z_index[len(z_index) // 2])]
-    cache = {}
-    bs = _cached_encode_batch_size(
-        model,
-        device,
-        feat_h,
-        feat_w,
-        sample,
-        cache,
-        max_bs=min(int(ENCODE_BATCH_MAX), max(8, len(z_index))),
-        scan_name=scan_name,
-        label="oct-probe",
-    )
-    bs = max(int(bs), 1)
-    fix_tok, fix_tok_m = _encode_cube_axial_tokens(
-        fix_c, fix_m, model, device, feat_h, feat_w, z_index,
-        batch_size=bs, scan_name=scan_name, label="oct-fixed",
-    )
-
-    probes = []
-    best = None
-    best_cos = -999.0
-    second_cos = -999.0
-    for name, R in _octahedral_rotations():
-        posed_v = _apply_octahedral_relabel(mov_c, R)
-        posed_m = _apply_octahedral_relabel(mov_m, R)
-        mov_tok, mov_tok_m = _encode_cube_axial_tokens(
-            posed_v, posed_m, model, device, feat_h, feat_w, z_index,
-            batch_size=bs, scan_name=scan_name, label=f"oct-{name}",
+    R0 = np.asarray(seeds[0]["R"], dtype=np.float64)
+    if _is_octahedral_relabel(R0):
+        base_v = _apply_octahedral_relabel(moving_volume, R0)
+        base_m = _apply_octahedral_relabel(moving_mask, R0)
+    else:
+        base_v, base_m = _rotate_foreground_to_canvas(moving_volume, moving_mask, R0)
+    hyps = [("seed0", R0, None)]
+    for k_ax, e_ax in enumerate(np.eye(3)):
+        hyps.append((f"seed0_flip{k_ax}", _rotation_180_about_axis(e_ax) @ R0, k_ax))
+    if len(seeds) > 1:
+        R1 = np.asarray(seeds[1]["R"], dtype=np.float64)
+        if all(_rigid_rotation_angle_deg(R1 @ h[1].T) > SWEEP_CLUSTER_DEG for h in hyps):
+            hyps.append(("seed1", R1, "own"))
+    rows = []
+    for label, R_h, how in hyps:
+        if how is None:
+            v, m = base_v, base_m
+        elif how == "own":
+            if _is_octahedral_relabel(R_h):
+                v = _apply_octahedral_relabel(moving_volume, R_h)
+                m = _apply_octahedral_relabel(moving_mask, R_h)
+            else:
+                v, m = _rotate_foreground_to_canvas(moving_volume, moving_mask, R_h)
+        else:
+            # 180° about reference axis k == exact flip of the two other array axes.
+            F = _rotation_180_about_axis(np.eye(3)[how])
+            v = _apply_octahedral_relabel(base_v, F)
+            m = _apply_octahedral_relabel(base_m, F)
+        cos = _frame_semantic_cosine(
+            v, m, fixed_crop, fixed_mask_c, moving_vs, fixed_vs, z0_f, c_f,
+            model, device, scan_name=scan_name, fixed_cache_key=fixed_cache_key,
         )
-        cos = _masked_token_cosine(mov_tok, mov_tok_m, fix_tok, fix_tok_m)
-        angle = float(_rigid_rotation_angle_deg(R))
-        row = {
-            "name": str(name),
-            "cosine": float(cos) if np.isfinite(cos) else float("nan"),
-            "angle_deg": angle,
-        }
-        probes.append(row)
-        val = float(cos) if np.isfinite(cos) else -999.0
-        if val > best_cos:
-            second_cos = best_cos
-            best_cos = val
-            best = (name, R, val, angle)
-        elif val > second_cos:
-            second_cos = val
-        _log(
-            scan_name,
-            f"octahedral {name}: cos={cos:.3f} angle={angle:.1f}°",
-        )
-
-    if best is None:
-        return None
-
-    name, R, cos0, angle0 = best
-    margin = float(best_cos - second_cos) if second_cos > -900 else float(best_cos)
-    weak = bool(
-        (not np.isfinite(cos0))
-        or float(cos0) < float(OCTAHEDRAL_MIN_COSINE)
-        or margin < float(OCTAHEDRAL_SCORE_MARGIN)
-    )
-    t = _centroid_locked_t(R, c_m, c_f)
-    ranked = sorted(
-        probes,
-        key=lambda p: p["cosine"] if np.isfinite(p["cosine"]) else -999.0,
-        reverse=True,
-    )
+        rows.append({"label": label, "R": R_h, "cosine": cos})
+        _log(scan_name, f"frame hypothesis {label}: 3D cosine={cos:.3f} "
+                        f"angle={_rigid_rotation_angle_deg(R_h):.1f}°")
+        v = m = None
+    base_v = base_m = None
+    order = sorted(rows, key=lambda r: r["cosine"] if np.isfinite(r["cosine"]) else -9.0, reverse=True)
+    best = order[0]
+    second = order[1]["cosine"] if len(order) > 1 else float("nan")
     record = {
-        "status": "ok",
-        "canvas": int(OCTAHEDRAL_CANVAS),
-        "slices": int(len(z_index)),
-        "feat_grid": [int(feat_h), int(feat_w)],
-        "best_name": str(name),
-        "best_cosine": float(cos0),
-        "second_cosine": float(second_cos) if second_cos > -900 else None,
-        "margin": float(margin),
-        "weak": weak,
-        "angle_deg": float(angle0),
-        "probes": ranked,
+        "chosen": best["label"],
+        "cosines": {r["label"]: (round(r["cosine"], 4) if np.isfinite(r["cosine"]) else None) for r in rows},
+        "margin": (round(float(best["cosine"] - second), 4) if np.isfinite(second) else None),
     }
-    _log(
-        scan_name,
-        f"octahedral pass-1 winner {name} cos={cos0:.3f} "
-        f"margin={margin:.3f} weak={weak} angle={angle0:.1f}°",
-    )
+    _log(scan_name, f"frame decision: {best['label']} (margin {record['margin']})")
     if debug is not None:
-        debug.meta["octahedral_pass1"] = record
-        try:
-            path = os.path.join(debug.debug_dir, "octahedral_pass1.txt")
-            lines = [
-                f"winner={name}  cos={cos0:.4f}  margin={margin:.4f}  weak={weak}",
-                "",
-            ]
-            for p in ranked:
-                mark = " <-- best" if p["name"] == name else ""
-                lines.append(
-                    f"{p['name']:12s}  cos={p['cosine']:.4f}  "
-                    f"angle={p['angle_deg']:.1f}°{mark}"
-                )
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write("\n".join(lines) + "\n")
-        except Exception:
-            pass
-    return {
-        "R": np.asarray(R, dtype=np.float64),
-        "t": np.asarray(t, dtype=np.float64),
-        "name": str(name),
-        "cosine": float(cos0),
-        "margin": float(margin),
-        "weak": weak,
-        "angle_deg": float(angle0),
-        "record": record,
-    }
+        debug.meta["frame_decision"] = record
+    return best["R"], record
 
 
 def _score_feature_cosine_at_R(
@@ -2911,6 +3356,19 @@ def _score_feature_cosine_at_R(
     return cos
 
 
+def _token_pitch_slice_gap(moving_shape, fixed_shape, feat_h, feat_w):
+    """
+    Pass-2 slice spacing (voxels) matched to the in-plane token pitch: the longest
+    crop extent divided by the largest token-grid side, at least SLICE_GAP.
+
+    Benchmarked 2026-11-23 (dino_bench_20261117, full res, gap 7-8 instead of 2):
+    pose change ≤ 0.6°, C57 landmark error 0.70 → 0.67 mm, refined cosine up on all
+    scans, 39-51% faster, 1-2 GB less GPU. Small volumes keep SLICE_GAP.
+    """
+    extent = max(max(int(v) for v in moving_shape), max(int(v) for v in fixed_shape))
+    return max(int(SLICE_GAP), int(extent // max(int(feat_h), int(feat_w))))
+
+
 def _encode_pair_highest_res(
     moving_crop,
     fixed_crop,
@@ -2920,15 +3378,20 @@ def _encode_pair_highest_res(
     device,
     scan_name=None,
     progress_callback=None,
+    fixed_cache_key=None,
 ):
-    """Pass 2: stream tri-planar joint PCA, largest feature grid that fits."""
+    """Pass 2: stream tri-planar joint PCA, largest feature grid that fits.
+
+    ``fixed_cache_key``: reuse / fill the reference token cache for ``fixed_crop``.
+    """
     last_oom = None
     feat_h = feat_w = None
     mov_feat = fix_feat = None
     for feat_h, feat_w in FEAT_GRID_CANDIDATES:
+        gap = _token_pitch_slice_gap(moving_crop.shape, fixed_crop.shape, feat_h, feat_w)
         _log(
             scan_name,
-            f"pass-2 tri-planar {feat_h}x{feat_w} gap={SLICE_GAP}, "
+            f"pass-2 tri-planar {feat_h}x{feat_w} gap={gap} (token pitch), "
             f"moving={moving_crop.shape} fixed={fixed_crop.shape}",
         )
         _notify(
@@ -2945,29 +3408,40 @@ def _encode_pair_highest_res(
                 feat_w,
                 moving_mask=moving_mask_c,
                 fixed_mask=fixed_mask_c,
-                gap=SLICE_GAP,
+                gap=gap,
                 n_components=REG_FEATURE_DIM,
                 scan_name=scan_name,
                 batch_size=ENCODE_BATCH_SIZE,
+                fixed_cache_key=fixed_cache_key,
             )
             last_oom = None
             break
         except (RuntimeError, MemoryError) as exc:
             if isinstance(exc, MemoryError) or _is_cuda_oom(exc):
-                last_oom = exc
-                _log(scan_name, f"CUDA/host OOM at {feat_h}x{feat_w}, trying a smaller grid")
+                # Keep the error without its traceback: the traceback's frames
+                # hold the failed attempt's locals (device tensors on CUDA/MPS)
+                # alive through every smaller grid that is tried next.
+                last_oom = exc.with_traceback(None)
+                _log(
+                    scan_name,
+                    f"GPU/host OOM at {feat_h}x{feat_w}, trying a smaller grid "
+                    f"[{memory_error_summary(exc)}]",
+                )
                 import gc
-                import torch
 
                 mov_feat = fix_feat = None
                 gc.collect()
                 _empty_cache()
+                memory_now = gpu_memory_summary(device)
+                if memory_now:
+                    _log(scan_name, f"after freeing: {memory_now}")
                 continue
             raise DinoRegError(f"DINOv3 feature extraction failed: {exc}") from exc
     else:
         raise DinoRegError(
             "Out of memory during DINO-Reg tri-planar encoding; "
             "close other GPU/RAM jobs or use manual guidepoints."
+            + (f" Last error: {memory_error_summary(last_oom)}" if last_oom is not None else "")
         ) from last_oom
     return mov_feat, fix_feat, feat_h, feat_w
 
@@ -5294,6 +5768,7 @@ def find_dino_reg_rigid_pose(
     debug_dir=None,
     progress_callback: ProgressCallback = None,
     allow_cpu: bool = False,
+    intensity_refine: bool = True,
 ) -> Optional[dict]:
     """
     Estimate a physical rigid pose from DINOv3 (two-pass).
@@ -5306,6 +5781,9 @@ def find_dino_reg_rigid_pose(
     winning cube. Multi-K cluster CoM Kabsch if the cube is weak or refine
     cosine stays poor. Last resort: patch-NN pyramid.
     Pass ``debug_dir=None`` to skip forensic folder writes.
+    ``intensity_refine`` keeps the weak (SEMANTIC_REFINE_INTENSITY_WEIGHT) intensity
+    NCC term in the final cosine Adam refine; False makes the refine DINOv3-only.
+    Orientation is always decided by DINOv3 features alone.
     """
     debug = None
     if debug_dir:
@@ -5331,6 +5809,7 @@ def find_dino_reg_rigid_pose(
             debug=debug,
             progress_callback=progress_callback,
             allow_cpu=allow_cpu,
+            intensity_refine=intensity_refine,
         )
     finally:
         if debug is not None:
@@ -5350,6 +5829,7 @@ def _find_dino_reg_correspondences_impl(
     debug=None,
     progress_callback: ProgressCallback = None,
     allow_cpu: bool = False,
+    intensity_refine: bool = True,
 ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
     from .rigidAlignment import _rigid_rotation_angle_deg
 
@@ -5389,37 +5869,55 @@ def _find_dino_reg_correspondences_impl(
     mov_diag = _foreground_diagonal_mm(moving_mask, moving_vs, z0=z0_m)
     fix_diag = _foreground_diagonal_mm(fixed_mask, fixed_vs, z0=z0_f)
 
+    # Resource tier: reuse the reference's DINOv3 tokens when spare RAM allows
+    # (speed only; poses unchanged). Re-decided for every scan of a batch.
+    ref_cache_key, resource_tier = _plan_reference_cache(
+        fixed_crop, fixed_mask_c, fixed_vs,
+        working_voxels=int(moving_volume.size) + int(fixed_volume.size),
+        embed_dim=int(getattr(model, "embed_dim", 1024)),
+        scan_name=scan_name,
+    )
+    if debug is not None:
+        debug.meta["resources"] = dict(resource_tier)
+    _notify(progress_callback, f"Resource tier {resource_tier['level']} for {scan_name or 'scan'}...")
+
+    # Pass 1, propose: DINOv3 semantic plane sweep over all 3D rotations.
     _notify(
         progress_callback,
-        f"Octahedral orientation search for {scan_name or 'scan'}...",
+        f"Semantic plane sweep (orientation) for {scan_name or 'scan'}...",
     )
-    oct_hit = _octahedral_cheap_encode_search(
-        moving_norm,
-        fixed_norm,
-        moving_mask,
-        fixed_mask,
-        c_m,
-        c_f,
-        model,
-        device,
-        scan_name=scan_name,
-        debug=debug,
+    seeds, sweep_record = _semantic_plane_sweep(
+        moving_norm, fixed_norm, moving_mask, fixed_mask, moving_vs, fixed_vs,
+        model, device, scan_name=scan_name,
     )
-
-    if oct_hit is not None:
-        R_cube = np.asarray(oct_hit["R"], dtype=np.float64)
-        cube_name = str(oct_hit["name"])
-        cube_angle = float(oct_hit["angle_deg"])
-        weak_cube = bool(oct_hit.get("weak", False))
-    else:
-        R_cube = np.eye(3, dtype=np.float64)
-        cube_name = "identity"
-        cube_angle = 0.0
-        weak_cube = True
+    sweep_margin = (
+        float(seeds[0]["score"] - seeds[1]["score"]) if len(seeds) > 1 else float(seeds[0]["score"])
+    )
+    weak_cube = bool(sweep_margin < float(ORIENTATION_WEAK_MARGIN))
+    # Pass 1, decide: one cheap tri-planar encode per hypothesis frame (incl. 180° flips).
+    _notify(
+        progress_callback,
+        f"Orientation decision (3D DINOv3) for {scan_name or 'scan'}...",
+    )
+    R_cube, frame_record = _select_frame_by_semantic_encode(
+        seeds, moving_volume, moving_mask, fixed_crop, fixed_mask_c, moving_vs, fixed_vs,
+        z0_f, c_f, model, device, scan_name=scan_name, debug=debug,
+        fixed_cache_key=ref_cache_key,
+    )
+    cube_name = f"sweep_{frame_record['chosen']}"
+    cube_angle = float(_rigid_rotation_angle_deg(R_cube))
+    orientation_record = {
+        "method": "semantic_plane_sweep + per-frame tri-planar decision",
+        "sweep": sweep_record,
+        "sweep_margin": round(sweep_margin, 4),
+        "frame_decision": frame_record,
+    }
+    if debug is not None:
+        debug.meta["orientation"] = orientation_record
 
     t_cube = _centroid_locked_t(R_cube, c_m, c_f)
 
-    # Pre-rotate moving volume by the winning octahedral relabel so moving and
+    # Pre-rotate the moving volume into the chosen orientation so moving and
     # fixed share canonical anatomical slice orientations during high-res encode.
     # Pass 1 is done with the un-rotated normalized scan (moving_crop is a view of it).
     # Relabel the stored-dtype scan and normalize that: min-max normalization is per voxel
@@ -5427,8 +5925,15 @@ def _find_dino_reg_correspondences_impl(
     # volume (same values, C-contiguous float32 either way) without two float32 copies.
     moving_crop = None
     moving_norm = None
-    moving_norm_p2 = _normalize_volume(_apply_octahedral_relabel(moving_volume, R_cube))
-    moving_mask_p2 = _apply_octahedral_relabel(moving_mask, R_cube)
+    if _is_octahedral_relabel(R_cube):
+        moving_norm_p2 = _normalize_volume(_apply_octahedral_relabel(moving_volume, R_cube))
+        moving_mask_p2 = _apply_octahedral_relabel(moving_mask, R_cube)
+    else:
+        # General orientation: rotate the foreground crop (stored dtype) onto an
+        # enlarged canvas so the tri-planar slices cut the reference's planes.
+        rot_vol, moving_mask_p2 = _rotate_foreground_to_canvas(moving_volume, moving_mask, R_cube)
+        moving_norm_p2 = _normalize_volume(rot_vol)
+        rot_vol = None
 
     z0_m_p2, z1_m_p2 = _foreground_z_extent(moving_mask_p2)
     moving_crop_p2 = moving_norm_p2[:, :, z0_m_p2:z1_m_p2]
@@ -5445,10 +5950,11 @@ def _find_dino_reg_correspondences_impl(
             overlay_geom_orig[2], overlay_geom_orig[3],
             overlay_geom_orig[4], overlay_geom_orig[5],
             R_cube, t_cube,
-            filename="overlay_octahedral_pass1.png",
+            filename="overlay_orientation.png",
             title=(
-                f"octahedral {cube_name}  "
-                f"pass1={float(oct_hit['cosine'] if oct_hit else 0.0):.3f}  "
+                f"orientation {cube_name}  "
+                f"sweep={float(seeds[0]['score']):.3f}  "
+                f"frame margin={frame_record.get('margin')}  "
                 f"ang={cube_angle:.1f}°"
             ),
         )
@@ -5466,6 +5972,7 @@ def _find_dino_reg_correspondences_impl(
         device,
         scan_name=scan_name,
         progress_callback=progress_callback,
+        fixed_cache_key=ref_cache_key,
     )
     _release_dinov2_vram(model)
     model = None
@@ -5511,8 +6018,8 @@ def _find_dino_reg_correspondences_impl(
             fixed_fg_diag_mm=float(fix_diag),
             nested_fg=bool(_is_nested_foreground(mov_diag_p2, fix_diag)),
             pyramid=list(FEATURE_PYRAMID),
-            encoding="octahedral_pass1_prerotate_triplanar_pca",
-            octahedral_pass1=(oct_hit["record"] if oct_hit else None),
+            encoding="plane_sweep_orientation_prerotate_triplanar_pca",
+            orientation=orientation_record,
         )
         debug.save_pca_semantic_views(
             mov_feat, moving_mask_feat, "moving_full",
@@ -5534,7 +6041,7 @@ def _find_dino_reg_correspondences_impl(
     _log(
         scan_name,
         f"pre-aligned {cube_name} high-res identity cosine={hi_cos_id:.3f} "
-        f"(pass-1 cos={float(oct_hit['cosine'] if oct_hit else 0.0):.3f})",
+        f"(sweep cos={float(seeds[0]['score']):.3f})",
     )
 
     # Residual refinement: constrained cluster Kabsch + Adam refine
@@ -5557,8 +6064,9 @@ def _find_dino_reg_correspondences_impl(
         fix_diag,
         scan_name=scan_name,
         debug=debug,
-        mov_intensity=moving_crop_p2,
-        fix_intensity=fixed_crop,
+        # Intensity volumes enable the weak NCC term of the refine (optional).
+        mov_intensity=moving_crop_p2 if intensity_refine else None,
+        fix_intensity=fixed_crop if intensity_refine else None,
         mov_mask_native=moving_mask_c_p2,
         fix_mask_native=fixed_mask_c,
         mov_vs=moving_vs,
@@ -5588,8 +6096,8 @@ def _find_dino_reg_correspondences_impl(
             mov_origin,
             fix_scales,
             fix_origin,
-            mov_intensity=moving_crop_p2,
-            fix_intensity=fixed_crop,
+            mov_intensity=moving_crop_p2 if intensity_refine else None,
+            fix_intensity=fixed_crop if intensity_refine else None,
             scan_name=scan_name,
             debug=debug,
             overlay_geom=overlay_geom_p2,
@@ -5616,9 +6124,18 @@ def _find_dino_reg_correspondences_impl(
         angle_deg=ang_total,
         residual_angle_deg=ang_res,
         refined_cosine=final_cos,
-        pass1_cosine=(float(oct_hit["cosine"]) if oct_hit else None),
+        pass1_cosine=float(seeds[0]["score"]),
         highres_seed_cosine=(float(hi_cos_id) if np.isfinite(hi_cos_id) else None),
         weak_pass1=weak_cube,
+        # Orientation confidence (pose-free): share of the sweep evidence in the
+        # top cluster, and the 3D cosine margin of the chosen frame over the next.
+        sweep_dominance=float(sweep_record["top_cluster_dominance"]),
+        frame_margin=(
+            float(frame_record["margin"]) if frame_record.get("margin") is not None else None
+        ),
+        orientation_choice=str(frame_record["chosen"]),
+        resource_tier=str(resource_tier["level"]),
+        intensity_refine=bool(intensity_refine),
     )
 
     _log(

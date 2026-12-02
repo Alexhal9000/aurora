@@ -26,6 +26,8 @@ from .registrationTools import (
 )
 # Crash-safe protocol (atomic writes, read-only mask loads, subject transactions): see crashSafety.py.
 from .crashSafety import atomic_mesh_export, match_new_file_mode
+# VTK renders go through vtkRenderProcess (macOS: off the main thread they run in a helper process).
+from . import vtkRenderProcess
 
 
 QUADRANT_RENDER_SIZE = 512
@@ -218,6 +220,56 @@ def clear_orphaned_edit_provenance(metadata, scan_dir, scan_name, is_preserved_m
         if any(scan_has_edit_substring(scan_dir, scan_name, is_preserved_mesh, sub) for sub in substrings):
             continue
         metadata[key] = None
+    restore_registered_cleanup_metrics(metadata, scan_dir, scan_name)
+    return metadata
+
+
+# Registered-cohort Clean mesh (pipeline/registeredCleanup.py): its subject JSON keys.
+REGISTERED_CLEANUP_KEY = 'registered_mesh_cleanup'
+REGISTERED_CLEANUP_METRICS_BACKUP_KEY = 'elastic_metrics_before_cleanup'
+
+
+def restore_registered_cleanup_metrics(metadata, scan_dir, scan_name):
+    """
+    Undo the subject JSON side of a registered-cohort cleanup once its inserted masked
+    edit is gone (DeleteEditView already restored the elastic volumes from their
+    `.nii.backup.gz` and moved the elastic back to its slot):
+      - the registration's own elastic metrics come back from the backup the cleanup
+        kept (only while an elastic edit exists: deleting the elastic clears them);
+      - a linked child's elastic_from_linked.main_elastic_edit gets its old value;
+      - the elastic edit's projection thumbnails are re-rendered from the restored
+        lossy volume (the cleanup had re-rendered them from the cleaned one);
+      - the cleanup provenance is dropped.
+    Nothing happens while the masked edit still exists.
+    """
+    record = metadata.get(REGISTERED_CLEANUP_KEY)
+    if not isinstance(record, dict):
+        return metadata
+    masked = record.get('masked_edit')
+    if masked and os.path.isfile(os.path.join(scan_dir, f"{masked}.nii.gz")):
+        return metadata
+    elastic_volumes = glob.glob(os.path.join(scan_dir, f"{scan_name}_edit_*_elastic.nii.gz"))
+    backup = metadata.get(REGISTERED_CLEANUP_METRICS_BACKUP_KEY)
+    if isinstance(backup, dict) and elastic_volumes:
+        for key, value in backup.items():
+            metadata[key] = value
+    source = metadata.get('elastic_from_linked')
+    if isinstance(source, dict) and record.get('replayed_from') and 'main_elastic_edit_before' in record:
+        source = dict(source)
+        source['main_elastic_edit'] = record.get('main_elastic_edit_before')
+        metadata['elastic_from_linked'] = source
+    metadata.pop(REGISTERED_CLEANUP_METRICS_BACKUP_KEY, None)
+    metadata.pop('elastic_metrics_source', None)
+    metadata.pop(REGISTERED_CLEANUP_KEY, None)
+    for lossy_path in glob.glob(os.path.join(scan_dir, f"{scan_name}_lossy_edit_*_elastic.nii.gz")):
+        try:
+            from .registrationTools import generate_lossy_isometric_projection_png
+            import nibabel as nib
+            data = np.asanyarray(nib.load(lossy_path).dataobj)
+            generate_lossy_isometric_projection_png(
+                np.clip(data, 0, 255).astype(np.uint8), lossy_path.replace('.nii.gz', '_projection.png'))
+        except Exception as exc:
+            print(f"Warning: could not re-render the projection of {os.path.basename(lossy_path)}: {exc}")
     return metadata
 
 
@@ -511,10 +563,7 @@ def is_preserved_mesh_scan_dir(scan_dir, file_stem):
 
 
 def _trimesh_to_pyvista(vertices, faces):
-    import pyvista as pv
-
-    faces_pv = np.hstack([np.full((faces.shape[0], 1), 3, dtype=np.int64), faces]).ravel()
-    return pv.PolyData(vertices, faces_pv)
+    return vtkRenderProcess.mesh_to_polydata(vertices, faces)
 
 
 def _mesh_max_extent(vertices):
@@ -565,32 +614,23 @@ def _render_mesh_screenshot(
     if not _ensure_vtk_headless():
         # Headless and no working off-screen window: VTK would segfault the engine.
         raise RuntimeError("VTK off-screen rendering is not available here")
-    import pyvista as pv
 
-    pv.OFF_SCREEN = True
-    poly = _trimesh_to_pyvista(vertices, faces)
-    plotter = pv.Plotter(off_screen=True, window_size=[window_size, window_size])
-    if transparent:
-        plotter.set_background([0.0, 0.0, 0.0, 0.0])
-    else:
-        plotter.set_background([0.0, 0.0, 0.0])
-
-    plotter.add_mesh(
-        poly,
-        color='white',
-        smooth_shading=True,
-        ambient=0.35,
-        diffuse=0.65,
-        specular=0.1,
-        show_scalar_bar=False,
-    )
-
+    # The plotter itself is vtkRenderProcess.render_mesh: in this thread on Linux/Windows,
+    # in the render process on macOS off the main thread. The camera_setup lambda cannot
+    # be sent there, so it is recorded as data (same steps, same values) for that case.
     center = np.zeros(3, dtype=np.float64)
     max_extent = _mesh_max_extent(vertices)
-    camera_setup(plotter, center, max_extent)
-    plotter.hide_axes()
-    rendered = plotter.screenshot(return_img=True, transparent_background=transparent)
-    plotter.close()
+    if vtkRenderProcess.render_needs_child_process():
+        camera_setup = vtkRenderProcess.CameraScript.record(camera_setup, center, max_extent)
+    rendered = vtkRenderProcess.run_vtk_render(
+        vtkRenderProcess.render_mesh,
+        vertices,
+        faces,
+        camera_setup,
+        window_size,
+        transparent=transparent,
+        max_extent=max_extent,
+    )
     return _orient_rendered_image(rendered, orientation=image_orientation)
 
 

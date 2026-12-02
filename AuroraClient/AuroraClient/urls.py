@@ -19,7 +19,10 @@ from django.urls import path, include
 from rest_framework.routers import DefaultRouter
 from pipeline.views import *
 from pipeline.elasticNccBackfill import BackfillElasticNccView  # TEMPORARY — delete with elasticNccBackfill.py
+from pipeline.rigidAlignmentQuality import RigidAlignmentQualityView
 from pipeline.edgeTools import EdgeDetectionView, EdgeDetectionSlicePreviewView
+from pipeline.preprocessingTools import CleanupMeshPreviewView  # Clean mesh panel: preview of removed islands (read-only)
+from pipeline.registeredCleanup import RegisteredCleanupPlanView, RegisteredCleanupApplyView  # Batch cleanup mesh, registered-cohort mode (beta)
 from pipeline.meshBasedTools import ApplyMeshCleanupView, ApplyMeshCropView, ApplyMeshRotationView, ApplyMeshScaleView, ApplyMeshShellView, ApplyMeshSliceView, ApplyMeshSnapToMeshView, ApplyMeshWeldView, BatchWeldMeshView, MeshElasticRegistrationView
 from pipeline.aiFineTuning.api import (
     FineTuneCancelView,
@@ -59,6 +62,23 @@ from pipeline.aiModels.foundation_views import (
     FoundationModelDeleteView,
     FoundationModelDownloadView,
     FoundationModelStatusView,
+)
+from pipeline.marketViews import (
+    MarketCancelView,
+    MarketCandidatesView,
+    MarketDownloadView,
+    MarketLabView,
+    MarketLibraryView, MarketLibraryFileView,
+    MarketPreviewView,
+    MarketStatusView,
+    MarketUploadView,
+)
+from pipeline.landmarkSchemes import (  # Landmark schemes per project (beta)
+    CreateLandmarkSchemeView,
+    DeleteLandmarkSchemeView,
+    ListLandmarkSchemesView,
+    RenameLandmarkSchemeView,
+    SetActiveLandmarkSchemeView,
 )
 
 
@@ -117,6 +137,9 @@ urlpatterns = [
     path('apply-crop-to-all-scans/', ApplyCropToAllScansView.as_view(), name='apply_crop_to_all_scans'),
     path('remove-background/', RemoveBackgroundView.as_view(), name='remove_background'),
     path('cleanup-mesh/', CleanupMeshView.as_view(), name='cleanup_mesh'),
+    path('cleanup-mesh-preview/', CleanupMeshPreviewView.as_view(), name='cleanup_mesh_preview'),
+    path('registered-cleanup-plan/', RegisteredCleanupPlanView.as_view(), name='registered_cleanup_plan'),  # dry run: seed-guided grey split per subject
+    path('registered-cleanup-apply/', RegisteredCleanupApplyView.as_view(), name='registered_cleanup_apply'),  # isolate-and-insert before elastic, both edits
     path('apply-cleanup-removal-mask/', ApplyCleanupRemovalMaskView.as_view(), name='apply_cleanup_removal_mask'),
     path('random-landmarking/', RandomLandmarkingView.as_view(), name='random_landmarking'),
     path('get-landmarks/', GetLandmarksView.as_view(), name='get_landmarks'),
@@ -128,6 +151,11 @@ urlpatterns = [
     path('delete-extracted-scan/', DeleteExtractedScanView.as_view(), name='delete_extracted_scan'),
     path('delete-edit-range/', DeleteEditRangeView.as_view(), name='delete_edit_range'),
     path('elastic-registration/', ElasticRegistrationView.as_view(), name='elastic_registration'),
+    path('gpu-elastic-status/', GpuElasticStatusView.as_view(), name='gpu_elastic_status'),  # elastic menu: is a CUDA GPU usable for FireANTs / DINOv3
+    path('gpu-elastic-plan-preview/', GpuElasticPlanPreviewView.as_view(), name='gpu_elastic_plan_preview'),
+    path('cpu-ants-plan-preview/', CpuAntsPlanPreviewView.as_view(), name='cpu_ants_plan_preview'),
+    path('elastic-auto-benchmark/', ElasticAutoBenchmarkView.as_view(), name='elastic_auto_benchmark'),  # elastic menu "Benchmark (automatic)": measured answers + pilot runs -> settings to preselect  # elastic menu: recommended mask / fused / downscale + predicted GPU memory (read-only)
+    path('apply-linked-elastic/', ApplyLinkedElasticView.as_view(), name='apply_linked_elastic'),  # linked children get their main's learnt elastic deformation
     path('mesh-elastic-registration/', MeshElasticRegistrationView.as_view(), name='mesh_elastic_registration'),
     path('create-atlas/', CreateAtlasView.as_view(), name='create_atlas'),
     path('physically-accurate-mesh/', PhysicallyAccurateMeshView.as_view(), name='physically_accurate_mesh'),
@@ -169,6 +197,23 @@ urlpatterns = [
     path('ai-models/foundation/download/', FoundationModelDownloadView.as_view(), name='ai_models_foundation_download'),
     path('ai-models/foundation/cancel/', FoundationModelCancelView.as_view(), name='ai_models_foundation_cancel'),
     path('ai-models/foundation/delete/', FoundationModelDeleteView.as_view(), name='ai_models_foundation_delete'),
+    # Aurora Marketplace, beta testers only (pipeline/marketClient.py, marketViews.py).
+    path('aurora-market/lab/', MarketLabView.as_view(), name='aurora_market_lab'),
+    path('aurora-market/preview/', MarketPreviewView.as_view(), name='aurora_market_preview'),
+    path('aurora-market/candidates/', MarketCandidatesView.as_view(), name='aurora_market_candidates'),
+    path('aurora-market/upload/', MarketUploadView.as_view(), name='aurora_market_upload'),
+    path('aurora-market/download/', MarketDownloadView.as_view(), name='aurora_market_download'),
+    path('aurora-market/status/', MarketStatusView.as_view(), name='aurora_market_status'),
+    path('aurora-market/cancel/', MarketCancelView.as_view(), name='aurora_market_cancel'),
+    path('aurora-market/library/', MarketLibraryView.as_view(), name='aurora_market_library'),
+    path('aurora-market/library-file/', MarketLibraryFileView.as_view(), name='aurora_market_library_file'),
+    # Landmark schemes: several landmark sets per project (pipeline/landmarkSchemes.py).
+    # List is open to all sessions (non-beta: main only); changes are beta-only.
+    path('landmark-schemes/list/', ListLandmarkSchemesView.as_view(), name='landmark_schemes_list'),
+    path('landmark-schemes/create/', CreateLandmarkSchemeView.as_view(), name='landmark_schemes_create'),
+    path('landmark-schemes/rename/', RenameLandmarkSchemeView.as_view(), name='landmark_schemes_rename'),
+    path('landmark-schemes/delete/', DeleteLandmarkSchemeView.as_view(), name='landmark_schemes_delete'),
+    path('landmark-schemes/set-active/', SetActiveLandmarkSchemeView.as_view(), name='landmark_schemes_set_active'),
     path('run-ai-segmentation/', RunAISegmentationView.as_view(), name='run_ai_segmentation'),
     path('ai-finetune/discover/', FineTuneDiscoverView.as_view(), name='ai_finetune_discover'),
     path('ai-finetune/validate/', FineTuneValidateView.as_view(), name='ai_finetune_validate'),
@@ -198,6 +243,7 @@ urlpatterns = [
     path('make-atlas-reference/', MakeAtlasReferenceView.as_view(), name='make_atlas_reference'),
     path('redo-elastic-to-reference-atlas/', RedoElasticToReferenceAtlasView.as_view(), name='redo_elastic_to_reference_atlas'),
     path('reference-grid-check/', ReferenceGridCheckView.as_view(), name='reference_grid_check'),
+    path('rigid-alignment-quality/', RigidAlignmentQualityView.as_view(), name='rigid_alignment_quality'),
     path('get-all-subjects-mesh/', GetAllSubjectsMeshView.as_view(), name='get_all_subjects_mesh'),
     path('get-version/', GetVersionView.as_view(), name='get_version'),
     path('preview-denoise/', PreviewDenoiseView.as_view(), name='preview_denoise'),

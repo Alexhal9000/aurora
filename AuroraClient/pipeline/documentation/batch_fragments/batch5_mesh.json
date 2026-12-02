@@ -485,7 +485,7 @@
                   "name": "min_island_volume_percent",
                   "type": "number",
                   "default": "1.0",
-                  "description": "Minimum component area as percent of total surface area (clipped to 0.1–30)."
+                  "description": "Minimum component area as percent of total surface area (clipped to 0.01–30)."
                 }
               ],
               "algorithm": {

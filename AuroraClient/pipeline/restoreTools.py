@@ -36,6 +36,7 @@ from .crashSafety import (
     atomic_copy,
     load_nifti_readonly,
 )
+from .landmarkSchemes import copy_landmark_files_all_schemes  # Landmark schemes: every edit carries every scheme forward
 
 
 class RestoreAllScansView(APIView):
@@ -327,20 +328,11 @@ class RestoreAllScansView(APIView):
                         else:
                             source_landmark_base = scan_name
                     
-                        source_landmarks_path = os.path.join(directory, "extracted", scan_name, f"{source_landmark_base}_landmarks.json")
-                        source_distances_path = os.path.join(directory, "extracted", scan_name, f"{source_landmark_base}_landmark_distances.json")
-                    
                         dest_landmark_base = f"{scan_name}_edit_{new_edit_number}_restored"
-                        dest_landmarks_path = os.path.join(directory, "extracted", scan_name, f"{dest_landmark_base}_landmarks.json")
-                        dest_distances_path = os.path.join(directory, "extracted", scan_name, f"{dest_landmark_base}_landmark_distances.json")
-                    
-                        if os.path.isfile(source_landmarks_path):
-                            atomic_copy(source_landmarks_path, dest_landmarks_path)
-                            print(f"  Copied landmarks to: {dest_landmarks_path}")
-                    
-                        if os.path.isfile(source_distances_path):
-                            atomic_copy(source_distances_path, dest_distances_path)
-                            print(f"  Copied landmark distances to: {dest_distances_path}")
+                        # Landmark schemes: copy every scheme's landmarks + distances (main keeps the
+                        # legacy names), else a custom scheme would lose its points on this edit.
+                        landmark_dir = os.path.join(directory, "extracted", scan_name)
+                        copy_landmark_files_all_schemes(directory, landmark_dir, source_landmark_base, landmark_dir, dest_landmark_base)
                     except Exception as le:
                         print(f"  Error handling paired landmark files (restored): {le}")
 

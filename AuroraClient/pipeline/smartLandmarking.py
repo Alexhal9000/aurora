@@ -42,7 +42,20 @@ import skimage.morphology
 from scipy.signal import convolve
 from .niftiVoxels import nifti_voxels  # stored-dtype voxel loads without get_fdata()'s float64 copy (same values)
 from .ALPACA import ALPACA
+# Landmark schemes (several landmark sets per project); see landmarkSchemes.py.
+from .landmarkSchemes import (
+    MAIN_SCHEME_ID,
+    LandmarkSchemeError,
+    distances_filename,
+    landmarks_filename,
+    landmarks_metadata_key,
+    resolve_request_scheme,
+    scheme_error_response,
+)
 from .coordinateFrames import list_extracted_scan_names
+# Which subjects' warps can be used with the current reference (see filter_landmarks_by_variance).
+from .atlas_paths import elastic_target_reason
+from .linkedScans import is_linked_child, load_scan_metadata
 from skimage import exposure
 import os
 # Crash-safe protocol (atomic writes, read-only mask loads, subject transactions): see crashSafety.py.
@@ -75,6 +88,11 @@ class SmartLandmarkingView(APIView):
         directory = request.data['directory']
         reference_subject = request.data['reference_subject']
         target = request.data['target']
+        # Landmark schemes: smart landmarks are written into the ACTIVE scheme only.
+        try:
+            scheme_id = resolve_request_scheme(request, directory)
+        except LandmarkSchemeError as exc:
+            return scheme_error_response(exc)
 
         # Send progress update before each scan is processed
         channel_layer = get_channel_layer()
@@ -110,7 +128,7 @@ class SmartLandmarkingView(APIView):
         # Load the nifti data from edit
         nifti_path = os.path.join(directory, "atlas", atlas_latest_edit)
         nifti_img = nib.load(nifti_path)
-        atlas_nifti_data = nifti_voxels(nifti_img, np.int16)
+        atlas_nifti_data = nifti_voxels(nifti_img, nifti_img.get_data_dtype())  # stored dtype: an int16 cast wrapped uint16 values > 32767 negative (2026-11-24)
 
         # Apply Gaussian smoothing
         atlas_nifti_data = gaussian_filter(atlas_nifti_data, sigma=1.0)
@@ -149,7 +167,7 @@ class SmartLandmarkingView(APIView):
         # Load the nifti data from edit
         nifti_path = os.path.join(directory, "extracted", reference_subject, reference_latest_edit)
         nifti_img = nib.load(nifti_path)
-        reference_nifti_data = nifti_voxels(nifti_img, np.int16)
+        reference_nifti_data = nifti_voxels(nifti_img, nifti_img.get_data_dtype())  # stored dtype: an int16 cast wrapped uint16 values > 32767 negative (2026-11-24)
         
         # Load the json metadata
         json_path = os.path.join(directory, "extracted", reference_subject, f"{reference_subject}.json")
@@ -221,7 +239,13 @@ class SmartLandmarkingView(APIView):
         # This is where we implement the full population-based approach     
          
         # Filter the pseudo-landmarks to only keep the highest deformation field variance landmarks
-        pseudo_landmarks, pseudo_landmarks_indices, pseudo_landmarks_fields, pseudo_landmarks_variances = self.filter_landmarks_by_variance(directory, pseudo_landmarks, pseudo_landmarks_indices, reference_subject, variance_percentage)
+        variance_result = self.filter_landmarks_by_variance(directory, pseudo_landmarks, pseudo_landmarks_indices, reference_subject, variance_percentage,
+                                                            reference_path=nifti_path)
+        if isinstance(variance_result, Response):
+            # No usable warps (see filter_landmarks_by_variance): pass its message on
+            # instead of failing on the tuple unpacking below.
+            return variance_result
+        pseudo_landmarks, pseudo_landmarks_indices, pseudo_landmarks_fields, pseudo_landmarks_variances = variance_result
 
         print(len(pseudo_landmarks), " remaining pseudo landmarks after variance filtering.")
 
@@ -290,11 +314,12 @@ class SmartLandmarkingView(APIView):
 
         # STEP 4: Save the landmarks as the reference subject latest edit landmarks
         if target == "reference":
-            landmarks_path = os.path.join(directory, "extracted", reference_subject, reference_latest_edit.replace(".nii.gz", "_landmarks.json"))
+            landmarks_path = os.path.join(directory, "extracted", reference_subject, landmarks_filename(reference_latest_edit.replace(".nii.gz", ""), scheme_id))
             atomic_write_json(landmarks_path, final_landmarks.tolist(), indent=4)
 
             # Distance analysis
-            self.distance_analysis(directory, "extracted", reference_subject.replace(".nii.gz", ""), final_landmarks)
+            self.distance_analysis(directory, "extracted", reference_subject.replace(".nii.gz", ""), final_landmarks,
+                                   scheme_id=scheme_id)
 
         elif target == "atlas":
             # Map the final_landmarks to the atlas
@@ -319,10 +344,11 @@ class SmartLandmarkingView(APIView):
                 print(f"Error snapping landmarks to mesh: {e}")
 
             # Perform distance analysis
-            self.distance_analysis(directory, "atlas", atlas_latest_edit.replace(".nii.gz", ""), final_landmarks)
+            self.distance_analysis(directory, "atlas", atlas_latest_edit.replace(".nii.gz", ""), final_landmarks,
+                                   scheme_id=scheme_id)
 
             # Save the landmarks
-            landmarks_path = os.path.join(directory, "atlas", atlas_latest_edit.replace(".nii.gz", "_landmarks.json"))
+            landmarks_path = os.path.join(directory, "atlas", landmarks_filename(atlas_latest_edit.replace(".nii.gz", ""), scheme_id))
             print(f"Saving landmarks to {landmarks_path}")
             atomic_write_json(landmarks_path, final_landmarks.tolist(), indent=4)
 
@@ -350,7 +376,8 @@ class SmartLandmarkingView(APIView):
     # an atomic_* helper, so a crash never leaves a half-written file. Subject data written
     # here is covered by the transaction that the calling view or batch loop opens. Adding a
     # new derivative file? Use an atomic_* helper and keep it inside that transaction.
-    def distance_analysis(self, directory, filename, edit, landmarks):
+    def distance_analysis(self, directory, filename, edit, landmarks, scheme_id=MAIN_SCHEME_ID):
+        # scheme_id: landmark scheme whose distances file + summary key are written.
 
         # Get the sub path
         if "atlas" in filename:
@@ -365,7 +392,9 @@ class SmartLandmarkingView(APIView):
             json_metadata = json.load(jf)
 
         # Get threshold from json metadata
-        threshold = json_metadata['threshold']
+        # Threshold of this edit (per-edit thresholds; editThresholds.resolve_edit_threshold).
+        from .editThresholds import resolve_edit_threshold
+        threshold = resolve_edit_threshold(json_metadata, os.path.dirname(json_path), filename, edit)
 
         # Get number of landmarks
         num_landmarks = len(landmarks)
@@ -373,7 +402,7 @@ class SmartLandmarkingView(APIView):
         # Load the nifti data from filename
         nifti_path = os.path.join(directory, sub_path, edit + ".nii.gz")
         nifti_img = nib.load(nifti_path)
-        nifti_data = nifti_voxels(nifti_img, np.int16)
+        nifti_data = nifti_voxels(nifti_img, nifti_img.get_data_dtype())  # stored dtype: an int16 cast wrapped uint16 values > 32767 negative (2026-11-24)
         nifti_data = gaussian_filter(nifti_data, sigma=1.0)
         # Render the mesh with marchingcubes
         vertices, faces, _, _ = measure.marching_cubes(nifti_data, level=threshold, spacing=(json_metadata['voxel_size'], json_metadata['voxel_size'], json_metadata['voxel_size']))
@@ -388,11 +417,11 @@ class SmartLandmarkingView(APIView):
         outliers_six = np.sum(distances > json_metadata['voxel_size'] * 6)
 
         # Save the distances to a json file
-        distances_path = os.path.join(directory, sub_path, edit + "_landmark_distances.json")
+        distances_path = os.path.join(directory, sub_path, distances_filename(edit, scheme_id))
         atomic_write_json(distances_path, distances.tolist(), indent=4)
 
         # Add metadata entry named landmarks, within it add the number of landmarks and the accuracy
-        json_metadata['landmarks'] = {
+        json_metadata[landmarks_metadata_key(scheme_id)] = {
             'num_landmarks': int(num_landmarks),
             'mean_distance': float(mean_distance),
             'std_distance': float(std_distance),
@@ -439,7 +468,8 @@ class SmartLandmarkingView(APIView):
 
         return landmarks, indices
 
-    def filter_landmarks_by_variance(self, directory, landmarks, indices, reference_subject, variance_percentage):
+    def filter_landmarks_by_variance(self, directory, landmarks, indices, reference_subject, variance_percentage,
+                                     reference_path=None):
         """
         Filter landmarks by variance of deformation field vectors
         
@@ -453,26 +483,78 @@ class SmartLandmarkingView(APIView):
             Filtered landmarks, deformation field vectors at each landmark
         """
 
-        # For each folder in the extracted folder (except the reference), load the deformation field *_elastic_fwd.nii.gz
-        extracted_folders = list_extracted_scan_names(directory)
-        extracted_folders = [os.path.basename(f) for f in extracted_folders 
-                           if f != reference_subject 
-                           and f != "project_settings.json" 
-                           and os.path.isdir(os.path.join(directory, "extracted", f))]
+        # For each subject (except the reference), load the deformation field *_elastic_fwd.nii.gz.
+        # Only subjects with their own warps to the current reference take part; the others
+        # are skipped with a printed reason (they used to stop the run with an error, or,
+        # for warps to an older reference, be mixed in silently):
+        #   - faulty subjects;
+        #   - linked children (incl. the promoted ReferenceAtlas_* channels): they follow
+        #     their main's deformation and have no _elastic_fwd of their own;
+        #   - subjects registered to another reference (atlas_paths.elastic_target_reason).
+        extracted_folders = []
+        skipped = []
+        for f in list_extracted_scan_names(directory):
+            folder = os.path.basename(f)
+            if (folder == reference_subject or folder == "project_settings.json"
+                    or not os.path.isdir(os.path.join(directory, "extracted", folder))):
+                continue
+            metadata = load_scan_metadata(directory, folder) or {}
+            if metadata.get('faulty', False):
+                skipped.append((folder, 'marked faulty'))
+                continue
+            if is_linked_child(directory, folder):
+                skipped.append((folder, 'linked scan (follows its main scan, no warp of its own)'))
+                continue
+            target_reason = elastic_target_reason(metadata, reference_subject)
+            if target_reason:
+                skipped.append((folder, target_reason))
+                continue
+            extracted_folders.append(folder)
+        if skipped:
+            print(f"[SmartLandmarking] Skipped for the deformation variance: {skipped}")
+        if not extracted_folders:
+            return Response(
+                {'message': 'No subject has an elastic registration to the current reference '
+                            f'{reference_subject}' + (f' (skipped: {"; ".join(f"{n}: {r}" for n, r in skipped)})' if skipped else '')},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         elastic_fwd_fields = np.zeros((len(extracted_folders)+1, len(landmarks), 3))
 
         for i, folder in enumerate(extracted_folders):
             elastic_fwd_files = glob.glob(os.path.join(directory, "extracted", folder, f"{folder}*elastic_fwd.nii.gz"))
             if not elastic_fwd_files or len(elastic_fwd_files) == 0:
-                return Response({'message': 'No elastic inverse deformation field found in '+folder}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'message': 'No elastic forward deformation field (_elastic_fwd) found in '+folder}, status=status.HTTP_400_BAD_REQUEST)
             if len(elastic_fwd_files) > 1:
-                return Response({'message': 'More than one elastic inverse deformation field found in '+folder}, status=status.HTTP_400_BAD_REQUEST)
-            elastic_fwd = ants.image_read(elastic_fwd_files[0])
-            elastic_fwd = elastic_fwd.numpy()
+                return Response({'message': 'More than one elastic forward deformation field (_elastic_fwd) found in '+folder}, status=status.HTTP_400_BAD_REQUEST)
+            elastic_fwd_img = ants.image_read(elastic_fwd_files[0])
+            elastic_fwd = elastic_fwd_img.numpy()
             elastic_fwd[:, :, :, 0] = -elastic_fwd[:, :, :, 0]
             elastic_fwd[:, :, :, 1] = -elastic_fwd[:, :, :, 1]
-            for j, index in enumerate(indices):
-                elastic_fwd_fields[i, j, :] = elastic_fwd[index[0], index[1], index[2], :]
+            idx = np.asarray(indices)
+            ref_hdr = ants.image_header_info(reference_path) if reference_path else None
+            same_grid = (ref_hdr is None
+                         or tuple(int(n) for n in ref_hdr['dimensions'][:3]) == tuple(elastic_fwd.shape[:3]))
+            if same_grid:
+                # Warp on the reference's own voxel grid: the voxel's own vector (as before).
+                for j, index in enumerate(indices):
+                    elastic_fwd_fields[i, j, :] = elastic_fwd[index[0], index[1], index[2], :]
+            else:
+                # Warp saved on a coarser grid (GPU Downscale to fit, CPU ANTs memory plan or the
+                # >512^3 path; fix 2026-12-01: indexing it with full-resolution voxel indices
+                # read the wrong place or failed). Each landmark's reference voxel is mapped to
+                # its physical point (reference header, ANTs/LPS) and then to the warp's
+                # continuous index (warp header), and the field is sampled trilinearly there.
+                from scipy.ndimage import map_coordinates
+                o_r = np.asarray(ref_hdr['origin'], float)
+                sp_r = np.asarray(ref_hdr['spacing'], float)
+                d_r = np.asarray(ref_hdr['direction'], float).reshape(3, 3)
+                o_w = np.asarray(elastic_fwd_img.origin, float)
+                sp_w = np.asarray(elastic_fwd_img.spacing, float)
+                d_w = np.asarray(elastic_fwd_img.direction, float).reshape(3, 3)
+                phys = o_r + (idx * sp_r) @ d_r.T
+                cidx = ((phys - o_w) @ d_w) / sp_w
+                for c in range(3):
+                    elastic_fwd_fields[i, :, c] = map_coordinates(elastic_fwd[..., c], cidx.T, order=1, mode='nearest')
 
                             
         # Compute the variance of the deformation field vectors at each landmark

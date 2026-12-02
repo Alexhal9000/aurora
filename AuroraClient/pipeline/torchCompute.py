@@ -116,6 +116,194 @@ def cuda_free_and_total_bytes(device):
         return None
 
 
+def mps_free_and_total_bytes():
+    """(free, total) bytes the Apple GPU (MPS) can still use, or None off MPS.
+
+    Apple Silicon has unified memory: Metal buffers are ordinary system RAM,
+    so there is no separate VRAM figure like CUDA's ``mem_get_info``.
+      total = ``torch.mps.recommended_max_memory()`` (Metal's recommended
+              working set for this GPU, about 2/3 of RAM on a 16 GB Mac).
+      free  = the smaller of (total - Metal memory this process already holds,
+              ``driver_allocated_memory``, which includes PyTorch's cache and
+              MPSGraph buffers) and the RAM macOS still reports as available
+              (psutil), because the engine's own NumPy volumes, the browser and
+              the desktop draw on the same RAM.
+    Past this budget macOS usually compresses / swaps instead of raising an
+    out-of-memory error, so a run that ignores it slows to a crawl first.
+    """
+    try:
+        import torch
+
+        if not mps_available():
+            return None
+        total = int(torch.mps.recommended_max_memory())
+        held = int(torch.mps.driver_allocated_memory())
+        free = max(0, total - held)
+        try:
+            import psutil
+
+            free = min(free, int(psutil.virtual_memory().available))
+        except Exception:
+            pass
+        return int(free), int(total)
+    except Exception:
+        return None
+
+
+def gpu_free_and_total_bytes(device):
+    """(free, total) bytes on a CUDA or Apple MPS device, or None (CPU / unknown)."""
+    try:
+        import torch
+
+        kind = torch.device(device).type
+    except Exception:
+        return None
+    if kind == "cuda":
+        return cuda_free_and_total_bytes(device)
+    if kind == "mps":
+        return mps_free_and_total_bytes()
+    return None
+
+
+# --- Resource tiers ------------------------------------------------------------
+# Tools that can trade spare host RAM for speed (caching work they would
+# otherwise repeat) pick a tier at run start and re-check it per scan:
+#   generous — the full cache fits: fastest;
+#   standard — only a partial cache fits;
+#   limited  — no cache: the plain streaming path.
+# A tier may only change speed, never results: anything that alters the
+# numbers (smaller grid after an OOM, lower precision) is an accuracy fallback
+# and must be logged in provenance instead. The tier is shown in the UI
+# progress bar ("Optimized" capsule) through the progress WebSocket.
+RESOURCE_TIER_GENEROUS = "generous"
+RESOURCE_TIER_STANDARD = "standard"
+RESOURCE_TIER_LIMITED = "limited"
+# RAM always left free for the OS, the browser and other programs (never risk swap).
+HOST_RAM_MARGIN_MIN_BYTES = int(8 * 1024 ** 3)
+HOST_RAM_MARGIN_FRACTION = 0.15
+
+
+def host_memory_budget_bytes(reserve_bytes=0):
+    """
+    Host RAM a tool may still claim for optional caches: what the OS reports as
+    available, minus a safety margin max(HOST_RAM_MARGIN_MIN_BYTES,
+    HOST_RAM_MARGIN_FRACTION × total), minus ``reserve_bytes`` (the tool's own
+    working memory that is still to be allocated). 0 when psutil is missing.
+    """
+    try:
+        import psutil
+
+        vm = psutil.virtual_memory()
+    except Exception:
+        return 0
+    margin = max(int(HOST_RAM_MARGIN_MIN_BYTES), int(HOST_RAM_MARGIN_FRACTION * vm.total))
+    return max(0, int(vm.available) - margin - int(reserve_bytes))
+
+
+def choose_resource_tier(options, reserve_bytes=0):
+    """
+    Pick the most generous tier whose memory need fits the host RAM budget.
+
+    ``options``: (tier, bytes_needed, description) tuples, most generous first;
+    the last one should need 0 bytes (the plain path). Returns a dict
+    ``{level, bytes, budget, reason}`` suitable for logs, provenance and the UI.
+    """
+    budget = host_memory_budget_bytes(reserve_bytes)
+    gb = float(1024 ** 3)
+    chosen = None
+    for tier, need, description in options:
+        if int(need) <= budget:
+            chosen = (tier, int(need), description)
+            break
+    if chosen is None:
+        chosen = (RESOURCE_TIER_LIMITED, 0, "no spare RAM for caches; streaming path")
+    tier, need, description = chosen
+    reason = (
+        f"{description} ({need / gb:.1f} GB of {budget / gb:.1f} GB spare RAM)"
+        if need > 0
+        else f"{description} ({budget / gb:.1f} GB spare RAM)"
+    )
+    return {"level": tier, "bytes": need, "budget": int(budget), "reason": reason}
+
+
+def gpu_memory_held_bytes(device):
+    """Device memory this process holds right now (allocator cache included).
+
+    CUDA: ``memory_reserved``. MPS: ``driver_allocated_memory`` (all Metal
+    memory of this process). None on the CPU. Callers synchronize first.
+    """
+    try:
+        import torch
+
+        kind = torch.device(device).type
+        if kind == "cuda":
+            return int(torch.cuda.memory_reserved(device))
+        if kind == "mps":
+            return int(torch.mps.driver_allocated_memory())
+    except Exception:
+        pass
+    return None
+
+
+def synchronize_device(device) -> None:
+    """Wait for queued GPU work on CUDA or MPS (no-op on the CPU)."""
+    try:
+        import torch
+
+        kind = torch.device(device).type
+        if kind == "cuda":
+            torch.cuda.synchronize(device)
+        elif kind == "mps":
+            torch.mps.synchronize()
+    except Exception:
+        pass
+
+
+def gpu_memory_summary(device) -> str:
+    """One-line memory state of ``device`` for logs ("" on the CPU).
+
+    Logged next to every DINO-Reg out-of-memory so a report shows whether the
+    GPU was genuinely full or something else held the memory.
+    """
+    try:
+        import torch
+
+        kind = torch.device(device).type
+        gb = 1024 ** 3
+        if kind == "cuda":
+            info = cuda_free_and_total_bytes(device)
+            text = (
+                f"CUDA allocated {torch.cuda.memory_allocated(device) / gb:.2f} GB, "
+                f"reserved {torch.cuda.memory_reserved(device) / gb:.2f} GB"
+            )
+            if info is not None:
+                text += f", driver free {info[0] / gb:.2f} of {info[1] / gb:.2f} GB"
+            return text
+        if kind == "mps":
+            text = (
+                f"MPS tensors {torch.mps.current_allocated_memory() / gb:.2f} GB, "
+                f"Metal total {torch.mps.driver_allocated_memory() / gb:.2f} GB, "
+                f"recommended max {torch.mps.recommended_max_memory() / gb:.2f} GB"
+            )
+            try:
+                import psutil
+
+                text += f", system RAM available {psutil.virtual_memory().available / gb:.2f} GB"
+            except Exception:
+                pass
+            return text
+    except Exception:
+        pass
+    return ""
+
+
+def memory_error_summary(exc, limit: int = 300) -> str:
+    """First line of a memory error, shortened, for logs and error messages."""
+    text = str(exc).strip().splitlines()
+    first = text[0] if text else type(exc).__name__
+    return first if len(first) <= limit else first[: limit - 3] + "..."
+
+
 def mps_available() -> bool:
     """True on a Mac whose PyTorch can use the Apple GPU."""
     try:
@@ -180,7 +368,12 @@ def select_torch_device(
 
 
 def empty_device_cache(device) -> None:
-    """Release cached GPU memory on CUDA or MPS (no-op on the CPU)."""
+    """Release cached GPU memory on CUDA or MPS (no-op on the CPU).
+
+    MPS runs command buffers asynchronously: buffers of work still queued
+    (for example the forward that just failed) are only returned to the cache
+    once that work completes, so wait for it before emptying the cache.
+    """
     try:
         import torch
 
@@ -188,6 +381,10 @@ def empty_device_cache(device) -> None:
         if kind == "cuda":
             torch.cuda.empty_cache()
         elif kind == "mps":
+            try:
+                torch.mps.synchronize()
+            except Exception:
+                pass
             torch.mps.empty_cache()
     except Exception:
         pass

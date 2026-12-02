@@ -35,6 +35,7 @@ from scipy import ndimage
 from scipy import signal
 import sys
 import psutil
+from .parallelVolumeOps import block_mean_padded  # exact threaded lossy-preview block mean
 from skimage.segmentation import watershed
 from skimage.feature import peak_local_max
 from scipy import spatial
@@ -62,6 +63,9 @@ import fast_simplification
 import gc  # Add garbage collection
 from pydicom import dcmread
 from scipy import stats
+# VTK renders go through vtkRenderProcess: on macOS a render off the main thread runs in a
+# helper process (Cocoa aborts the engine otherwise); elsewhere it runs here, unchanged.
+from . import vtkRenderProcess
 
 
 def _isometric_preview_rotation_matrix():
@@ -112,6 +116,8 @@ def save_projection_png(rgba, projection_file):
 # off-screen window that works ('default' = VTK's own choice). Probed once per engine.
 _VTK_WINDOW = None
 _VTK_WINDOW_LOCK = threading.Lock()
+# Serialises the lossy projection renders (generate_lossy_isometric_projection_png).
+_PROJECTION_RENDER_LOCK = threading.Lock()
 
 # One tiny off-screen render, run in a child process: a VTK window that cannot open
 # (a missing libOSMesa / libEGL, no window server for a background service) segfaults
@@ -304,12 +310,7 @@ def _generate_lossy_isometric_projection_png_vtk(
 ):
     if not _ensure_vtk_headless():
         raise RuntimeError("VTK off-screen rendering is not available here")
-    import pyvista as pv
-
-    pv.OFF_SCREEN = True
     shape = working_volume.shape
-    grid = pv.ImageData(dimensions=shape, spacing=(1.0, 1.0, 1.0), origin=(0.0, 0.0, 0.0))
-    grid.point_data['scalars'] = working_volume.flatten(order='F')
 
     rotation_matrix = _isometric_preview_rotation_matrix()
     center = np.array([(dim - 1.0) / 2.0 for dim in shape], dtype=np.float64)
@@ -327,29 +328,21 @@ def _generate_lossy_isometric_projection_png_vtk(
         PROJECTION_VTK_OPACITY_HIGH,
     ]
 
-    plotter = pv.Plotter(off_screen=True, window_size=[window_size, window_size])
-    plotter.set_background([0.0, 0.0, 0.0, 0.0])
-    plotter.add_volume(
-        grid,
-        scalars='scalars',
-        clim=[0.0, 1.0],
+    # The plotter itself (volume, camera, screenshot) is vtkRenderProcess.render_volume_raycast:
+    # in this thread on Linux/Windows, in the render process on macOS off the main thread.
+    rendered = vtkRenderProcess.run_vtk_render(
+        vtkRenderProcess.render_volume_raycast,
+        working_volume,
+        window_size=window_size,
         opacity=opacity,
-        cmap='Greys',
+        camera_position=center + view_dir * camera_distance * view_sign,
+        camera_focal_point=center,
+        camera_up=screen_up * PROJECTION_VTK_UP_SIGN,
         shade=PROJECTION_VTK_SHADE,
-        show_scalar_bar=False,
         ambient=PROJECTION_VTK_AMBIENT,
         diffuse=PROJECTION_VTK_DIFFUSE,
         specular=0.1 if PROJECTION_VTK_SHADE else 0.0,
     )
-    plotter.enable_parallel_projection()
-    plotter.camera.position = center + view_dir * camera_distance * view_sign
-    plotter.camera.focal_point = center
-    plotter.camera.up = screen_up * PROJECTION_VTK_UP_SIGN
-    plotter.reset_camera()
-    plotter.hide_axes()
-
-    rendered = plotter.screenshot(return_img=True, transparent_background=True)
-    plotter.close()
 
     rgba = _compose_projection_rgba_from_render(rendered)
     save_projection_png(rgba, projection_file)
@@ -402,13 +395,17 @@ def generate_lossy_isometric_projection_png(image_data_8bit, projection_file, rg
         )
         return
     try:
-        _generate_lossy_isometric_projection_png_vtk(working_volume, projection_file, rgb=rgb)
-        _generate_lossy_isometric_projection_png_vtk(
-            working_volume,
-            back_projection_file,
-            rgb=rgb,
-            view_sign=-PROJECTION_VTK_VIEW_SIGN,
-        )
+        # One VTK render at a time: callers may run on several threads (Background Offset
+        # Correction corrects scans in parallel), and off-screen VTK windows are not safe
+        # to open concurrently.
+        with _PROJECTION_RENDER_LOCK:
+            _generate_lossy_isometric_projection_png_vtk(working_volume, projection_file, rgb=rgb)
+            _generate_lossy_isometric_projection_png_vtk(
+                working_volume,
+                back_projection_file,
+                rgb=rgb,
+                view_sign=-PROJECTION_VTK_VIEW_SIGN,
+            )
     except Exception as exc:
         print(f"VTK projection failed ({exc}); falling back to weighted sum projection.")
         _generate_lossy_isometric_projection_png_fallback(working_volume, projection_file, rgb=rgb)
@@ -621,14 +618,12 @@ class RegistrationTools():
         # image_data = gaussian_filter(image_data, sigma=1.0)
         # slices = [slice(None, None, resolution_factor) for _ in range(3)]
         # downscaled_volume = image_data[slices[0], slices[1], slices[2]]
+        # parallelVolumeOps.block_mean_padded returns the same float64 array as
+        #   block_reduce(np.pad(image_data, to ceil(s/sf)*sf, mode='edge'), (sf,)*3, np.mean)
+        # (bit-identical for integer volumes, in threaded slabs without the padded copy;
+        # other dtypes run exactly those two calls).
         sf = resolution_factor
-        sh = image_data.shape
-        padded_shape = tuple(math.ceil(s / sf) * sf for s in sh)
-        pad_widths = [(0, p - s) for s, p in zip(sh, padded_shape)]
-        padded = np.pad(image_data, pad_widths, mode='edge')
-        downscaled_volume = measure.block_reduce(
-            padded, block_size=(sf, sf, sf), func=np.mean
-        )
+        downscaled_volume = block_mean_padded(image_data, sf)
         #downscaled_volume = gaussian_filter(downscaled_volume, sigma=0.3)  # optional post-pool blur for JPEG size; comment out to disable
         image_data = None
         gc.collect()
@@ -678,9 +673,11 @@ class RegistrationTools():
             compressed_slice[zero_mask] = 0  # enforce exact zeros
             compressed_slices.append(compressed_slice)
             
-            # After compressing each slice, clear buffers
+            # The slice's buffers are freed by reference counting when they go out of
+            # scope. A gc.collect() here (one per slice) cost ~0.1 s each, ~30-70 s per
+            # lossy copy of a full-res scan, and changed nothing in the output; the
+            # single collection after the loop is kept.
             buffer = None
-            gc.collect()  # Optional: only do this every few slices if there are many
 
         # Clear 8-bit data once we're done with it
         image_data_8bit = None
@@ -1043,6 +1040,63 @@ class RegistrationTools():
 
         self.save_displacement_field_nifti(out_path, data, reference_ants_image)
         return out_path
+
+    @staticmethod
+    def resample_displacement_field_to_grid(field_numpy, field_geometry, target_shape_xyz, target_geometry):
+        """
+        Resample a displacement field onto another voxel grid, in physical space.
+
+        Elastic warps of one population can live on different grids: the GPU elastic
+        (FireANTs) engine sizes its optimization grid by the free VRAM at run time,
+        the ANTs path keeps full resolution below 512^3, and mixed-engine projects
+        combine both. Every warp is FOV-matched to the same reference
+        (save_displacement_field_nifti), so each one is a continuous field over the
+        same physical box, sampled on its own grid.
+
+        ITK/ANTs evaluate a displacement field between its nodes by linear
+        interpolation (ants.apply_transforms does exactly that), so trilinear
+        resampling at the target node positions gives the very displacements the
+        warp applies there. The vector components are physical mm in the field's
+        own (ANTs/LPS) frame and do not depend on the grid, so they are copied
+        as they are; only their positions change. Outside the source nodes (at most
+        half a source voxel at the border) the nearest node value is used.
+
+        Args:
+            field_numpy: (X, Y, Z, 3) displacement vectors, as ants.image_read(...).numpy() gives.
+            field_geometry: dict with 'origin', 'spacing', 'direction' of the source field (ANTs space).
+            target_shape_xyz: (X, Y, Z) of the grid to resample onto.
+            target_geometry: dict with 'origin', 'spacing', 'direction' of that grid (ANTs space).
+
+        Returns:
+            float32 array of shape target_shape_xyz + (3,).
+        """
+        from scipy.ndimage import affine_transform
+
+        def index_to_physical(geometry):
+            direction = np.asarray(geometry['direction'], dtype=np.float64).reshape(3, 3)
+            spacing = np.asarray(geometry['spacing'], dtype=np.float64)[:3]
+            origin = np.asarray(geometry['origin'], dtype=np.float64)[:3]
+            return direction @ np.diag(spacing), origin
+
+        source_matrix, source_origin = index_to_physical(field_geometry)
+        target_matrix, target_origin = index_to_physical(target_geometry)
+        source_inverse = np.linalg.inv(source_matrix)
+        # Source index of each target node: idx_s = M_s^-1 (o_t + M_t idx_t - o_s).
+        matrix = source_inverse @ target_matrix
+        offset = source_inverse @ (target_origin - source_origin)
+
+        target_shape = tuple(int(s) for s in target_shape_xyz[:3])
+        resampled = np.empty(target_shape + (3,), dtype=np.float32)
+        for component in range(3):
+            resampled[..., component] = affine_transform(
+                np.ascontiguousarray(field_numpy[..., component], dtype=np.float32),
+                matrix,
+                offset=offset,
+                output_shape=target_shape,
+                order=1,
+                mode='nearest',
+            )
+        return resampled
 
 
     def transform_landmarks_by_rotation(self, landmarks_list, voxel_size, rotation_matrix, center_box, origin_offset, final_bbox_min, final_bbox_max, embedding_offset):

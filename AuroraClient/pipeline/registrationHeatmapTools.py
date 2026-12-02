@@ -341,7 +341,13 @@ def _rebuild_capped_voxel_display_from_volume(
     )
     volume = nib.load(nifti_path).get_fdata()
     volume = np.swapaxes(volume, 0, 2)
-    threshold = np.clip(metadata["threshold"], np.min(volume), np.max(volume))
+    # Threshold of this edit (per-edit thresholds; editThresholds.resolve_edit_threshold).
+    from .editThresholds import resolve_edit_threshold
+    threshold = np.clip(
+        float(resolve_edit_threshold(metadata, os.path.dirname(nifti_path), filename,
+                                     os.path.basename(nifti_path), default=0.0) or 0.0),
+        np.min(volume), np.max(volume),
+    )
     vertices, faces, _, _ = measure.marching_cubes(
         volume,
         level=threshold,
@@ -833,6 +839,7 @@ def _iso_threshold_for_volume(
     volume: np.ndarray,
     nifti_basename: Optional[str] = None,
     is_lossy: bool = False,
+    nifti_path: Optional[str] = None,
 ) -> float:
     """
     Iso-value for marching cubes, matching /marchingcubes/ lossy remapping.
@@ -841,8 +848,18 @@ def _iso_threshold_for_volume(
     before use on lossy volumes. Clamping a full-res threshold onto uint8 data
     often lands on vmax and skimage raises "No surface found at the given iso value."
     """
+    # ``nifti_path`` given: the threshold of that edit (per-edit thresholds;
+    # editThresholds.resolve_edit_threshold), not the global value of the newest edit.
+    value = metadata.get("threshold")
+    if nifti_path:
+        from .editThresholds import resolve_edit_threshold
+        value = resolve_edit_threshold(
+            metadata, os.path.dirname(nifti_path),
+            metadata.get("name") or os.path.basename(os.path.dirname(nifti_path)),
+            os.path.basename(nifti_path),
+        )
     try:
-        raw = float(metadata.get("threshold") or 0.0)
+        raw = float(value or 0.0)
     except (TypeError, ValueError):
         raw = 0.0
 
@@ -904,6 +921,7 @@ def compute_voxel_subject_distances(ctx: ReferenceContext, subject: ElasticSubje
         edit_nifti_data,
         nifti_basename=os.path.basename(edit_path),
         is_lossy=using_lossy or "_lossy" in os.path.basename(edit_path),
+        nifti_path=edit_path,
     )
     print(
         f"Subject {subject.name}: MC iso={subject_threshold:.4f} "
@@ -1775,7 +1793,8 @@ def _subject_surface_for_settings(subject: ElasticSubject, settings: dict):
     volume = _load_volume_swapped(edit_path)
     # Each subject keeps its own stored threshold (intensities differ per scan).
     iso = _iso_threshold_for_volume(
-        subject.metadata, volume, nifti_basename=os.path.basename(edit_path), is_lossy=using_lossy
+        subject.metadata, volume, nifti_basename=os.path.basename(edit_path), is_lossy=using_lossy,
+        nifti_path=edit_path,
     )
     return _voxel_surface(volume, iso, spacing, settings.get("gaussian_blur"), shell)
 

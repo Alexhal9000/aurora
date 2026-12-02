@@ -49,8 +49,26 @@ _NN_WORKERS = -1
 # 10 workers run the 40 tries in 4 even rounds; more would add memory for little gain.
 _MAX_WORKERS = 10
 # Rough resident memory per worker (Python + NumPy + SciPy + Open3D + clouds), used only to
-# keep the pool small on machines that are short of free RAM.
+# keep the pool small on machines that are short of free RAM. This is the floor for small
+# clouds; plan_pool adds the per-point cost below for large ones.
 _WORKER_RAM_GB = 0.5
+# Resident memory one worker needs at rest (interpreter + NumPy + SciPy + Open3D imported).
+_WORKER_BASE_RAM_GB = 0.3
+# Extra resident memory per cloud point during one try (normals + the k=100 tangent-plane
+# graph of orient_normals_consistent_tangent_plane, FPFH, RANSAC correspondences).
+# Measured 2026-11-26 with Open3D 0.20.0 (5000-point reference, peak RSS per try):
+# +48 MB at 5k subject points, +214 MB at 50k, +854 MB at 200k, i.e. ~4.3 KB per point,
+# linear. The subject's point count is 5000 x (subject vertices / reference vertices), so
+# a subject mesh 40x denser than the reference makes every worker ~1.1 GB, not 0.5 GB.
+_WORKER_RAM_BYTES_PER_POINT = 4.5e3
+
+# Resource tier levels for the "Optimized" capsule on the progress bar (beta testers only in
+# the UI). Same strings as torchCompute.RESOURCE_TIER_* (DINO-Reg) and Background Offset;
+# repeated here rather than imported because this module is loaded in every spawned worker
+# and must not pull in torch.
+_TIER_GENEROUS = "generous"
+_TIER_STANDARD = "standard"
+_TIER_LIMITED = "limited"
 
 
 # ---------------------------------------------------------------------------
@@ -319,47 +337,113 @@ def _worker_task(args):
     return run_ransac_attempt(*args)
 
 
-def plan_pool(n_tasks):
+def plan_pool(n_tasks, n_points=0):
     """(workers, threads_per_worker) for n_tasks tries on this machine.
 
+    See plan_pool_with_tier, which also returns the resource tier of that choice.
+    """
+    workers, threads, _tier = plan_pool_with_tier(n_tasks, n_points)
+    return workers, threads
+
+
+def _tries(n):
+    return f"{n} RANSAC {'try' if n == 1 else 'tries'}"
+
+
+def plan_pool_with_tier(n_tasks, n_points=0):
+    """(workers, threads_per_worker, tier) for n_tasks tries on this machine.
+
     One worker per logical core, capped by _MAX_WORKERS, by free RAM, and by n_tasks; the
-    cores are split evenly between workers (OpenMP threads per worker). Single-threaded
+    cores are split evenly between workers (OpenMP threads per worker). n_points is the
+    number of points one try works on (source + target clouds): each worker's RAM estimate
+    grows with it, so a dense subject gets fewer workers instead of running the machine out
+    of memory (with a fixed 0.5 GB estimate, 10 workers on a 200k-point subject needed
+    ~11 GB while the engine still held the volumes and meshes). Single-threaded
     workers beat fewer multi-threaded ones here (4 cores, synthetic 5000-point clouds:
     40 tries took 64 s serial, 47 s as 2 workers x 2 threads, 35 s as 4 x 1), because
     much of a try (normal orientation, Python-side steps) is single-core anyway.
     AURORA_ALPACA_WORKERS overrides the count.
+
+    tier is {"level", "reason"} for the "Optimized" progress capsule, with the levels used
+    by DINO-Reg and Background Offset:
+      generous = as many tries at once as the cores and the cap allow (RAM is not the limit),
+      standard = free RAM lowers the count but still more than one at a time,
+      limited  = one try at a time, because of RAM or a single core.
+    Only speed differs between levels: every try runs the same code on the same inputs.
     """
     logical = os.cpu_count() or 1
+    # What the cores, the hard cap and the number of tries would allow if RAM were no limit.
+    wanted = max(1, min(_MAX_WORKERS, logical, n_tasks))
+    memory = None
     forced = os.environ.get("AURORA_ALPACA_WORKERS", "").strip()
     if forced:
         try:
             workers = max(1, int(forced))
         except ValueError:
             workers = 1
+        workers = max(1, min(workers, n_tasks))
+        level = _TIER_GENEROUS if workers > 1 or n_tasks <= 1 else _TIER_LIMITED
+        why = "forced by AURORA_ALPACA_WORKERS"
     else:
         workers = min(_MAX_WORKERS, logical)
         try:
             import psutil
             free_gb = psutil.virtual_memory().available / 1e9
-            workers = min(workers, max(1, int(free_gb / _WORKER_RAM_GB) - 1))
+            worker_gb = max(_WORKER_RAM_GB,
+                            _WORKER_BASE_RAM_GB + n_points * _WORKER_RAM_BYTES_PER_POINT / 1e9)
+            # Keep one worker's worth free for the engine itself (as before).
+            ram_fit = max(1, int(free_gb / worker_gb) - 1)
+            workers = min(workers, ram_fit)
+            memory = (f"~{worker_gb:.1f} GB per try for {n_points:,} points, "
+                      f"{ram_fit} fit in {free_gb:.1f} GB free RAM")
         except Exception:
-            pass
-    workers = max(1, min(workers, n_tasks))
+            memory = "free RAM could not be read"
+        workers = max(1, min(workers, n_tasks))
+        if workers >= wanted:
+            if wanted > 1:
+                level, why = _TIER_GENEROUS, f"{logical} logical CPUs, at most {_MAX_WORKERS} at once"
+            elif n_tasks <= 1:
+                level, why = _TIER_GENEROUS, "1 try to run"
+            else:
+                level, why = _TIER_LIMITED, "1 CPU core"
+        elif workers > 1:
+            level, why = _TIER_STANDARD, f"RAM-limited below {wanted}"
+        else:
+            level, why = _TIER_LIMITED, "RAM allows only one"
     threads = max(1, logical // workers)
-    return workers, threads
+    details = f"{why}; {memory}" if memory else why
+    tier = {"level": level, "reason": f"{_tries(workers)} at a time ({details})"}
+    return workers, threads, tier
+
+
+def _report_tier(tier, on_resource_tier):
+    """Print the tier to the engine log and pass it to the caller's progress callback. A
+    failing callback (e.g. the progress socket) must never stop the alignment."""
+    print(f"[ALPACA] resource tier {tier['level']}: {tier['reason']}", flush=True)
+    if on_resource_tier is None:
+        return
+    try:
+        on_resource_tier(dict(tier))
+    except Exception as e:
+        print(f"[ALPACA] could not report the resource tier ({type(e).__name__}: {e})", flush=True)
 
 
 def run_ransac_attempts(source_points, target_points, plans, max_iteration, confidence,
-                        on_result=None):
+                        on_result=None, on_resource_tier=None):
     """Run every try in plans and return their results in plan order.
 
     on_result(plan, result) is called in plan order as results become available (the
     caller prints each try's log there, so the log keeps its serial order).
+    on_resource_tier(tier) is called with {"level", "reason"} (plan_pool_with_tier) before
+    the tries start, and again with level "limited" if the pool fails and the remaining
+    tries fall back to one at a time; the engine forwards it to the "Optimized" capsule.
     """
     source_points = np.ascontiguousarray(source_points, dtype=np.float64)
     target_points = np.ascontiguousarray(target_points, dtype=np.float64)
     results = [None] * len(plans)
-    workers, threads = plan_pool(len(plans))
+    workers, threads, tier = plan_pool_with_tier(len(plans),
+                                                 len(source_points) + len(target_points))
+    _report_tier(tier, on_resource_tier)
 
     def _done(i, result):
         results[i] = result
@@ -392,11 +476,19 @@ def run_ransac_attempts(source_points, target_points, plans, max_iteration, conf
                     next_i += 1
             print(f"[ALPACA] {len(plans)} RANSAC tries finished in "
                   f"{time.perf_counter() - t0:.1f} s", flush=True)
-        except (BrokenProcessPool, OSError, RuntimeError) as e:
+        except (BrokenProcessPool, OSError, RuntimeError, MemoryError) as e:
             # Pool could not start or a worker died (e.g. out of memory): finish the
-            # remaining tries in the engine so the alignment still completes.
+            # remaining tries in the engine so the alignment still completes. A worker that
+            # runs out of memory without being killed (Windows/macOS: Open3D's bad_alloc
+            # arrives as MemoryError) used to fail the whole subject; one try at a time in
+            # the engine needs a single worker's memory, so it falls back the same way.
             print(f"[ALPACA] worker pool failed after {next_i}/{len(plans)} tries "
                   f"({type(e).__name__}: {e}); running the rest serially.", flush=True)
+            _report_tier({
+                "level": _TIER_LIMITED,
+                "reason": (f"1 RANSAC try at a time (the worker pool failed after "
+                           f"{next_i}/{len(plans)} tries: {type(e).__name__})"),
+            }, on_resource_tier)
 
     for i in range(next_i, len(plans)):
         _done(i, run_ransac_attempt(source_points, target_points, plans[i],

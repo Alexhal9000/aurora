@@ -94,6 +94,7 @@ from .registrationTools import RegistrationTools, generate_lossy_isometric_proje
 from .coordinateFrames import (
     is_extracted_subject_dir,
     is_preserved_mesh_metadata,
+    landmark_positions_to_export_frame,
     load_extracted_scan_metadata,
     list_extracted_scan_names,
     load_project_label_names,
@@ -159,6 +160,23 @@ from .meshBasedTools import (
     compute_mesh_to_reference_surface_distances,
     transferred_landmark_row,
 )
+# Landmark schemes (several landmark sets per project): every landmark file name is
+# built by these helpers; see the module docstring for the naming convention.
+from .landmarkSchemes import (
+    MAIN_SCHEME_ID,
+    LandmarkSchemeError,
+    all_scheme_ids,
+    distances_filename,
+    distances_suffix,
+    export_name_tag,
+    is_scheme_landmark_file,
+    landmarks_filename,
+    landmarks_metadata_key,
+    landmarks_suffix,
+    landmarks_to_distances_name,
+    resolve_request_scheme,
+    scheme_error_response,
+)
 from .rigidAlignment import (
     AlignToReferenceView,
     InvertAlignmentLandmarksView,
@@ -166,6 +184,9 @@ from .rigidAlignment import (
     ensure_old_thresholds,
     normalize_threshold_edit_stem,
     latest_non_elastic_edit_threshold_stem,
+    latest_edit_threshold_stem,
+    freeze_edit_thresholds,
+    set_current_edit_threshold,
     compute_and_save_landmark_distances,
     remove_old_threshold,
     rename_old_threshold_edit,
@@ -174,10 +195,13 @@ from .rigidAlignment import (
     upsert_old_threshold,
     voxel_size_for_edit_stem,
     first_aligned_edit_number,
+    resolve_edit_threshold,
 )
 from .resampleAnisotropicVoxels import DeformationBasedMRIInterpolator
 from . import isotropicResampling  # anisotropic voxels the registration-based path does not cover
 from .averagePooling import apply_extract_scaling, normalize_scaling_factor
+from . import parallelVolumeOps  # exact threaded blur/block mean for the extraction threshold
+from .parallelGzip import atomic_nib_save_parallel  # same voxels/header as nib.save, gzip on several cores
 from .maskOperations import *
 from .denoiseTools import *
 from .restoreTools import *
@@ -191,6 +215,15 @@ from .documentationViews import (
 )
 from .batch_flag_filter import load_flagged_subject_names, apply_flag_filter, normalize_flag_filter_value
 from .linkedScans import filter_out_linked_children, load_scan_metadata
+from .linkedScans import get_link_group, has_link_partners, is_linked_main  # linked elastic (apply_linked_elastic_to_children)
+# Link channels: which member of one link group pairs with which of another (linked atlas channels).
+from .linkedScans import LINK_CHANNEL_KEY, LINKED_EDIT_OPS_KEY, link_channel_of, store_link_channels
+from .linkedScans import is_linked_child  # mask propagation skips linked children (no own warps)
+# Linked edit sync check + provenance (replays, delete propagation); see linkedScans.py.
+from .linkedScans import (
+    linked_replay_view, linked_op_partners, resolve_edit_stem, forget_linked_edit_op, load_linked_edit_ops,
+    edit_number_and_kind, latest_edit_stem_any, list_edit_stems,
+)
 from .atlas_paths import (
     resolve_atlas_dir,
     atlas_sub_path,
@@ -200,7 +233,28 @@ from .atlas_paths import (
     is_reference_atlas_promoted,
     finalize_promoted_reference_atlas,
     read_selected_reference,
+    LINKED_ATLAS_CHANNELS_DIRNAME,
+    elastic_target_reason,
 )
+
+
+def drop_subjects_registered_elsewhere(directory, names, reference, log_prefix):
+    """
+    Split `names` into (kept, skipped) for tools that use the subjects' warps against
+    `reference`: a subject whose elastic targets another reference (elastic_to, see
+    atlas_paths.elastic_target_reason) is skipped with its reason. Subjects without an
+    elastic registration are kept, so each tool reports them as before.
+    """
+    kept, skipped = [], []
+    for name in names:
+        reason = elastic_target_reason(load_scan_metadata(directory, name), reference)
+        if reason:
+            skipped.append({'scan_name': name, 'reason': reason})
+        else:
+            kept.append(name)
+    if skipped:
+        print(f"[{log_prefix}] Skipped (elastic registered to another reference): {skipped}")
+    return kept, skipped
 from .elasticHeatmapMetrics import (
     FALLBACK_HEATMAP_METRIC,
     LOCAL_NCC_RADIUS_VOXELS,
@@ -843,8 +897,12 @@ class LinkScansView(APIView):
                 errors.append({'filename': filename, 'error': meta_err})
                 continue
             try:
-                if 'linked_to' in metadata_data:
-                    del metadata_data['linked_to']
+                # A link channel (linkedScans.LINK_CHANNEL_KEY) only means something inside
+                # its group: it leaves with the link, in the same write, so a stale key can
+                # never win over the one derived for a later group.
+                if 'linked_to' in metadata_data or LINK_CHANNEL_KEY in metadata_data:
+                    metadata_data.pop('linked_to', None)
+                    metadata_data.pop(LINK_CHANNEL_KEY, None)
                     self._write_metadata(metadata_path, metadata_data)
                 confirmed_links[filename] = None
                 if filename not in updated:
@@ -861,6 +919,11 @@ class LinkScansView(APIView):
                     errors.append({'filename': member, 'error': meta_err})
                     continue
                 try:
+                    # Moved here from another group (or relinked after an unlink that kept
+                    # it): its old link channel belongs to that group, so it is dropped and
+                    # store_link_channels below derives the one for this group.
+                    if metadata_data.get('linked_to') != main:
+                        metadata_data.pop(LINK_CHANNEL_KEY, None)
                     metadata_data['linked_to'] = main
                     self._write_metadata(metadata_path, metadata_data)
                     confirmed_links[member] = main
@@ -868,6 +931,15 @@ class LinkScansView(APIView):
                         updated.append(member)
                 except OSError as e:
                     errors.append({'filename': member, 'error': str(e)})
+            # Record each member's link channel (which scan of another group it pairs
+            # with, e.g. for the linked atlas channels; see linkedScans.store_link_channels).
+            # Only a convenience on top of the link: a failure is logged, never fails it.
+            try:
+                stored_channels = store_link_channels(directory, main)
+                if stored_channels:
+                    print(f"[LinkScans] Stored link_channel for {stored_channels}")
+            except Exception as e:
+                print(f"[LinkScans] Warning: could not store link channels for group {main}: {e}")
 
         if not updated and errors:
             return Response(
@@ -1762,7 +1834,14 @@ class GetGridView(APIView):
             try:
                 with open(metadata_json_path, 'r') as json_file:
                     metadata_data = json.load(json_file)
-                    threshold = metadata_data.get('threshold')
+                    # Same per-edit threshold the preview worker used for this edit
+                    # (gridPreviewWorker.create_preview_image).
+                    threshold = resolve_edit_threshold(
+                        metadata_data,
+                        os.path.dirname(latest_edit_file_path),
+                        scan_name,
+                        os.path.basename(latest_edit_file_path),
+                    )
             except (FileNotFoundError, json.JSONDecodeError):
                 print(f"Error reading metadata JSON for {scan_name}. Assuming outdated.")
                 return False
@@ -2132,6 +2211,94 @@ class getDataSizeDirectoryView(APIView):
 
 
 # ----------- PRE-PROCESSING -------------------
+
+# Most scans extraction processes at once. Each running scan mostly needs one core
+# (loading, the gzip save gets the cores left over) and holds its volume a few times
+# over; more mainly adds disk contention. Free RAM can lower it
+# (ExtractScansView._plan_extract_workers). AURORA_EXTRACT_WORKERS=N forces N.
+EXTRACT_MAX_WORKERS = 4
+
+# Registration-based interslice interpolation (ANTs SyN, all cores on its own) runs one
+# scan at a time even when scans are extracted side by side.
+_ANISOTROPIC_REGISTRATION_LOCK = threading.Lock()
+
+# Facts the extract preflight learnt about each scan while it read it anyway (voxel
+# count, bytes per voxel, channels, voxel sizes), so extraction can size its worker
+# pool without reading the scans a third time. Keyed by (directory, scan name,
+# subtype); used only for memory planning, never for data.
+_EXTRACT_PROBE_CACHE = {}
+_EXTRACT_PROBE_CACHE_LOCK = threading.Lock()
+
+
+def _extract_probe_key(directory, scan_name, scan_subtype):
+    return (os.path.abspath(str(directory)), str(scan_name), str(scan_subtype))
+
+
+def _remember_extract_probe(directory, scan_name, scan_subtype, image_data, voxel_sizes):
+    try:
+        arr = np.asarray(image_data)
+        channels = 1
+        if arr.ndim > 3:
+            channels = int(np.prod(sorted(arr.shape)[:arr.ndim - 3]))
+        info = {
+            'voxels': int(arr.size // max(1, channels)),
+            'itemsize': int(arr.dtype.itemsize),
+            'wide': bool(np.issubdtype(arr.dtype, np.floating) or arr.dtype.itemsize >= 4),
+            'channels': channels,
+            'voxel_sizes': [float(v) for v in voxel_sizes] if voxel_sizes is not None else None,
+        }
+    except Exception:
+        return
+    with _EXTRACT_PROBE_CACHE_LOCK:
+        _EXTRACT_PROBE_CACHE[_extract_probe_key(directory, scan_name, scan_subtype)] = info
+
+
+class _ExtractBatchProgress:
+    """Progress messages of an extraction whose scans may run on several threads at once
+    (same fields as before, plus resource_tier for the "Optimized" capsule)."""
+
+    def __init__(self, total, resource_tier=None):
+        self.total = total
+        self.resource_tier = resource_tier
+        self.started_count = 0
+        self.finished_count = 0
+        self._lock = threading.Lock()
+
+    def event(self, progress, scan_name, message, current):
+        event = {
+            'type': 'send_progress',
+            'progress': progress,
+            'scan_name': scan_name,
+            'total': self.total,
+            'custom_message': message,
+            'current': current,
+        }
+        if self.resource_tier:
+            event['resource_tier'] = {
+                'level': self.resource_tier.get('level'),
+                'reason': self.resource_tier.get('reason'),
+            }
+        return event
+
+    def send(self, progress, scan_name, message, current):
+        channel_layer = get_channel_layer()
+        if channel_layer is not None:
+            async_to_sync(channel_layer.group_send)(
+                'progress_group', self.event(progress, scan_name, message, current))
+
+    def started(self, scan_name):
+        with self._lock:
+            self.started_count += 1
+            current = self.started_count
+            progress = self.finished_count / self.total if self.total else 0
+        print("Extracting scan number " + str(current) + " of " + str(self.total) + " - "
+              + scan_name + "... " + str(progress))
+        self.send(progress, scan_name, 'Extracting ' + scan_name + '...', current)
+
+    def finished(self):
+        with self._lock:
+            self.finished_count += 1
+
 
 class ExtractScansView(APIView):
 
@@ -2848,17 +3015,56 @@ class ExtractScansView(APIView):
             })
         return summary
 
+    def _plan_preflight_workers(self, directory, volume_scans):
+        """Scans the preflight reads at once: like _plan_extract_workers, but a probe only
+        holds the loaded volume (twice for the stats' copies; float/32-bit ones a float64
+        sample more). AURORA_EXTRACT_WORKERS=N forces N."""
+        n_scans = len(volume_scans)
+        forced = os.environ.get("AURORA_EXTRACT_WORKERS", "").strip()
+        if forced:
+            try:
+                return max(1, min(int(forced), n_scans))
+            except ValueError:
+                return 1
+        wanted = max(1, min(EXTRACT_MAX_WORKERS, os.cpu_count() or 1, n_scans))
+        if wanted <= 1:
+            return 1
+        peak = 0
+        for scan in volume_scans:
+            facts = self._extract_scan_size_facts(directory, scan)
+            if not facts:
+                return 1
+            voxels, itemsize, wide, channels, _ = facts
+            peak = max(peak, voxels * itemsize * channels * 2 + (voxels * 8 if wide else 0))
+        try:
+            available = psutil.virtual_memory().available
+        except Exception:
+            return 1
+        if peak <= 0:
+            return 1
+        return max(1, min(wanted, int(available * 0.7 // peak)))
+
     def _collect_intensity_scan_stats(self, directory, volume_scans, on_scan=None):
         """Per-scan intensity stats for the extract preflight. on_scan(scan_name), if given,
-        is called before each scan is read (progress for the preflight dialog)."""
-        stats = []
-        for scan in volume_scans:
+        is called before each scan is read (progress for the preflight dialog).
+
+        Scans are read side by side when cores and free RAM allow it
+        (_plan_preflight_workers); the stats come back in the scans' order either way."""
+        on_scan_lock = threading.Lock()
+        named_scans = [scan for scan in volume_scans if scan.get('name')]
+        workers = self._plan_preflight_workers(directory, named_scans)
+        if workers > 1:
+            print(f"Extract preflight: reading {workers} scans at a time")
+        def _probe_one(scan):
+            stats = []
             scan_name = scan.get('name')
-            if not scan_name:
-                continue
             if on_scan is not None:
-                on_scan(scan_name)
+                with on_scan_lock:
+                    on_scan(scan_name)
             image_data, error, voxel_sizes = self._load_raw_volume_for_probe(directory, scan)
+            if not error and image_data is not None:
+                # Sizes for extraction's worker planning (_plan_extract_workers).
+                _remember_extract_probe(directory, scan_name, scan.get('subtype'), image_data, voxel_sizes)
             if error or image_data is None:
                 stats.append({
                     'name': scan_name,
@@ -2875,7 +3081,7 @@ class ExtractScansView(APIView):
                     'range_key': 0.0,
                     'error': error or 'load failed',
                 })
-                continue
+                return stats
             try:
                 scan_stats = self._compute_intensity_scan_stats(scan_name, image_data)
                 scan_stats.update(self._voxel_size_stats(voxel_sizes))
@@ -2898,7 +3104,14 @@ class ExtractScansView(APIView):
                 })
             finally:
                 image_data = None
-        return stats
+            return stats
+
+        if workers <= 1:
+            per_scan = [_probe_one(scan) for scan in named_scans]
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                per_scan = list(executor.map(_probe_one, named_scans))
+        return [entry for entries in per_scan for entry in entries]
 
     def _group_intensity_stats_by_value_family(self, intensity_stats):
         """
@@ -3309,7 +3522,13 @@ class ExtractScansView(APIView):
         
         # 8-bit data types - convert to uint8
         if original_dtype in [np.int8, np.uint8]:
-            if original_dtype == np.int8:
+            if original_dtype == np.int8 and image_data.dtype.isnative:
+                # int8 -> uint8 as v + 128, by flipping the two's-complement sign bit: the
+                # same values the float32 shift/clip/cast below gives (exact integers, the
+                # clip never binds), without its float32 copies.
+                image_data = np.asarray(image_data).view(np.uint8) ^ np.uint8(0x80)
+                print(f"Converted int8 to uint8")
+            elif original_dtype == np.int8:
                 # Convert int8 to uint8 by shifting the range
                 # int8 range: -128 to 127 → uint8 range: 0 to 255
                 image_data = image_data.astype(np.float32)
@@ -3324,7 +3543,14 @@ class ExtractScansView(APIView):
                 
         # 16-bit data types - convert to uint16
         elif original_dtype in [np.int16, np.uint16]:
-            if original_dtype == np.int16:
+            if original_dtype == np.int16 and image_data.dtype.isnative:
+                # int16 -> uint16 as v + 32768, by flipping the two's-complement sign bit:
+                # the same values the float32 shift/clip/cast below gives (float32 holds
+                # these integers exactly and the clip never binds), without its three
+                # float32 copies (12 bytes per voxel; 0.8 s -> 0.1 s on a C57 skull).
+                image_data = np.asarray(image_data).view(np.uint16) ^ np.uint16(0x8000)
+                print(f"Converted int16 to uint16")
+            elif original_dtype == np.int16:
                 # Convert int16 to uint16 by shifting the range
                 # int16 range: -32768 to 32767 → uint16 range: 0 to 65535
                 image_data = image_data.astype(np.float32)
@@ -3409,7 +3635,8 @@ class ExtractScansView(APIView):
             return int((data_min + data_max) / 2)
 
     def _compute_extraction_threshold(self, blurred_image_data, find_major_peaks):
-        hist, bin_edges = np.histogram(blurred_image_data.flatten(), bins=256)
+        # ravel(): a view of the (contiguous) array instead of flatten()'s copy; same histogram.
+        hist, bin_edges = np.histogram(blurred_image_data.ravel(), bins=256)
 
         print("Looking for peaks")
         peak_intensities = find_major_peaks(hist, bin_edges[:-1])
@@ -3418,9 +3645,12 @@ class ExtractScansView(APIView):
 
         data_min = float(np.min(blurred_image_data))
         data_max = float(np.max(blurred_image_data))
-        unique_count = len(np.unique(blurred_image_data))
+        # "At most two distinct values" was len(np.unique(...)) <= 2, a full sort. The same
+        # answer, exactly: no voxel lies strictly between the minimum and the maximum.
+        at_most_two_values = not np.any(
+            (blurred_image_data > data_min) & (blurred_image_data < data_max))
 
-        if unique_count <= 2 or (data_max - data_min) < 1e-6:
+        if at_most_two_values or (data_max - data_min) < 1e-6:
             if data_min == data_max:
                 threshold = int(data_min)
             else:
@@ -3439,6 +3669,159 @@ class ExtractScansView(APIView):
 
         print("Threshold: "+str(threshold))
         return threshold
+
+    # Uncompressed bytes per stored byte assumed for slice formats read from compressed
+    # files when no header gives the volume size (JPEG slices of SkyScan folders).
+    _COMPRESSED_SLICE_RATIO = 8
+
+    def _extract_scan_size_facts(self, directory, scan):
+        """(voxels, itemsize, wide, channels, voxel_sizes) of a scan for memory planning.
+
+        From the preflight's reading (_EXTRACT_PROBE_CACHE) when it has one; otherwise from
+        headers (NIfTI, AIM) or, last, from the bytes on disk (2 bytes per voxel assumed;
+        JPEG slices count _COMPRESSED_SLICE_RATIO times). None when nothing is known.
+        """
+        scan_name = scan.get('name')
+        scan_subtype = scan.get('subtype')
+        with _EXTRACT_PROBE_CACHE_LOCK:
+            cached = _EXTRACT_PROBE_CACHE.get(_extract_probe_key(directory, scan_name, scan_subtype))
+        if cached:
+            return (cached['voxels'], cached['itemsize'], cached['wide'], cached['channels'],
+                    cached['voxel_sizes'])
+        try:
+            if scan_subtype in ("NIfTI (.nii.gz)", "NIfTI (.nii)"):
+                ext = '.nii.gz' if scan_subtype == "NIfTI (.nii.gz)" else '.nii'
+                header = nib.load(os.path.join(directory, f"{scan_name}{ext}")).header
+                shape = [int(n) for n in header.get_data_shape()]
+                dtype = header.get_data_dtype()
+                voxels = int(np.prod(shape[:3]))
+                channels = int(np.prod(shape[3:])) if len(shape) > 3 else 1
+                zooms = [float(z) for z in header.get_zooms()[:3]]
+                return (voxels, int(dtype.itemsize),
+                        bool(np.issubdtype(dtype, np.floating) or dtype.itemsize >= 4),
+                        channels, zooms)
+            if scan_subtype == "SCANCO vivaCT":
+                aim_file = os.path.join(directory, f"{scan_name}.aim")
+                if not os.path.exists(aim_file):
+                    aim_file = os.path.join(directory, f"{scan_name}.AIM")
+                header = aim2numpy.get_header_info(aim_file)
+                voxels = int(np.prod([int(n) for n in header['dimensions']]))
+                itemsize = 1 if 'char' in str(header.get('aim_type', '')).lower() else 2
+                return voxels, itemsize, False, 1, [float(v) for v in header['element_size']]
+        except Exception:
+            pass
+        # Bytes on disk: a file, or every file in the scan's folder.
+        total = 0
+        compressed = 0
+        candidates = [os.path.join(directory, scan_name)] + glob.glob(
+            os.path.join(glob.escape(directory), glob.escape(scan_name) + '.*'))
+        for candidate in candidates:
+            if os.path.isfile(candidate):
+                total += os.path.getsize(candidate)
+            elif os.path.isdir(candidate):
+                for root, _, files in os.walk(candidate):
+                    for name in files:
+                        try:
+                            size = os.path.getsize(os.path.join(root, name))
+                        except OSError:
+                            continue
+                        total += size
+                        if name.lower().endswith(('.jpg', '.jpeg')):
+                            compressed += size
+        if total <= 0:
+            return None
+        stored = (total - compressed) + compressed * self._COMPRESSED_SLICE_RATIO
+        if any(c.lower().endswith('.gz') for c in candidates):
+            stored = total * 3  # gzip-compressed volume whose header could not be read
+        return int(stored // 2), 2, False, 1, None
+
+    def _extract_scan_peak_bytes(self, directory, scan, anisotropy_target='finest'):
+        """Rough peak memory of extracting one scan (bytes), or 0 when unknown.
+
+        The loaded volume (all channels) + its standardisation (float/32-bit sources go
+        through float64: ~24 bytes per voxel; 8/16-bit ones one copy) + the output stage
+        on the isotropic grid (~8 bytes per output voxel: uint16 volume, the threshold
+        blur, the lossy preview's float copies). The isotropic grid has more voxels than
+        the source when an anisotropic scan is resampled to its finest spacing; the
+        registration-based path adds ANTs' float32 images (~16 bytes per output voxel).
+        Meshes: the voxelized grid is at most MESH_MAX_VOXEL_CUBE^3.
+        """
+        if self._is_mesh_subtype(scan.get('subtype')):
+            return int(self.MESH_MAX_VOXEL_CUBE ** 3 * 4)
+        facts = self._extract_scan_size_facts(directory, scan)
+        if not facts:
+            return 0
+        voxels, itemsize, wide, channels, voxel_sizes = facts
+        out_voxels = voxels
+        registration = False
+        try:
+            sizes = [float(v) for v in voxel_sizes]
+            path = isotropicResampling.classify_voxel_sizes(sizes)
+            if path != 'isotropic':
+                spacing = min(sizes) if path == 'registration' else isotropicResampling.target_spacing(
+                    sizes, anisotropy_target)
+                out_voxels = int(voxels * float(np.prod(sizes)) / (spacing ** 3))
+                registration = path == 'registration'
+        except (TypeError, ValueError):
+            pass
+        load_bytes = voxels * itemsize * channels + voxels * (24 if wide else 2)
+        output_bytes = out_voxels * (8 + (16 if registration else 0))
+        return int(load_bytes + output_bytes)
+
+    def _plan_extract_workers(self, directory, scans, anisotropy_target='finest'):
+        """How many scans to extract at once on this machine, and its resource tier.
+
+        One per logical core, capped by EXTRACT_MAX_WORKERS, by the number of scans and
+        by free RAM: the largest scan's peak (_extract_scan_peak_bytes) sets how many fit
+        in 70% of the available memory. AURORA_EXTRACT_WORKERS=N forces N (1 = one scan
+        at a time, as before).
+
+        Returns ``(workers, tier)``; tier ``{level, reason}`` uses the DINO-Reg levels for
+        the "Optimized" progress capsule: generous = RAM allows every scan the cores and
+        the cap allow, standard = RAM lowers it but still more than one at a time,
+        limited = one at a time because of RAM (or unknown sizes) or a single core. The
+        extracted files are the same at every level.
+        """
+        gb = float(1024 ** 3)
+        n_scans = len(scans)
+        forced = os.environ.get("AURORA_EXTRACT_WORKERS", "").strip()
+        if forced:
+            try:
+                workers = max(1, min(int(forced), n_scans))
+            except ValueError:
+                workers = 1
+            level = 'generous' if workers > 1 or n_scans <= 1 else 'limited'
+            return workers, {
+                'level': level,
+                'reason': f"{workers} scan(s) at a time (forced by AURORA_EXTRACT_WORKERS)",
+            }
+        cores = os.cpu_count() or 1
+        wanted = max(1, min(EXTRACT_MAX_WORKERS, cores, n_scans))
+        peaks = [self._extract_scan_peak_bytes(directory, scan, anisotropy_target) for scan in scans]
+        try:
+            available = psutil.virtual_memory().available
+        except Exception:
+            available = None
+        if wanted == 1:
+            level, why = ('limited', "1 CPU core") if cores == 1 else ('generous', "1 scan to extract")
+            return 1, {'level': level, 'reason': f"1 scan at a time ({why})"}
+        if available is None or not peaks or min(peaks) <= 0:
+            return 1, {'level': 'limited', 'reason': "one scan at a time (free RAM or scan size unknown)"}
+        peak = max(peaks)
+        fit = int(available * 0.7 // peak)
+        workers = max(1, min(wanted, fit))
+        memory = (f"~{peak / gb:.1f} GB for the largest scan, {fit} fit in 70% of "
+                  f"{available / gb:.1f} GB free RAM")
+        if workers >= wanted:
+            level, why = 'generous', f"{cores} cores, at most {EXTRACT_MAX_WORKERS} at once"
+        elif workers > 1:
+            level, why = 'standard', f"RAM-limited below {wanted}"
+        else:
+            level, why = 'limited', "RAM allows only one"
+        return workers, {
+            'level': level,
+            'reason': f"{workers} scan(s) at a time ({why}; {memory})",
+        }
 
     def _is_fully_extracted(self, extracted_dir, scan_name):
         """Return True only when extracted metadata is complete enough to use."""
@@ -3544,11 +3927,13 @@ class ExtractScansView(APIView):
         if path == 'registration':
             print(f"🔄 Thick-slice voxels {sizes}: registration-based interslice interpolation...")
             try:
-                interpolator = DeformationBasedMRIInterpolator(
-                    registration_type='SyNOnly',  # Use SyNOnly for better performance
-                    verbose=verbose
-                )
-                resampled_data = interpolator.interpolate_anisotropic_to_isotropic(image_data, sizes)
+                # One ANTs interpolation at a time when scans are extracted side by side.
+                with _ANISOTROPIC_REGISTRATION_LOCK:
+                    interpolator = DeformationBasedMRIInterpolator(
+                        registration_type='SyNOnly',  # Use SyNOnly for better performance
+                        verbose=verbose
+                    )
+                    resampled_data = interpolator.interpolate_anisotropic_to_isotropic(image_data, sizes)
                 # The target voxel size is the minimum of the original voxel sizes
                 isotropic_voxel_size = min(sizes)
                 print(f"✅ Resampling completed. New shape: {resampled_data.shape}")
@@ -3776,48 +4161,33 @@ class ExtractScansView(APIView):
                     )
                 return Response({'message': 'No new scans to extract'})
 
+            # Scans are independent, so several are extracted at once when the machine has the
+            # cores and free RAM for them (_plan_extract_workers); every scan's files are the
+            # same as in a serial run. AURORA_EXTRACT_WORKERS=1 restores one at a time.
+            workers, resource_tier = self._plan_extract_workers(directory, scans, anisotropy_target)
+            # Every scan's gzip may use all cores: the scans running beside it are mostly in
+            # other steps at that moment (measured: 3 scans 22.7 s vs 28.7 s with an equal split).
+            gzip_threads = os.cpu_count() or 1
+            print(f"Extracting scans: {resource_tier['reason']} [{resource_tier['level']}]")
+            batch_progress = _ExtractBatchProgress(total_scans, resource_tier)
+
             # Send progress update via WebSocket
             progress = 0
             print("Extracting scans... "+str(progress))
-            channel_layer = get_channel_layer()
-            if channel_layer is not None:
-                async_to_sync(channel_layer.group_send)(
-                    'progress_group',
-                    {
-                        'type': 'send_progress',
-                        'progress': progress,
-                        'scan_name': scans[0]['name'],
-                        'total': total_scans,
-                        'custom_message': 'Extracting scans...',
-                        'current': 0,
-                    }
-                )
+            batch_progress.send(progress, scans[0]['name'], 'Extracting scans...', 0)
 
-            
-
-            # Import caveats the person should read (e.g. lossy JPEG SkyScan slices); they are
-            # also kept in each scan's scanner_metadata. Returned with the success message.
-            extraction_warnings = []
-            for idx, scan in enumerate(scans):
+            # One scan, start to finish (was the body of a for loop over the scans; a scan that
+            # was skipped with `continue` now returns). Returns the scan's import caveats as
+            # (scan, text) pairs. Runs on worker threads when scans are extracted side by side.
+            def _extract_one_scan(scan):
+                # Import caveats the person should read (e.g. lossy JPEG SkyScan slices); they are
+                # also kept in each scan's scanner_metadata. Returned with the success message.
+                extraction_warnings = []
                 scan_name = scan['name']
                 scan_subtype = scan['subtype']   
 
                 # Send progress update via WebSocket
-                progress = idx / total_scans
-                print("Extracting scan number "+str(idx+1)+" of "+str(total_scans)+" - "+scan_name+"... "+str(progress))
-                channel_layer = get_channel_layer()
-                if channel_layer is not None:
-                    async_to_sync(channel_layer.group_send)(
-                        'progress_group',
-                        {
-                            'type': 'send_progress',
-                            'progress': progress,
-                            'scan_name': scan_name,
-                            'total': total_scans,
-                            'custom_message': 'Extracting '+scan_name+'...',
-                            'current': idx+1,
-                        }
-                    )
+                batch_progress.started(scan_name)
 
                 scan_out_folder = os.path.join(extracted_dir, scan_name)
                 if not os.path.exists(scan_out_folder):
@@ -3911,7 +4281,7 @@ class ExtractScansView(APIView):
                             scan_folder = scan_folder_tif
                         else:
                             print(f"Warning: Neither {scan_name}.tiff nor {scan_name}.tif found, skipping...")
-                            continue
+                            return extraction_warnings
                         
                         image_data, voxel_size, scanner_metadata = self.load_multi_page_tiff(scan_folder)
                     
@@ -3938,7 +4308,7 @@ class ExtractScansView(APIView):
                             # Extract scanner metadata from NIfTI header
                             scanner_metadata = self._extract_nifti_metadata(nii_img)
                         else:
-                            continue
+                            return extraction_warnings
                         
                     elif scan_subtype == "NIfTI (.nii)":
                         nii_file = os.path.join(directory, f"{scan_name}.nii")
@@ -3957,7 +4327,7 @@ class ExtractScansView(APIView):
                             # Extract scanner metadata from NIfTI header
                             scanner_metadata = self._extract_nifti_metadata(nii_img)
                         else:
-                            continue
+                            return extraction_warnings
 
                     elif scan_subtype == "MINC":
                         # Probe both lowercase and uppercase extensions
@@ -3967,9 +4337,9 @@ class ExtractScansView(APIView):
                         if os.path.exists(mnc_file):
                             image_data, voxel_sizes, scanner_metadata = self.load_minc_image(mnc_file)
                             if image_data is None:
-                                continue
+                                return extraction_warnings
                         else:
-                            continue
+                            return extraction_warnings
 
                     elif scan_subtype == nd2Import.SUBTYPE:
                         # Nikon ND2: first time point / XY position, (z, y, x[, channels]) with
@@ -3979,7 +4349,7 @@ class ExtractScansView(APIView):
                         nd2_file = self._nd2_source_path(directory, scan_name)
                         if not nd2_file:
                             print(f"Warning: {scan_name}.nd2 not found, skipping...")
-                            continue
+                            return extraction_warnings
                         try:
                             image_data, voxel_sizes, scanner_metadata = nd2Import.load_nd2(nd2_file)
                         except nd2Import.ND2ImportError as exc:
@@ -3990,12 +4360,12 @@ class ExtractScansView(APIView):
                     elif self._is_mesh_subtype(scan_subtype):
                         if scan_name in skipped_mesh_subjects:
                             print(f"Skipping mesh {scan_name} by user request")
-                            continue
+                            return extraction_warnings
 
                         mesh_path = self._mesh_source_path(directory, scan_name, scan_subtype)
                         if not mesh_path:
                             print(f"Warning: mesh file for {scan_name} not found, skipping...")
-                            continue
+                            return extraction_warnings
 
                         scale_factor = self._mesh_scale_factor_for_scan(scan_name, mesh_options)
                         group_label = (mesh_options.get('subject_scale_groups') or {}).get(scan_name)
@@ -4113,10 +4483,10 @@ class ExtractScansView(APIView):
                                     save_uv_sidecar(ply_file, extracted_face_uvs)
                             atomic_write_json(json_file, json_metadata, indent=4)
                             print(scan_name+" mesh saved")
-                            continue
+                            return extraction_warnings
 
                     else:
-                        continue
+                        return extraction_warnings
 
                     # Channels -> subject(s) (channelCombination): a 3D scan passes through once; a
                     # multichannel one is picked/combined as chosen in Extraction Options (channel 1
@@ -4197,7 +4567,8 @@ class ExtractScansView(APIView):
                         # Save as NIfTI using the final voxel size
                         if image_data is not None:
                             nifti_file = os.path.join(scan_out_folder, scan_name)
-                            self.save_as_nifti(image_data, final_voxel_size, nifti_file)
+                            self.save_as_nifti(image_data, final_voxel_size, nifti_file,
+                                               gzip_threads=gzip_threads)
                             self.save_as_lossy_nifti(image_data, final_voxel_size, nifti_file)                    
                             
                         print(scan_name+" saved")
@@ -4238,10 +4609,21 @@ class ExtractScansView(APIView):
                         else:
                             # Calculate histogram on a downsampled version if image is very large
                             if image_data.size > 100000000:  # Arbitrary threshold, adjust as needed
-                                image_data = gaussian_filter(image_data, sigma=2.0)
-                                blurred_image_data = block_reduce(image_data, block_size=(4, 4, 4), func=np.mean)
+                                # Gaussian blur (sigma 2), edge-padded to a multiple of 4, then 4x4x4
+                                # block mean. Edge padding matters (as averagePooling.py does it):
+                                # block_reduce pads with 0 by default, so trailing blocks were
+                                # averaged with zeros. Those fake values (1/4, 1/2 of air) formed
+                                # extra histogram peaks and stretched the 256 bins until the
+                                # soft-tissue peak merged into air (Bmp6 V3384M: Li landed at 32147
+                                # between air and tissue instead of ~33200 for bone).
+                                # Was: gaussian_filter -> np.pad(edge) -> block_reduce(np.mean).
+                                # parallelVolumeOps.gaussian_block_mean returns the same array in
+                                # threaded slabs, without the full-size blurred and padded copies
+                                # (tests: pipeline/tests/test_parallel_gaussian.py).
+                                blurred_image_data = parallelVolumeOps.gaussian_block_mean(image_data, 2.0, 4)
                             else:
-                                blurred_image_data = gaussian_filter(image_data, sigma=2.0)
+                                # Same array as gaussian_filter(image_data, sigma=2.0), threaded.
+                                blurred_image_data = parallelVolumeOps.gaussian_filter(image_data, 2.0)
 
                             # Free image data as we no longer need it
                             image_data = None
@@ -4283,6 +4665,33 @@ class ExtractScansView(APIView):
                                     print(f"Segmentation processed for {scan_name}: {os.path.basename(seg_path)}")
                         except Exception as e:
                             print(f"Warning: Could not process segmentation for {scan_name}: {e}")
+                return extraction_warnings
+
+            def _run_one(scan):
+                try:
+                    return _extract_one_scan(scan)
+                finally:
+                    batch_progress.finished()
+
+            if workers <= 1:
+                # One at a time, as before: an error stops the extraction at that scan.
+                per_scan_warnings = [_run_one(scan) for scan in scans]
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                    futures = [executor.submit(_run_one, scan) for scan in scans]
+                    # A failed scan (rolled back by its transaction) stops the scans that have
+                    # not started yet; the ones running finish and stay extracted.
+                    concurrent.futures.wait(futures, return_when=concurrent.futures.FIRST_EXCEPTION)
+                    if any(f.done() and not f.cancelled() and f.exception() is not None for f in futures):
+                        for future in futures:
+                            future.cancel()
+                # The first failed scan in the list reports, as in a serial run.
+                for future in futures:
+                    if not future.cancelled() and future.exception() is not None:
+                        raise future.exception()
+                per_scan_warnings = [f.result() for f in futures if not f.cancelled()]
+            # Warnings in scan order, as in a serial run.
+            extraction_warnings = [warning for warnings in per_scan_warnings for warning in warnings]
 
             # Send progress update via WebSocket
             progress = 1
@@ -4476,7 +4885,7 @@ class ExtractScansView(APIView):
     # an atomic_* helper, so a crash never leaves a half-written file. Subject data written
     # here is covered by the transaction that the calling view or batch loop opens. Adding a
     # new derivative file? Use an atomic_* helper and keep it inside that transaction.
-    def save_as_nifti(self, image_data, voxel_size, nifti_file):
+    def save_as_nifti(self, image_data, voxel_size, nifti_file, gzip_threads=None):
         """
         Saves image data as a NIfTI file.
 
@@ -4484,6 +4893,11 @@ class ExtractScansView(APIView):
             image_data (numpy array): The image data to save.
             voxel_size (float): The size of the voxels in the image.
             nifti_file (str): The file path to save the NIfTI file.
+            gzip_threads: cores for the compression (None = all; extraction passes each
+                scan's share when scans run side by side).
+
+        The .nii.gz is compressed on several cores (parallelGzip): same header and voxel
+        bytes as nibabel.save, only the gzip blocks differ.
         """
 
         affine = np.diag([voxel_size, voxel_size, voxel_size, 1])
@@ -4495,7 +4909,7 @@ class ExtractScansView(APIView):
             )
             image_data = self._reduce_extra_dims_to_3d(image_data)
         nifti_img = nib.Nifti1Image(image_data, affine)
-        atomic_nib_save(nifti_img, f"{nifti_file}.nii.gz")
+        atomic_nib_save_parallel(nifti_img, f"{nifti_file}.nii.gz", threads=gzip_threads)
 
 
     # CRASH-SAFE PROTOCOL (see pipeline/crashSafety.py): every file this writes goes through
@@ -5395,6 +5809,69 @@ class ExtractScansPreflightView(APIView):
         })
 
 
+def compose_displacement_fields_exact(transform_paths):
+    """
+    One displacement field equal to applying ``transform_paths`` in sequence
+    (ants.apply_transforms order: a reference point goes through the first field, then the
+    next, ...). For a double pass [W2, W1]: u(x) = u2(x) + u1(x + u2(x)).
+
+    Evaluated by ITK (ants.apply_transforms with ``compose``): the composite transform is
+    sampled on the grid of the first field (the newest pass, as the previous merge did),
+    in physical space with linear interpolation of the later fields, so image direction,
+    spacing and origin are handled exactly. Returns (array shaped like the input fields,
+    (X, Y, Z, 1, 3) float32, and the path of the composed field in a tracked temp folder).
+    """
+    from . import antsWorker
+
+    paths = [str(p) for p in transform_paths]
+    reference = ants.split_channels(ants.image_read(paths[0]))[0]
+    # pid-tagged (antsWorker._RUN_DIR_PREFIX) so sweep_stale_temp leaves it alone while in use.
+    tmp_dir = tempfile.mkdtemp(prefix=antsWorker._RUN_DIR_PREFIX + "compose-")
+    antsWorker.track_temp_output(tmp_dir)
+    composed_path = ants.apply_transforms(fixed=reference, moving=reference, transformlist=paths,
+                                          compose=os.path.join(tmp_dir, "composed_"))
+    img = nib.load(composed_path)
+    field = nifti_voxels(img, img.get_data_dtype()).astype(np.float32)
+    if field.ndim == 4:  # (X, Y, Z, 3) -> (X, Y, Z, 1, 3), the layout of the input fields
+        field = field[:, :, :, np.newaxis, :]
+    return field, composed_path
+
+
+def elastic_surface_distance_portion(moving_volume, fixed_volume, threshold_moving, threshold_fixed,
+                                     spacing_mm, error_threshold_mm):
+    """
+    Share of the moving outer-shell vertices farther than ``error_threshold_mm`` from the
+    fixed outer shell (the subject JSON stores ``elastic_surface_distance = 1 - this``).
+
+    Surfaces: marching cubes of each volume (Gaussian sigma 0.3) at its own threshold with
+    ``spacing_mm``, reduced to the outer shell (ALPACA.get_outer_mesh); distances with
+    ALPACA.calculate_landmark_distances. Lifted unchanged from ElasticRegistrationView
+    (2026-11-27) so the elastic auto-benchmark reports the same metric; the view calls it
+    with spacing = error / 6 = the subject's voxel size. Returns 0 on failure, as before.
+    """
+    try:
+        moving_gaussian = gaussian_filter(moving_volume, sigma=0.3)
+        fixed_gaussian = gaussian_filter(fixed_volume, sigma=0.3)
+        spacing = (float(spacing_mm),) * 3 if np.isscalar(spacing_mm) else tuple(float(s) for s in spacing_mm)
+        vertices_moving, faces_moving, _, _ = measure.marching_cubes(moving_gaussian, level=threshold_moving, spacing=spacing)
+        vertices_fixed, faces_fixed, _, _ = measure.marching_cubes(fixed_gaussian, level=threshold_fixed, spacing=spacing)
+        # Optionally invert normals for consistency (as in other parts of code)
+        faces_moving = faces_moving[:, ::-1]
+        faces_fixed = faces_fixed[:, ::-1]
+        # Extract outer shells of the moving and fixed images using the alpaca outer mesh method
+        outer_vertices_moving, outer_faces_moving = alpaca.get_outer_mesh(vertices_moving, faces_moving)
+        outer_vertices_fixed, outer_faces_fixed = alpaca.get_outer_mesh(vertices_fixed, faces_fixed)
+        # Calculate distances from moving shell to fixed shell
+        distances = alpaca.calculate_landmark_distances(outer_vertices_moving, outer_vertices_fixed, outer_faces_fixed)
+        portion = float(np.sum(distances > error_threshold_mm) / len(distances))
+        del vertices_moving, faces_moving, vertices_fixed, faces_fixed, outer_vertices_moving, outer_faces_moving
+        del outer_vertices_fixed, outer_faces_fixed, distances, moving_gaussian, fixed_gaussian
+        gc.collect()
+    except Exception:  # noqa: BLE001 - same as the original: a failure counts as 0
+        portion = 0
+    return portion
+
+
 def compute_union_mask_ncc(fixed_volume, moving_volume, reference_threshold, moving_threshold):
     """
     Zero-mean NCC of intensities inside the OR of the two threshold masks.
@@ -5415,6 +5892,20 @@ def compute_union_mask_ncc(fixed_volume, moving_volume, reference_threshold, mov
     if denom <= 0:
         return 0.0
     return float(np.dot(fixed_centered, moving_centered) / denom)
+
+
+def _project_dir_from_scan_json(json_path):
+    """Project folder of `<project>/extracted/<scan>/<scan>.json` or `<project>/atlas/atlas.json`.
+
+    Returns None for any other layout (the caller then uses the main landmark scheme).
+    """
+    scan_dir = os.path.dirname(os.path.abspath(json_path))
+    parent = os.path.dirname(scan_dir)
+    if os.path.basename(parent) == "extracted":
+        return os.path.dirname(parent)
+    if os.path.basename(scan_dir) == "atlas":
+        return parent
+    return None
 
 
 class ExtractJsonView(APIView):
@@ -5518,6 +6009,26 @@ class ExtractJsonView(APIView):
                     except Exception as legacy_error:
                         print(f"Could not derive legacy 6-voxel landmark metadata for {json_path}: {legacy_error}")
 
+            # Landmark schemes: present the requested (or project-active) scheme to the UI.
+            # `landmark_files` above only lists main-scheme names (custom files end in
+            # `_<id>.json`); for a custom scheme list that scheme's files instead and show
+            # its summary under the usual 'landmarks' key, so every badge/count in the UI
+            # reflects the active scheme. Nothing here is written back to disk.
+            scheme_id = MAIN_SCHEME_ID
+            project_dir = _project_dir_from_scan_json(json_path)
+            if project_dir:
+                try:
+                    scheme_id = resolve_request_scheme(request, project_dir)
+                except LandmarkSchemeError as exc:
+                    return scheme_error_response(exc)
+            if scheme_id != MAIN_SCHEME_ID:
+                json_data['landmark_files'] = sorted(
+                    f for f in os.listdir(edits_dir)
+                    if f.startswith(scan_name) and is_scheme_landmark_file(f, scheme_id)
+                )
+                json_data['landmarks'] = json_data.get(landmarks_metadata_key(scheme_id))
+            json_data['landmark_scheme'] = scheme_id
+
             # Check if the latest edit has guidepoints
             json_data['has_guidepoints'] = False
             latest_edit = 0
@@ -5555,6 +6066,25 @@ def extract_voxel_data(file_path):
     print(f"[extract_voxel_data] {os.path.basename(file_path)}: shape {voxel_data.shape}")
     return voxel_data.tolist()
 
+# 2D slice views (previewScan): when a subject's lossy display volume is smaller than
+# this many voxels (256^3), the 8-bit volume is served at full resolution instead
+# (DisplayNiftiView auto_full_res, built by _serve_full_resolution_compressed). Such scans
+# are small enough that full resolution stays fast, and they look much sharper. The
+# frontend detects the served grid from the NIfTI header (pixel size) and uses a
+# resolution factor of 1 for every 2D mapping; masks, the elastic compare reference
+# and the NCC overlay are requested on the same grid.
+DISPLAY_FULL_RES_MAX_LOSSY_VOXELS = 256 ** 3
+
+
+def lossy_display_voxel_count(file_path):
+    """Voxel count of a NIfTI from its header only (no data read), or None."""
+    try:
+        shape = nib.load(file_path).header.get_data_shape()[:3]
+        return int(np.prod([int(n) for n in shape]))
+    except Exception:  # noqa: BLE001
+        return None
+
+
 class DisplayNiftiView(APIView):
     def post(self, request, *args, **kwargs):
         directory = request.data.get('directory')
@@ -5566,6 +6096,7 @@ class DisplayNiftiView(APIView):
             name = filename.replace(".nii.gz", "").replace("_lossy", "")
         edit = request.data.get('edit')
         request_full_res = request.data.get('request_full_res', False)
+        auto_full_res = bool(request.data.get('auto_full_res', False))
         
         print(edit)
 
@@ -5590,6 +6121,20 @@ class DisplayNiftiView(APIView):
             file_path = os.path.join(resolve_atlas_dir(directory), filename)
         else:
             file_path = os.path.join(directory, "extracted", name, filename)
+
+        # 2D slice views: small scans get the full-res 8-bit volume (see
+        # DISPLAY_FULL_RES_MAX_LOSSY_VOXELS). Falls back to the lossy file when the
+        # full-res file is missing or cannot be served.
+        if auto_full_res and "_lossy" in os.path.basename(filename) and os.path.isfile(file_path):
+            n_lossy = lossy_display_voxel_count(file_path)
+            if n_lossy is not None and n_lossy < DISPLAY_FULL_RES_MAX_LOSSY_VOXELS:
+                full_response = self._serve_full_resolution_compressed(directory, name, filename)
+                if getattr(full_response, 'status_code', 500) < 400:
+                    print(f"display-nifti: serving full resolution for {filename} (lossy {n_lossy} voxels < 256^3)")
+                    # Tells the 2D view which grid it got (factor 1 instead of the lossy one).
+                    full_response['X-Aurora-Display-Resolution'] = 'full'
+                    full_response['Access-Control-Expose-Headers'] = 'X-Aurora-Display-Resolution'
+                    return full_response
         print(file_path)
         print(os.path.isfile(file_path))
 
@@ -5761,6 +6306,22 @@ class ElasticSliceNccHeatmapView(APIView):
                 {"error": f"Failed to compute dense local NCC: {exc}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+
+        # 2D view showing the full-res 8-bit volume (DisplayNiftiView auto_full_res):
+        # expand the lossy-grid NCC to that grid. Each lossy texel covers an rf^3 block of
+        # full-res voxels (mean-pool lossy files, edge-padded on the high side), so the
+        # block value is repeated and the padding cropped. Display only.
+        target_shape = request.data.get('full_resolution_shape')
+        if isinstance(target_shape, (list, tuple)) and len(target_shape) == 3:
+            target_shape = tuple(int(n) for n in target_shape)
+            rf = max(1, int(round(target_shape[0] / max(1, dissimilarity.shape[0]))))
+            expanded = dissimilarity
+            for axis in range(3):
+                expanded = np.repeat(expanded, rf, axis=axis)
+            expanded = expanded[: target_shape[0], : target_shape[1], : target_shape[2]]
+            if expanded.shape == target_shape:
+                dissimilarity = expanded
+                moving = np.empty(target_shape, dtype=np.uint8)  # dims reported below
 
         # Match nifti-reader-js / display buffer layout: x varies fastest.
         flat = np.asfortranarray(dissimilarity).ravel(order="F")
@@ -6585,12 +7146,18 @@ class MarchingCubesView(APIView):
         # Swap x and z axes to match the BabylonJS coordinate system
         volume = np.swapaxes(volume, 0, 2)
 
+        # "fromfile" = the threshold of the edit being loaded (per-edit thresholds,
+        # rigidAlignment.resolve_edit_threshold), not always the global value.
+        edit_threshold = resolve_edit_threshold(
+            json_metadata, os.path.dirname(json_path), filename, edit
+        )
+
         # Get the threshold value from the request; if not provided, default to 64
         threshold = request.data.get('threshold')
         if full_resolution:
             resolution_factor = 1
             if threshold == "fromfile":
-                threshold = json_metadata['threshold']
+                threshold = edit_threshold
             else:
                 threshold = request.data.get('threshold')
             threshold = float(threshold)
@@ -6618,7 +7185,7 @@ class MarchingCubesView(APIView):
             scale_factor = lossy_params.get('scale_factor', 1.0)
             zero_point_shift = lossy_params.get('zero_point_shift', 0.0)
             resolution_factor = lossy_params.get('resolution_factor', 1)
-            threshold = (json_metadata['threshold'] - zero_point_shift) / scale_factor
+            threshold = (float(edit_threshold) - zero_point_shift) / scale_factor
         else:
             # Get lossy parameters
             lossy_params = json_metadata.get('lossy_compression', [])
@@ -6675,6 +7242,18 @@ class MarchingCubesView(APIView):
         )
         spacing_per_voxel = edit_voxel_size * resolution_factor
         foreground_mask_for_center = None
+        # Lossy volumes are mean-pooled rf×rf×rf blocks (RegistrationTools.save_as_lossy_nifti):
+        # lossy sample i is centred on full-res voxel i*rf + (rf-1)/2, not i*rf. Marching cubes
+        # with spacing vs*rf puts it at i*rf*vs, so lossy meshes sat (rf-1)/2 full-res voxels
+        # (0.5 voxel for rf=2) toward the origin on every axis: landmarks placed on full-res
+        # surfaces looked buried on faces pointing toward the origin and floating on the
+        # opposite ones (e17_ctr1, 2026-11-24). Shift lossy mesh vertices by that amount so
+        # the lossy and full-res meshes share one mm frame. Older stride-sampled lossy files
+        # (no "downsampling" key, sample i = full-res voxel i*rf) need no shift.
+        lossy_mesh_offset_mm = 0.0
+        if (not full_resolution and isinstance(lossy_params, dict)
+                and lossy_params.get('downsampling') == 'mean_pool'):
+            lossy_mesh_offset_mm = (float(resolution_factor) - 1.0) / 2.0 * float(edit_voxel_size)
 
         # Multi-label "All" mode: extract every non-zero label as its own mesh, all
         # normalized with one shared center/scale so their relative positions are
@@ -6771,6 +7350,9 @@ class MarchingCubesView(APIView):
                 # Invert face normals (shell path already has correct winding).
                 if not shell_mode:
                     l_faces = l_faces[:, ::-1]
+
+                # Same lossy mean-pool centring as the single-mesh path.
+                l_vertices = np.asarray(l_vertices, dtype=np.float64) + lossy_mesh_offset_mm
 
                 label_meshes.append((
                     label_int,
@@ -6971,6 +7553,11 @@ class MarchingCubesView(APIView):
                     vertices, faces = fast_simplification.simplify(
                         vertices, faces, decimation_factor
                     )
+
+        # Lossy mean-pool centring (see lossy_mesh_offset_mm above), before the display mesh
+        # is persisted or normalized, so the npz and the GLB are in the full-res mm frame.
+        if lossy_mesh_offset_mm:
+            vertices = np.asarray(vertices, dtype=np.float64) + lossy_mesh_offset_mm
 
         # Invert face normals by reversing the order of vertices in each face (only when not shell_mode: shell path already has correct winding from get_outer_mesh)
         if not shell_mode:
@@ -7326,6 +7913,8 @@ _ELASTIC_METADATA_KEYS_TO_CLEAR = (
     'elastic_shift',
     'elastic_settings',
     'elastic_surface_distance',
+    'elastic_regularity',  # forward-warp folding / det J statistics
+    'elastic_from_linked',  # LINKED_ELASTIC_SOURCE_KEY: child warped with its link main's deformation
 )
 
 
@@ -7747,6 +8336,25 @@ def _lossy_voxel_spacing(json_metadata):
     return float(json_metadata.get('voxel_size', 1.0)) * resolution_factor
 
 
+def _threshold_for_volume_path(json_metadata, nifti_path, default=0):
+    """
+    Threshold of the subject edit stored at ``nifti_path`` (full-res or lossy).
+
+    Per-edit thresholds: the newest non-elastic edit reads the global value, every
+    other edit its ``old_thresholds`` entry (rigidAlignment.resolve_edit_threshold).
+    The subject is the folder the file lives in.
+    """
+    scan_dir = os.path.dirname(nifti_path)
+    scan_name = json_metadata.get('name') or os.path.basename(scan_dir)
+    value = resolve_edit_threshold(
+        json_metadata, scan_dir, scan_name, os.path.basename(nifti_path), default=default
+    )
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(default)
+
+
 def _adjusted_threshold_for_lossy(json_metadata, nifti_data):
     """Map the stored subject threshold into lossy-compressed intensity units."""
     threshold = json_metadata.get('threshold', 0)
@@ -7774,7 +8382,7 @@ def _load_voxel_subject_overlay_display_mesh(directory, scan_name, json_metadata
     nifti_data = _swap_voxel_volume_xz(nib.load(nifti_path).get_fdata())
     spacing = _overlay_display_spacing_mm(json_metadata, nifti_path, full_resolution)
     if full_resolution:
-        threshold = float(np.clip(json_metadata.get('threshold', 0), np.min(nifti_data), np.max(nifti_data)))
+        threshold = float(np.clip(_threshold_for_volume_path(json_metadata, nifti_path), np.min(nifti_data), np.max(nifti_data)))
     else:
         threshold = _lossy_overlay_params(json_metadata, nifti_path)['threshold']
     vertices, faces, _, _ = measure.marching_cubes(
@@ -7935,7 +8543,7 @@ def _lossy_overlay_params(json_metadata, lossy_path):
     scale_factor = params.get('scale_factor', 1.0)
     zero_point_shift = params.get('zero_point_shift', 0.0)
     spacing = float(json_metadata.get('voxel_size', 1.0)) * float(resolution_factor)
-    threshold = (json_metadata.get('threshold', 0) - zero_point_shift) / scale_factor
+    threshold = (_threshold_for_volume_path(json_metadata, lossy_path) - zero_point_shift) / scale_factor
     return {
         'spacing': spacing,
         'threshold': float(threshold),
@@ -8037,7 +8645,7 @@ def _overlay_threshold_for_volume(json_metadata, nifti_path, volume):
     if "lossy" in basename:
         threshold = _lossy_overlay_params(json_metadata, nifti_path)["threshold"]
     else:
-        threshold = json_metadata.get("threshold", 0)
+        threshold = _threshold_for_volume_path(json_metadata, nifti_path)
     return float(np.clip(threshold, np.min(volume), np.max(volume)))
 
 
@@ -8937,15 +9545,17 @@ class OverwriteThresholdView(APIView):
             )
 
         edit_stem = normalize_threshold_edit_stem(edit, filename)
-        latest_stem = latest_non_elastic_edit_threshold_stem(scan_dir, filename)
-        is_latest = edit_stem == latest_stem
+        # PER-EDIT THRESHOLDS: a manual save changes only the edit being viewed.
+        # The newest edit (elastic included) also owns the global ``threshold``,
+        # which edits made from it later start from; every other edit is pinned at
+        # the value it shows first, so it can no longer follow the global value.
+        is_latest = edit_stem == latest_edit_threshold_stem(scan_dir, filename)
 
         ensure_old_thresholds(json_metadata, scan_dir, filename)
         if is_latest:
-            # Latest non-elastic edit owns the global threshold field.
-            json_metadata['threshold'] = threshold_int
+            set_current_edit_threshold(json_metadata, scan_dir, filename, threshold_int)
         else:
-            # Historical / elastic edits persist into old_thresholds for that stem.
+            freeze_edit_thresholds(json_metadata, scan_dir, filename)
             upsert_old_threshold(json_metadata, edit_stem, threshold_int)
 
         atomic_write_json(json_path, json_metadata, indent=4)
@@ -9602,44 +10212,46 @@ class ApplyRotationView(APIView):
             print(f"Error handling mask for main image: {me}")
 
         # Handle landmarks for main image
-        try:
-            source_landmark_base = filename
-            source_landmarks_path = os.path.join(directory, "extracted", filename, f"{source_landmark_base}_landmarks.json")
+        # Landmark schemes: carry every scheme's landmarks to the new edit (main and custom).
+        for scheme_id in all_scheme_ids(directory):
+            try:
+                source_landmark_base = filename
+                source_landmarks_path = os.path.join(directory, "extracted", filename, landmarks_filename(source_landmark_base, scheme_id))
 
-            if os.path.isfile(source_landmarks_path):
-                print(f"Found landmarks for main image: {source_landmarks_path}")
-                with open(source_landmarks_path, 'r') as jf:
-                    landmarks_dict = json.load(jf)
+                if os.path.isfile(source_landmarks_path):
+                    print(f"Found landmarks for main image: {source_landmarks_path}")
+                    with open(source_landmarks_path, 'r') as jf:
+                        landmarks_dict = json.load(jf)
 
-                embedding_offset = rotation_center_voxel - center_box
+                    embedding_offset = rotation_center_voxel - center_box
                 
-                # Transform landmarks using same rotation parameters (NO cropping)
-                transformed_landmarks = self.registration_tools.transform_landmarks_by_rotation(
-                    landmarks_dict,
-                    main_voxel_size,
-                    rotation_matrix,
-                    center_box,
-                    origin_offset,
-                    final_bbox_min=np.array([0, 0, 0]),
-                    final_bbox_max=np.array(rotated_data.shape),
-                    embedding_offset=embedding_offset
-                )
+                    # Transform landmarks using same rotation parameters (NO cropping)
+                    transformed_landmarks = self.registration_tools.transform_landmarks_by_rotation(
+                        landmarks_dict,
+                        main_voxel_size,
+                        rotation_matrix,
+                        center_box,
+                        origin_offset,
+                        final_bbox_min=np.array([0, 0, 0]),
+                        final_bbox_max=np.array(rotated_data.shape),
+                        embedding_offset=embedding_offset
+                    )
                 
-                if transformed_landmarks:
+                    if transformed_landmarks:
+                        new_landmark_base = f"{filename}_edit_{main_edit_number}_rotated"
+                        dest_landmarks_path = os.path.join(directory, "extracted", filename, landmarks_filename(new_landmark_base, scheme_id))
+                        atomic_write_json(dest_landmarks_path, transformed_landmarks, indent=4)
+                        print(f"Saved rotated landmarks: {dest_landmarks_path}")
+
+                source_landmark_distances_path = os.path.join(directory, "extracted", filename, distances_filename(source_landmark_base, scheme_id))
+                if os.path.isfile(source_landmark_distances_path):
                     new_landmark_base = f"{filename}_edit_{main_edit_number}_rotated"
-                    dest_landmarks_path = os.path.join(directory, "extracted", filename, f"{new_landmark_base}_landmarks.json")
-                    atomic_write_json(dest_landmarks_path, transformed_landmarks, indent=4)
-                    print(f"Saved rotated landmarks: {dest_landmarks_path}")
+                    dest_landmark_distances_path = os.path.join(directory, "extracted", filename, distances_filename(new_landmark_base, scheme_id))
+                    atomic_copy(source_landmark_distances_path, dest_landmark_distances_path)
+                    print(f"Copied landmark distances: {dest_landmark_distances_path}")
 
-            source_landmark_distances_path = os.path.join(directory, "extracted", filename, f"{source_landmark_base}_landmark_distances.json")
-            if os.path.isfile(source_landmark_distances_path):
-                new_landmark_base = f"{filename}_edit_{main_edit_number}_rotated"
-                dest_landmark_distances_path = os.path.join(directory, "extracted", filename, f"{new_landmark_base}_landmark_distances.json")
-                atomic_copy(source_landmark_distances_path, dest_landmark_distances_path)
-                print(f"Copied landmark distances: {dest_landmark_distances_path}")
-
-        except Exception as le:
-            print(f"Error handling landmarks for main image: {le}")
+            except Exception as le:
+                print(f"Error handling landmarks for main image: {le} (scheme {scheme_id})")
 
         # After main image rotated, increment processed_count and notify
         processed_count += 1
@@ -9864,47 +10476,49 @@ class ApplyRotationView(APIView):
                     print(f"Error handling mask for {scan}: {me}")
 
                 # === Handle landmarks for this scan ===
-                try:
-                    source_landmark_base = f"{scan}_edit_{edit_number-1}_*" if edit_number > 0 else scan
-                    source_landmarks_files = glob.glob(os.path.join(directory, "extracted", scan, f"{source_landmark_base}_landmarks.json"))
-                    source_landmarks_path = source_landmarks_files[0] if source_landmarks_files else None
+                # Landmark schemes: carry every scheme's landmarks to the new edit (main and custom).
+                for scheme_id in all_scheme_ids(directory):
+                    try:
+                        source_landmark_base = f"{scan}_edit_{edit_number-1}_*" if edit_number > 0 else scan
+                        source_landmarks_files = glob.glob(os.path.join(directory, "extracted", scan, landmarks_filename(source_landmark_base, scheme_id)))
+                        source_landmarks_path = source_landmarks_files[0] if source_landmarks_files else None
 
-                    if source_landmarks_path and os.path.isfile(source_landmarks_path):
-                        print(f"Found landmarks for {scan}: {source_landmarks_path}")
-                        with open(source_landmarks_path, 'r') as jf:
-                            landmarks_dict = json.load(jf)
+                        if source_landmarks_path and os.path.isfile(source_landmarks_path):
+                            print(f"Found landmarks for {scan}: {source_landmarks_path}")
+                            with open(source_landmarks_path, 'r') as jf:
+                                landmarks_dict = json.load(jf)
 
-                        embedding_offset = rotation_center_voxel - center_box
+                            embedding_offset = rotation_center_voxel - center_box
                     
-                        # Transform landmarks (NO cropping, deferred to cropping tool)
-                        transformed_landmarks = self.registration_tools.transform_landmarks_by_rotation(
-                            landmarks_dict,
-                            voxel_size,
-                            rotation_matrix,
-                            center_box,
-                            origin_offset,
-                            final_bbox_min=np.array([0, 0, 0]),
-                            final_bbox_max=np.array(rotated_data.shape),
-                            embedding_offset=embedding_offset
-                        )
+                            # Transform landmarks (NO cropping, deferred to cropping tool)
+                            transformed_landmarks = self.registration_tools.transform_landmarks_by_rotation(
+                                landmarks_dict,
+                                voxel_size,
+                                rotation_matrix,
+                                center_box,
+                                origin_offset,
+                                final_bbox_min=np.array([0, 0, 0]),
+                                final_bbox_max=np.array(rotated_data.shape),
+                                embedding_offset=embedding_offset
+                            )
                     
-                        if transformed_landmarks:
+                            if transformed_landmarks:
+                                new_landmark_base = f"{scan}_edit_{scan_edit_number}_rotated"
+                                dest_landmarks_path = os.path.join(directory, "extracted", scan, landmarks_filename(new_landmark_base, scheme_id))
+                                atomic_write_json(dest_landmarks_path, transformed_landmarks, indent=4)
+                                print(f"Saved rotated landmarks: {dest_landmarks_path}")
+
+                        source_landmark_distances_files = glob.glob(os.path.join(directory, "extracted", scan, distances_filename(source_landmark_base, scheme_id)))
+                        source_landmark_distances_path = source_landmark_distances_files[0] if source_landmark_distances_files else None
+
+                        if source_landmark_distances_path and os.path.isfile(source_landmark_distances_path):
                             new_landmark_base = f"{scan}_edit_{scan_edit_number}_rotated"
-                            dest_landmarks_path = os.path.join(directory, "extracted", scan, f"{new_landmark_base}_landmarks.json")
-                            atomic_write_json(dest_landmarks_path, transformed_landmarks, indent=4)
-                            print(f"Saved rotated landmarks: {dest_landmarks_path}")
+                            dest_landmark_distances_path = os.path.join(directory, "extracted", scan, distances_filename(new_landmark_base, scheme_id))
+                            atomic_copy(source_landmark_distances_path, dest_landmark_distances_path)
+                            print(f"Copied landmark distances: {dest_landmark_distances_path}")
 
-                    source_landmark_distances_files = glob.glob(os.path.join(directory, "extracted", scan, f"{source_landmark_base}_landmark_distances.json"))
-                    source_landmark_distances_path = source_landmark_distances_files[0] if source_landmark_distances_files else None
-
-                    if source_landmark_distances_path and os.path.isfile(source_landmark_distances_path):
-                        new_landmark_base = f"{scan}_edit_{scan_edit_number}_rotated"
-                        dest_landmark_distances_path = os.path.join(directory, "extracted", scan, f"{new_landmark_base}_landmark_distances.json")
-                        atomic_copy(source_landmark_distances_path, dest_landmark_distances_path)
-                        print(f"Copied landmark distances: {dest_landmark_distances_path}")
-
-                except Exception as le:
-                    print(f"Error handling landmarks for {scan}: {le}")
+                    except Exception as le:
+                        print(f"Error handling landmarks for {scan}: {le} (scheme {scheme_id})")
 
                 # CLEAR MEMORY AFTER EACH SCAN
                 scan_nifti_data = None
@@ -9946,6 +10560,7 @@ class ApplyRotationView(APIView):
     # with an atomic_* helper; if it lands in another subject, add that subject to
     # the list the decorator resolves.
     @crash_safe_view('apply_rotation', lambda request: [] if request.data.get('all') else request_subjects(request, 'filename'))
+    @linked_replay_view  # linked sync check + provenance (linkedScans.py)
     def post(self, request, *args, **kwargs):
         rotation_data = request.data.get('rotation')
         m = rotation_data['_m']
@@ -10321,62 +10936,64 @@ class ApplyRotationView(APIView):
             print(f"Error handling paired mask during rotation: {me}")
 
         # Transform and save landmarks if they exist
-        try:
-            # Load source landmarks
-            if edit is None:
-                source_landmark_base = filename
-            else:
-                e = os.path.basename(edit)
-                e_no_ext = e.replace('.nii.gz', '')
-                source_landmark_base = e_no_ext.replace('_lossy', '')
-            
-            source_landmarks_path = os.path.join(directory, "extracted", filename, f"{source_landmark_base}_landmarks.json")
-            
-            if os.path.isfile(source_landmarks_path):
-                print(f"Found landmarks for rotation: {source_landmarks_path}")
-                with open(source_landmarks_path, 'r') as jf:
-                    landmarks_dict = json.load(jf)
-
-                embedding_offset = center_mesh - center_box
-                
-                # Transform landmarks using same rotation and crop parameters
-                transformed_landmarks = self.registration_tools.transform_landmarks_by_rotation(
-                    landmarks_dict,
-                    voxel_size,
-                    rotation_matrix,
-                    center_box,
-                    origin_offset,
-                    final_bbox_min,
-                    final_bbox_max,
-                    embedding_offset
-                )
-                
-                # Save transformed landmarks
-                if transformed_landmarks:
-                    new_landmark_base = f"{filename}_edit_{edit_number}_rotated"
-                    dest_landmarks_path = os.path.join(directory, "extracted", filename, f"{new_landmark_base}_landmarks.json")
-                    atomic_write_json(dest_landmarks_path, transformed_landmarks, indent=4)
-                    print(f"Saved rotated landmarks: {dest_landmarks_path}")
+        # Landmark schemes: carry every scheme's landmarks to the new edit (main and custom).
+        for scheme_id in all_scheme_ids(directory):
+            try:
+                # Load source landmarks
+                if edit is None:
+                    source_landmark_base = filename
                 else:
-                    print("No landmarks remained after rotation (all outside crop region)")
+                    e = os.path.basename(edit)
+                    e_no_ext = e.replace('.nii.gz', '')
+                    source_landmark_base = e_no_ext.replace('_lossy', '')
+            
+                source_landmarks_path = os.path.join(directory, "extracted", filename, landmarks_filename(source_landmark_base, scheme_id))
+            
+                if os.path.isfile(source_landmarks_path):
+                    print(f"Found landmarks for rotation: {source_landmarks_path}")
+                    with open(source_landmarks_path, 'r') as jf:
+                        landmarks_dict = json.load(jf)
+
+                    embedding_offset = center_mesh - center_box
+                
+                    # Transform landmarks using same rotation and crop parameters
+                    transformed_landmarks = self.registration_tools.transform_landmarks_by_rotation(
+                        landmarks_dict,
+                        voxel_size,
+                        rotation_matrix,
+                        center_box,
+                        origin_offset,
+                        final_bbox_min,
+                        final_bbox_max,
+                        embedding_offset
+                    )
+                
+                    # Save transformed landmarks
+                    if transformed_landmarks:
+                        new_landmark_base = f"{filename}_edit_{edit_number}_rotated"
+                        dest_landmarks_path = os.path.join(directory, "extracted", filename, landmarks_filename(new_landmark_base, scheme_id))
+                        atomic_write_json(dest_landmarks_path, transformed_landmarks, indent=4)
+                        print(f"Saved rotated landmarks: {dest_landmarks_path}")
+                    else:
+                        print("No landmarks remained after rotation (all outside crop region)")
 
                 
-            else:
-                print("No landmarks found for rotation")
+                else:
+                    print("No landmarks found for rotation")
 
-            source_landmark_distances_path = os.path.join(directory, "extracted", filename, f"{source_landmark_base}_landmark_distances.json")
+                source_landmark_distances_path = os.path.join(directory, "extracted", filename, distances_filename(source_landmark_base, scheme_id))
 
-            if os.path.isfile(source_landmark_distances_path):
-                # Copy the landmark_distances.json from the previous edit to the new edit
-                new_landmark_base = f"{filename}_edit_{edit_number}_rotated"
-                dest_landmark_distances_path = os.path.join(directory, "extracted", filename, f"{new_landmark_base}_landmark_distances.json")
-                atomic_copy(source_landmark_distances_path, dest_landmark_distances_path)
-                print(f"Copied landmark distances: {dest_landmark_distances_path}")
-            else:
-                print("No landmark distances found for rotation")
+                if os.path.isfile(source_landmark_distances_path):
+                    # Copy the landmark_distances.json from the previous edit to the new edit
+                    new_landmark_base = f"{filename}_edit_{edit_number}_rotated"
+                    dest_landmark_distances_path = os.path.join(directory, "extracted", filename, distances_filename(new_landmark_base, scheme_id))
+                    atomic_copy(source_landmark_distances_path, dest_landmark_distances_path)
+                    print(f"Copied landmark distances: {dest_landmark_distances_path}")
+                else:
+                    print("No landmark distances found for rotation")
 
-        except Exception as le:
-            print(f"Error handling landmarks during rotation: {le}")
+            except Exception as le:
+                print(f"Error handling landmarks during rotation: {le} (scheme {scheme_id})")
 
         return Response({
             'message': 'Rotations applied successfully',
@@ -10403,6 +11020,7 @@ class ApplyCropView(APIView):
     # with an atomic_* helper; if it lands in another subject, add that subject to
     # the list the decorator resolves.
     @crash_safe_view('apply_crop', lambda request: request_subjects(request, 'filename'))
+    @linked_replay_view  # linked sync check + provenance (linkedScans.py)
     def post(self, request):
         print("Applying crop")
         
@@ -10554,58 +11172,60 @@ class ApplyCropView(APIView):
         except Exception as me:
             print(f"Error handling paired mask during crop: {me}")
 
-        # Transform and save landmarks if they exist
-        try:
-            # Load source landmarks
-            if edit is None:
-                source_landmark_base = filename
-            else:
-                e = os.path.basename(edit)
-                e_no_ext = e.replace('.nii.gz', '')
-                source_landmark_base = e_no_ext.replace('_lossy', '')
-            
-            source_landmarks_path = os.path.join(directory, "extracted", filename, f"{source_landmark_base}_landmarks.json")
-            
-            if os.path.isfile(source_landmarks_path):
-                print(f"Found landmarks for crop: {source_landmarks_path}")
-                with open(source_landmarks_path, 'r') as jf:
-                    landmarks_dict = json.load(jf)
-                kept_landmark_indices = get_landmark_indices_inside_crop(
-                    landmarks_dict,
-                    voxel_size,
-                    z_min, z_max, y_min, y_max, x_min, x_max
-                )
-                
-                # Transform landmarks using same crop and padding parameters
-                transformed_landmarks = self.registration_tools.transform_landmarks_by_crop(
-                    landmarks_dict,
-                    voxel_size,
-                    z_min, z_max, y_min, y_max, x_min, x_max,
-                    padding
-                )
-                
-                # Save transformed landmarks
-                if transformed_landmarks:
-                    new_landmark_base = f"{filename}_edit_{edit_number}_cropped"
-                    dest_landmarks_path = os.path.join(directory, "extracted", filename, f"{new_landmark_base}_landmarks.json")
-                    atomic_write_json(dest_landmarks_path, transformed_landmarks, indent=4)
-                    print(f"Saved cropped landmarks: {dest_landmarks_path}")
-
-                    source_landmark_distances_path = os.path.join(directory, "extracted", filename, f"{source_landmark_base}_landmark_distances.json")
-                    if os.path.isfile(source_landmark_distances_path):
-                        dest_landmark_distances_path = os.path.join(directory, "extracted", filename, f"{new_landmark_base}_landmark_distances.json")
-                        copy_landmark_distances_for_kept_indices(
-                            source_landmark_distances_path,
-                            dest_landmark_distances_path,
-                            kept_landmark_indices
-                        )
-                        print(f"Copied cropped landmark distances: {dest_landmark_distances_path}")
+        # Landmark schemes: carry every scheme's landmarks to the new edit (main and custom).
+        for scheme_id in all_scheme_ids(directory):
+            # Transform and save landmarks if they exist
+            try:
+                # Load source landmarks
+                if edit is None:
+                    source_landmark_base = filename
                 else:
-                    print("No landmarks remained after cropping (all outside region)")
-            else:
-                print("No landmarks found for crop")
-        except Exception as le:
-            print(f"Error handling landmarks during crop: {le}")
+                    e = os.path.basename(edit)
+                    e_no_ext = e.replace('.nii.gz', '')
+                    source_landmark_base = e_no_ext.replace('_lossy', '')
+            
+                source_landmarks_path = os.path.join(directory, "extracted", filename, landmarks_filename(source_landmark_base, scheme_id))
+            
+                if os.path.isfile(source_landmarks_path):
+                    print(f"Found landmarks for crop: {source_landmarks_path}")
+                    with open(source_landmarks_path, 'r') as jf:
+                        landmarks_dict = json.load(jf)
+                    kept_landmark_indices = get_landmark_indices_inside_crop(
+                        landmarks_dict,
+                        voxel_size,
+                        z_min, z_max, y_min, y_max, x_min, x_max
+                    )
+                
+                    # Transform landmarks using same crop and padding parameters
+                    transformed_landmarks = self.registration_tools.transform_landmarks_by_crop(
+                        landmarks_dict,
+                        voxel_size,
+                        z_min, z_max, y_min, y_max, x_min, x_max,
+                        padding
+                    )
+                
+                    # Save transformed landmarks
+                    if transformed_landmarks:
+                        new_landmark_base = f"{filename}_edit_{edit_number}_cropped"
+                        dest_landmarks_path = os.path.join(directory, "extracted", filename, landmarks_filename(new_landmark_base, scheme_id))
+                        atomic_write_json(dest_landmarks_path, transformed_landmarks, indent=4)
+                        print(f"Saved cropped landmarks: {dest_landmarks_path}")
+
+                        source_landmark_distances_path = os.path.join(directory, "extracted", filename, distances_filename(source_landmark_base, scheme_id))
+                        if os.path.isfile(source_landmark_distances_path):
+                            dest_landmark_distances_path = os.path.join(directory, "extracted", filename, distances_filename(new_landmark_base, scheme_id))
+                            copy_landmark_distances_for_kept_indices(
+                                source_landmark_distances_path,
+                                dest_landmark_distances_path,
+                                kept_landmark_indices
+                            )
+                            print(f"Copied cropped landmark distances: {dest_landmark_distances_path}")
+                    else:
+                        print("No landmarks remained after cropping (all outside region)")
+                else:
+                    print("No landmarks found for crop")
+            except Exception as le:
+                print(f"Error handling landmarks during crop: {le} (scheme {scheme_id})")
 
         try:
             json_metadata['crop_summary'] = {
@@ -10897,73 +11517,75 @@ class ApplyCropToAllScansView(MeshEditMixin, APIView):
         except Exception as me:
             print(f"Error handling paired mask for {scan}: {me}")
 
-        kept_landmark_indices = None
-        try:
-            if edit_basename is None:
-                source_landmark_base = scan
-            else:
-                e = os.path.basename(edit_basename)
-                e_no_ext = e.replace('.nii.gz', '')
-                source_landmark_base = e_no_ext.replace('_lossy', '')
+        # Landmark schemes: carry every scheme's landmarks to the new edit (main and custom).
+        for scheme_id in all_scheme_ids(directory):
+            kept_landmark_indices = None
+            try:
+                if edit_basename is None:
+                    source_landmark_base = scan
+                else:
+                    e = os.path.basename(edit_basename)
+                    e_no_ext = e.replace('.nii.gz', '')
+                    source_landmark_base = e_no_ext.replace('_lossy', '')
 
-            source_landmarks_path = os.path.join(
-                directory, "extracted", scan, f"{source_landmark_base}_landmarks.json"
-            )
-
-            if os.path.isfile(source_landmarks_path):
-                print(f"Found landmarks for crop: {source_landmarks_path}")
-                with open(source_landmarks_path, 'r') as jf:
-                    landmarks_dict = json.load(jf)
-                kept_landmark_indices = get_landmark_indices_inside_crop(
-                    landmarks_dict, voxel_size, z_min, z_max, y_min, y_max, x_min, x_max
-                )
-                transformed_landmarks = self.registration_tools.transform_landmarks_by_crop(
-                    landmarks_dict, voxel_size, z_min, z_max, y_min, y_max, x_min, x_max, pad_voxels
+                source_landmarks_path = os.path.join(
+                    directory, "extracted", scan, landmarks_filename(source_landmark_base, scheme_id)
                 )
 
-                if transformed_landmarks:
+                if os.path.isfile(source_landmarks_path):
+                    print(f"Found landmarks for crop: {source_landmarks_path}")
+                    with open(source_landmarks_path, 'r') as jf:
+                        landmarks_dict = json.load(jf)
+                    kept_landmark_indices = get_landmark_indices_inside_crop(
+                        landmarks_dict, voxel_size, z_min, z_max, y_min, y_max, x_min, x_max
+                    )
+                    transformed_landmarks = self.registration_tools.transform_landmarks_by_crop(
+                        landmarks_dict, voxel_size, z_min, z_max, y_min, y_max, x_min, x_max, pad_voxels
+                    )
+
+                    if transformed_landmarks:
+                        new_landmark_base = f"{scan}_edit_{save_edit_number}_cropped"
+                        dest_landmarks_path = os.path.join(
+                            directory, "extracted", scan, landmarks_filename(new_landmark_base, scheme_id)
+                        )
+                        atomic_write_json(dest_landmarks_path, transformed_landmarks, indent=4)
+                        print(f"Saved cropped landmarks: {dest_landmarks_path}")
+                    else:
+                        print("No landmarks remained after cropping (all outside region)")
+                else:
+                    print("No landmarks found for crop")
+            except Exception as le:
+                print(f"Error handling landmarks during crop: {le} (scheme {scheme_id})")
+
+            try:
+                if edit_basename is None:
+                    source_landmark_base = scan
+                else:
+                    e = os.path.basename(edit_basename)
+                    e_no_ext = e.replace('.nii.gz', '')
+                    source_landmark_base = e_no_ext.replace('_lossy', '')
+
+                source_landmark_distances_path = os.path.join(
+                    directory, "extracted", scan, distances_filename(source_landmark_base, scheme_id)
+                )
+                if os.path.isfile(source_landmark_distances_path):
                     new_landmark_base = f"{scan}_edit_{save_edit_number}_cropped"
-                    dest_landmarks_path = os.path.join(
-                        directory, "extracted", scan, f"{new_landmark_base}_landmarks.json"
+                    dest_landmark_distances_path = os.path.join(
+                        directory, "extracted", scan, distances_filename(new_landmark_base, scheme_id)
                     )
-                    atomic_write_json(dest_landmarks_path, transformed_landmarks, indent=4)
-                    print(f"Saved cropped landmarks: {dest_landmarks_path}")
+                    if kept_landmark_indices is not None:
+                        copy_landmark_distances_for_kept_indices(
+                            source_landmark_distances_path,
+                            dest_landmark_distances_path,
+                            kept_landmark_indices,
+                        )
+                    else:
+                        atomic_copy(source_landmark_distances_path, dest_landmark_distances_path)
+                    print(f"Copied landmark distances: {dest_landmark_distances_path}")
                 else:
-                    print("No landmarks remained after cropping (all outside region)")
-            else:
-                print("No landmarks found for crop")
-        except Exception as le:
-            print(f"Error handling landmarks during crop: {le}")
-
-        try:
-            if edit_basename is None:
-                source_landmark_base = scan
-            else:
-                e = os.path.basename(edit_basename)
-                e_no_ext = e.replace('.nii.gz', '')
-                source_landmark_base = e_no_ext.replace('_lossy', '')
-
-            source_landmark_distances_path = os.path.join(
-                directory, "extracted", scan, f"{source_landmark_base}_landmark_distances.json"
-            )
-            if os.path.isfile(source_landmark_distances_path):
-                new_landmark_base = f"{scan}_edit_{save_edit_number}_cropped"
-                dest_landmark_distances_path = os.path.join(
-                    directory, "extracted", scan, f"{new_landmark_base}_landmark_distances.json"
-                )
-                if kept_landmark_indices is not None:
-                    copy_landmark_distances_for_kept_indices(
-                        source_landmark_distances_path,
-                        dest_landmark_distances_path,
-                        kept_landmark_indices,
-                    )
-                else:
-                    atomic_copy(source_landmark_distances_path, dest_landmark_distances_path)
-                print(f"Copied landmark distances: {dest_landmark_distances_path}")
-            else:
-                print("No landmark distances found for crop")
-        except Exception as de:
-            print(f"Error handling landmark distances during crop: {de}")
+                    print("No landmark distances found for crop")
+            except Exception as de:
+                print(f"Error handling landmark distances during crop: {de} (scheme {scheme_id})")
 
         del nifti_data
         del nifti_img
@@ -11082,43 +11704,51 @@ class ApplyCropToAllScansView(MeshEditMixin, APIView):
         )
         edit_stem = self._mesh_stem(edit_filename)
 
-        source_landmarks_path, source_landmarks = self._load_landmark_rows_for_stem(
-            subject_dir,
-            source_stem,
-        )
         landmark_details = {}
-        if source_landmarks is not None:
-            cropped_landmarks = []
-            kept_landmark_indices = []
-            for landmark_index, landmark in enumerate(source_landmarks):
-                position = np.asarray(landmark.get("position"), dtype=np.float64)
-                if position.shape == (3,) and np.all((position >= mins) & (position <= maxs)):
-                    kept_landmark_indices.append(landmark_index)
-                    reorigin_position = _reorigin_mesh_coords_after_voxel_crop(
-                        position, mins, padding, reference_voxel_size
-                    )
-                    cropped_landmarks.append({
-                        **landmark,
-                        "position": reorigin_position.tolist(),
-                    })
-
-            landmarks_path = self._write_landmark_rows_for_edit(
-                subject_dir,
-                edit_stem,
-                cropped_landmarks,
-            )
-            distances_path = self._copy_landmark_distances_for_edit(
+        # Landmark schemes: carry every scheme's landmarks to the cropped edit (main and custom).
+        for scheme_id in all_scheme_ids(directory):
+            source_landmarks_path, source_landmarks = self._load_landmark_rows_for_stem(
                 subject_dir,
                 source_stem,
-                edit_stem,
-                kept_indices=kept_landmark_indices,
+                scheme_id=scheme_id,
             )
-            landmark_details = {
-                "source_landmarks": os.path.basename(source_landmarks_path),
-                "landmarks_file": os.path.basename(landmarks_path),
-                "landmark_distances_file": os.path.basename(distances_path) if distances_path else None,
-                "landmark_count": len(cropped_landmarks),
-            }
+            if source_landmarks is not None:
+                cropped_landmarks = []
+                kept_landmark_indices = []
+                for landmark_index, landmark in enumerate(source_landmarks):
+                    position = np.asarray(landmark.get("position"), dtype=np.float64)
+                    if position.shape == (3,) and np.all((position >= mins) & (position <= maxs)):
+                        kept_landmark_indices.append(landmark_index)
+                        reorigin_position = _reorigin_mesh_coords_after_voxel_crop(
+                            position, mins, padding, reference_voxel_size
+                        )
+                        cropped_landmarks.append({
+                            **landmark,
+                            "position": reorigin_position.tolist(),
+                        })
+
+                landmarks_path = self._write_landmark_rows_for_edit(
+                    subject_dir,
+                    edit_stem,
+                    cropped_landmarks,
+                    scheme_id=scheme_id,
+                )
+                distances_path = self._copy_landmark_distances_for_edit(
+                    subject_dir,
+                    source_stem,
+                    edit_stem,
+                    kept_indices=kept_landmark_indices,
+                    scheme_id=scheme_id,
+                )
+                scheme_details = {
+                    "source_landmarks": os.path.basename(source_landmarks_path),
+                    "landmarks_file": os.path.basename(landmarks_path),
+                    "landmark_distances_file": os.path.basename(distances_path) if distances_path else None,
+                    "landmark_count": len(cropped_landmarks),
+                }
+                # The response summarises the main scheme (as before schemes existed).
+                if scheme_id == MAIN_SCHEME_ID:
+                    landmark_details = scheme_details
 
         guidepoint_details = {}
         source_guidepoints_path = os.path.join(subject_dir, f"{source_stem}_guidepoints.json")
@@ -11219,42 +11849,50 @@ class ApplyCropToAllScansView(MeshEditMixin, APIView):
         )
         edit_stem = self._mesh_stem(edit_filename)
 
-        source_landmarks_path, source_landmarks = self._load_landmark_rows_for_stem(
-            subject_dir,
-            source_stem,
-        )
         landmark_details = {}
-        if source_landmarks is not None:
-            cropped_landmarks = []
-            kept_landmark_indices = []
-            for landmark_index, landmark in enumerate(source_landmarks):
-                position = np.asarray(landmark.get("position"), dtype=np.float64)
-                if position.shape == (3,) and np.all((position >= mins) & (position <= maxs)):
-                    kept_landmark_indices.append(landmark_index)
-                    cropped_landmarks.append({
-                        **landmark,
-                        "position": reorigin_mesh_coords_after_mm_crop(
-                            position, mins, padding,
-                        ).tolist(),
-                    })
-
-            landmarks_path = self._write_landmark_rows_for_edit(
-                subject_dir,
-                edit_stem,
-                cropped_landmarks,
-            )
-            distances_path = self._copy_landmark_distances_for_edit(
+        # Landmark schemes: carry every scheme's landmarks to the cropped edit (main and custom).
+        for scheme_id in all_scheme_ids(directory):
+            source_landmarks_path, source_landmarks = self._load_landmark_rows_for_stem(
                 subject_dir,
                 source_stem,
-                edit_stem,
-                kept_indices=kept_landmark_indices,
+                scheme_id=scheme_id,
             )
-            landmark_details = {
-                "source_landmarks": os.path.basename(source_landmarks_path),
-                "landmarks_file": os.path.basename(landmarks_path),
-                "landmark_distances_file": os.path.basename(distances_path) if distances_path else None,
-                "landmark_count": len(cropped_landmarks),
-            }
+            if source_landmarks is not None:
+                cropped_landmarks = []
+                kept_landmark_indices = []
+                for landmark_index, landmark in enumerate(source_landmarks):
+                    position = np.asarray(landmark.get("position"), dtype=np.float64)
+                    if position.shape == (3,) and np.all((position >= mins) & (position <= maxs)):
+                        kept_landmark_indices.append(landmark_index)
+                        cropped_landmarks.append({
+                            **landmark,
+                            "position": reorigin_mesh_coords_after_mm_crop(
+                                position, mins, padding,
+                            ).tolist(),
+                        })
+
+                landmarks_path = self._write_landmark_rows_for_edit(
+                    subject_dir,
+                    edit_stem,
+                    cropped_landmarks,
+                    scheme_id=scheme_id,
+                )
+                distances_path = self._copy_landmark_distances_for_edit(
+                    subject_dir,
+                    source_stem,
+                    edit_stem,
+                    kept_indices=kept_landmark_indices,
+                    scheme_id=scheme_id,
+                )
+                scheme_details = {
+                    "source_landmarks": os.path.basename(source_landmarks_path),
+                    "landmarks_file": os.path.basename(landmarks_path),
+                    "landmark_distances_file": os.path.basename(distances_path) if distances_path else None,
+                    "landmark_count": len(cropped_landmarks),
+                }
+                # The response summarises the main scheme (as before schemes existed).
+                if scheme_id == MAIN_SCHEME_ID:
+                    landmark_details = scheme_details
 
         guidepoint_details = {}
         source_guidepoints_path = os.path.join(subject_dir, f"{source_stem}_guidepoints.json")
@@ -11612,7 +12250,9 @@ class RandomLandmarkingView(APIView):
         shrink_factor = None
         
         # If any coordinate is significantly outside field bounds, calculate shrink factor
-        if (original_shape[0] != field_shape[0] and original_shape[1] != field_shape[1] and original_shape[2] != field_shape[2]):
+        # Any axis differing (fix 2026-12-01): a minimal shrink (e.g. 0.996) can round a short
+        # axis to the same size, and requiring all three to differ then skipped the scaling.
+        if tuple(int(n) for n in original_shape[:3]) != tuple(int(n) for n in field_shape):
             # Calculate shrink factor as the average ratio of coordinate bounds to field dimensions
             print("Original shape: ", original_shape)
             print("Field shape: ", field_shape)
@@ -11755,112 +12395,279 @@ class RandomLandmarkingView(APIView):
                 int(np.sum(far)), worst, snap_distance[worst] / voxel_size))
         return closest_points, snap_distance
 
+    # ------------------------------------------------------------------
+    # Symmetry plane (rewritten 2026-12-01, see find_symmetry_plane docstring).
+    # Tunables: all distances are relative to the specimen's RMS radius, so the
+    # symmetric / not-symmetric decision no longer depends on scan resolution.
+    # ------------------------------------------------------------------
+    SYMMETRY_COVERAGE_THRESHOLD = 0.90      # share of surface whose mirror lands on the surface
+    SYMMETRY_RELATIVE_TOLERANCE = 0.03      # mirror tolerance = 3 % of the RMS radius ...
+    SYMMETRY_MIN_TOLERANCE_VOXELS = 2.0     # ... but never below 2 voxels (marching-cubes noise)
+    SYMMETRY_TRIM_QUANTILE = 0.80           # mirror-ICP fits the best-matching 80 % of points
+    SYMMETRY_DEGENERATE_EIGEN_RATIO = 0.75  # two PCA variances this close: search between them
+    SYMMETRY_FIT_POINTS = 8000              # points per candidate fit
+    SYMMETRY_POLISH_POINTS = 30000          # points for the final fit of the winning plane
+    SYMMETRY_TARGET_POINTS = 80000          # surface samples the mirrored points are matched to
+    SYMMETRY_MIN_RELATIVE_EXTENT = 0.30     # tube guard (see find_symmetry_plane)
+
+    def _symmetry_surface_samples(self, vertices, faces, requests):
+        """
+        Area-uniform points on the surface, deterministic (fixed seeds) so a rerun on
+        the same mesh gives the same plane. Vertex density follows the mesher
+        (decimated or adaptive preserved meshes are far from uniform), which would
+        bias the centroid, the PCA and the mirror fit toward densely meshed regions.
+
+        requests: [(count, seed), ...]; returns one (count, 3) array per request.
+        Face areas are computed once, in chunks (marching-cubes meshes of large scans
+        have tens of millions of faces; whole-array corner copies cost GBs).
+        Falls back to a seeded vertex subset when faces are missing or degenerate.
+        """
+        vertices = np.asarray(vertices, dtype=np.float64)
+        faces = np.asarray(faces, dtype=np.int64) if faces is not None else np.zeros((0, 3), dtype=np.int64)
+        areas = None
+        if faces.ndim == 2 and faces.shape[1] == 3 and len(faces) > 0:
+            areas = np.empty(len(faces), dtype=np.float64)
+            chunk = 1_000_000
+            for f0 in range(0, len(faces), chunk):
+                f = faces[f0:f0 + chunk]
+                a = vertices[f[:, 0]]
+                areas[f0:f0 + chunk] = 0.5 * np.linalg.norm(
+                    np.cross(vertices[f[:, 1]] - a, vertices[f[:, 2]] - a), axis=1)
+            total = float(np.sum(areas))
+            if not (np.isfinite(total) and total > 0):
+                areas = None
+            else:
+                areas /= total
+        samples = []
+        for count, seed in requests:
+            rng = np.random.default_rng(seed)
+            count = int(count)
+            if areas is not None:
+                face_idx = faces[rng.choice(len(faces), size=count, p=areas)]
+                r1 = np.sqrt(rng.random(count))
+                r2 = rng.random(count)
+                samples.append((1.0 - r1)[:, None] * vertices[face_idx[:, 0]]
+                               + (r1 * (1.0 - r2))[:, None] * vertices[face_idx[:, 1]]
+                               + (r1 * r2)[:, None] * vertices[face_idx[:, 2]])
+            elif len(vertices) <= count:
+                samples.append(vertices)
+            else:
+                samples.append(vertices[rng.choice(len(vertices), size=count, replace=False)])
+        return samples
+
+    def _reflect_points(self, points, normal, point):
+        return points - 2.0 * ((points - point) @ normal)[:, None] * normal
+
+    def _mirror_icp_plane(self, fit_points, target_points, target_tree, normal, point,
+                          trim=None, max_iterations=40):
+        """
+        Mirror-ICP symmetry plane fit (Combès et al. 2008; the reflect-then-register
+        scheme used for skull midsagittal planes).
+
+        Each iteration reflects the points across the current plane, matches every
+        reflected point to its nearest surface sample, rigidly registers the
+        best-matching `trim` share of pairs (Kabsch), and composes reflection and
+        rigid transform into the improper isometry x -> A x + b. For a symmetric
+        shape that isometry is itself a reflection: its normal is the eigenvector of
+        sym(A) with eigenvalue ~ -1, and the midpoint of any point and its image lies
+        on the plane. Trimming keeps local asymmetries (damage, a displaced
+        mandible, an extra structure on one side, an open scan edge) out of the fit,
+        which plain PCA cannot do.
+
+        Returns (unit normal, plane point closest to the centroid of fit_points,
+        mirror distance of every fit point).
+        """
+        trim = self.SYMMETRY_TRIM_QUANTILE if trim is None else trim
+        n = np.asarray(normal, dtype=np.float64)
+        n = n / max(np.linalg.norm(n), 1e-12)
+        centroid = np.mean(fit_points, axis=0)
+        p0 = centroid - float((centroid - np.asarray(point, dtype=np.float64)) @ n) * n
+        scale = float(np.sqrt(np.mean(np.sum((fit_points - centroid) ** 2, axis=1)))) or 1.0
+        for _ in range(int(max_iterations)):
+            reflected = self._reflect_points(fit_points, n, p0)
+            dist, idx = target_tree.query(reflected, k=1)
+            keep = dist <= np.quantile(dist, trim)
+            if int(np.sum(keep)) < 10:
+                break
+            src = reflected[keep]
+            dst = target_points[idx[keep]]
+            src_c = src.mean(axis=0)
+            dst_c = dst.mean(axis=0)
+            u, _, vt = np.linalg.svd((src - src_c).T @ (dst - dst_c))
+            d = np.sign(np.linalg.det(vt.T @ u.T)) or 1.0
+            rot = vt.T @ np.diag([1.0, 1.0, d]) @ u.T          # proper rotation
+            trans = dst_c - rot @ src_c
+            # Composite x -> rot(reflect(x)) + trans = A x + b
+            A = rot @ (np.eye(3) - 2.0 * np.outer(n, n))
+            b = rot @ (2.0 * float(p0 @ n) * n) + trans
+            _, eigvecs = np.linalg.eigh(0.5 * (A + A.T))
+            n_new = eigvecs[:, 0]                                # eigenvalue ~ -1
+            if float(n_new @ n) < 0:
+                n_new = -n_new
+            mid = 0.5 * (centroid + (A @ centroid + b))
+            p_new = centroid - float((centroid - mid) @ n_new) * n_new
+            angle = float(np.degrees(np.arccos(np.clip(n_new @ n, -1.0, 1.0))))
+            shift = abs(float((p_new - p0) @ n_new))
+            n, p0 = n_new, p_new
+            if angle < 1e-3 and shift < 1e-6 * scale:
+                break
+        dist, _ = target_tree.query(self._reflect_points(fit_points, n, p0), k=1)
+        return n, p0, dist
+
     def find_symmetry_plane(self, vertices, faces, voxel_size=1.0):
         """
-        Find the symmetry plane of a mesh using PCA-based mirror coverage.
+        Find the bilateral symmetry plane of a mesh; None when it is not symmetric.
 
-        For each of the 3 principal axes of the vertex cloud, every vertex is
-        reflected across the plane through the centroid whose normal is that axis.
-        The fraction of original vertices whose reflected copy lands within
-        10 * voxel_size of the nearest original vertex is the "coverage" for that
-        axis.  If the best coverage is >= 90 % the mesh is considered symmetric
-        and that plane is returned; otherwise None is returned.
+        Rewritten 2026-12-01 (audit). The former version tried the three PCA axes
+        as plane normals through the vertex centroid and accepted the best one if
+        90 % of mirrored vertices landed within 10 voxels. Synthetic tests showed:
+        (a) the decision depended on resolution (a fixed 10-voxel tolerance), so the
+        same shape passed at one voxel size and fell back to random at another;
+        (b) PCA axes tilt 5-20 deg (even ~60 deg) when two variances are similar
+        (width ~ height) and the specimen has a 1-3 % one-sided asymmetry, and those
+        planes were still accepted; (c) the centroid is pulled sideways by any
+        asymmetry. Method now:
+
+          1. Area-uniform, seeded surface samples (deterministic).
+          2. Candidate normals: the 3 PCA axes, plus every 15 deg between two axes
+             whose variances are within SYMMETRY_DEGENERATE_EIGEN_RATIO (PCA cannot
+             separate them there).
+          3. Each candidate is refined by trimmed mirror-ICP (_mirror_icp_plane).
+          4. Score = coverage: share of samples whose mirror image lies within
+             max(3 % of RMS radius, 2 voxels) of the surface (scale-free). Best
+             coverage wins (ties: lower trimmed residual), then is polished on more
+             points.
+          5. Accept if coverage >= SYMMETRY_COVERAGE_THRESHOLD and the normal spans
+             >= 30 % of the largest extent (tube guard: a cylinder is mirror
+             symmetric across its cross-section, which is not bilateral symmetry).
+
+        Synthetic validation (resolutions 1x-5x): bilateral shapes with 0-10 % one-
+        sided asymmetry accepted at coverage 0.91-1.00, plane within 0.2-1.5 deg
+        (up to ~5 deg only for nearly circular cross-sections, where the plane is
+        geometrically ill-defined); a hemisected shape (0.48), a one-sided swelling
+        (0.73) and a tube were rejected, identically at every resolution.
 
         Parameters:
             vertices   (numpy.ndarray): Nx3 vertex coordinates
-            faces      (numpy.ndarray): Mx3 face indices (unused, kept for API compat)
-            voxel_size (float): edge length of one voxel in the same units as vertices
+            faces      (numpy.ndarray): Mx3 face indices (area weighting; may be None)
+            voxel_size (float): edge length of one voxel in the vertex units
 
         Returns:
-            dict with keys 'normal' and 'point', or None when not symmetric
+            dict with 'normal' (unit), 'point', 'coverage', 'tolerance',
+            'second_coverage' (best clearly different plane) and 'method',
+            or None when not symmetric.
         """
         from scipy.spatial import cKDTree
 
-        centroid = np.mean(vertices, axis=0)
-        centered = vertices - centroid
-
-        # PCA: eigenvectors of the covariance matrix give the 3 principal axes.
-        cov = np.cov(centered.T)
-        eigenvalues, eigenvectors = np.linalg.eigh(cov)
-        # eigh returns ascending order; reverse so PC0 is the largest variance axis.
-        order = np.argsort(eigenvalues)[::-1]
-        principal_components = eigenvectors[:, order].T  # shape (3, 3); rows are PCs
-
-        distance_threshold = 10.0 * voxel_size
-
-        best_coverage = 0.0
-        best_normal = None
-
-        for pc in principal_components:
-            # Signed distances of every vertex from the plane through centroid with normal=pc.
-            dots = centered @ pc
-
-            pos_mask = dots >= 0
-            neg_mask = dots < 0
-
-            pos_verts = centered[pos_mask]
-            neg_verts = centered[neg_mask]
-
-            if len(pos_verts) == 0 or len(neg_verts) == 0:
-                print("PC coverage: 0.000 (degenerate split)  normal: {}".format(pc))
-                continue
-
-            # Mirror the negative half to the positive side and vice versa.
-            # For a truly symmetric mesh, mirrored_neg ≈ pos_verts and mirrored_pos ≈ neg_verts.
-            mirrored_neg = neg_verts - 2.0 * np.outer(dots[neg_mask], pc)
-            mirrored_pos = pos_verts - 2.0 * np.outer(dots[pos_mask], pc)
-
-            # What fraction of mirrored_neg lands within threshold of the actual positive half?
-            tree_pos = cKDTree(pos_verts)
-            d_neg, _ = tree_pos.query(mirrored_neg, k=1)
-            cov_neg_to_pos = float(np.mean(d_neg < distance_threshold))
-
-            # What fraction of mirrored_pos lands within threshold of the actual negative half?
-            tree_neg = cKDTree(neg_verts)
-            d_pos, _ = tree_neg.query(mirrored_pos, k=1)
-            cov_pos_to_neg = float(np.mean(d_pos < distance_threshold))
-
-            # Use the average of both directions so that both halves must agree.
-            coverage = (cov_neg_to_pos + cov_pos_to_neg) / 2.0
-            print("PC coverage: {:.3f} (neg->pos {:.3f}, pos->neg {:.3f})  normal: {}".format(
-                coverage, cov_neg_to_pos, cov_pos_to_neg, pc))
-
-            if coverage > best_coverage:
-                best_coverage = coverage
-                best_normal = pc
-
-        SYMMETRY_COVERAGE_THRESHOLD = 0.90
-        if best_coverage < SYMMETRY_COVERAGE_THRESHOLD:
-            print("Mesh is not symmetric (best half-to-half coverage {:.3f} < {:.2f}); skipping.".format(
-                best_coverage, SYMMETRY_COVERAGE_THRESHOLD))
+        vertices = np.asarray(vertices, dtype=np.float64)
+        if len(vertices) < 50:
+            print("Symmetry plane: too few vertices ({}); skipping.".format(len(vertices)))
             return None
 
-        # Guard against cross-sectional tube symmetry.  For a tubular mesh the
-        # "symmetry" normal is perpendicular to the tube axis, so the mesh only
-        # spans the tube *diameter* in that direction — tiny compared to the tube
-        # length.  For true bilateral symmetry (skull, mandible, …) the symmetry
-        # normal direction spans a large fraction of the overall mesh extent.
-        dots_best  = centered @ best_normal
-        extent_best = float(np.max(dots_best) - np.min(dots_best))
-        max_extent  = max(
-            float(np.max(centered @ pc) - np.min(centered @ pc))
-            for pc in principal_components
-        )
+        target, fit, polish = self._symmetry_surface_samples(vertices, faces, (
+            (self.SYMMETRY_TARGET_POINTS, 1),
+            (self.SYMMETRY_FIT_POINTS, 2),
+            (self.SYMMETRY_POLISH_POINTS, 3),
+        ))
+        tree = cKDTree(target)
+
+        centroid = np.mean(target, axis=0)
+        centered = target - centroid
+        rms_radius = float(np.sqrt(np.mean(np.sum(centered ** 2, axis=1))))
+        tolerance = max(self.SYMMETRY_MIN_TOLERANCE_VOXELS * float(voxel_size),
+                        self.SYMMETRY_RELATIVE_TOLERANCE * rms_radius)
+
+        eigenvalues, eigenvectors = np.linalg.eigh(np.cov(centered.T))
+        order = np.argsort(eigenvalues)[::-1]
+        eigenvalues = eigenvalues[order]
+        axes = eigenvectors[:, order].T                     # rows: PC0 (largest) .. PC2
+
+        candidates = [axes[0], axes[1], axes[2]]
+        for i, j in ((0, 1), (1, 2), (0, 2)):
+            if eigenvalues[i] > 0 and eigenvalues[j] / eigenvalues[i] > self.SYMMETRY_DEGENERATE_EIGEN_RATIO:
+                for angle in np.radians(np.arange(15.0, 180.0, 15.0)):
+                    if np.isclose(angle, np.pi / 2):
+                        continue                            # already a PCA axis
+                    candidates.append(np.cos(angle) * axes[i] + np.sin(angle) * axes[j])
+        print("Symmetry plane: {} candidate normals, tolerance {:.4f} ({:.2f} voxels, RMS radius {:.4f})".format(
+            len(candidates), tolerance, tolerance / max(float(voxel_size), 1e-12), rms_radius))
+
+        results = []
+        for candidate in candidates:
+            n, p, dist = self._mirror_icp_plane(fit, target, tree, candidate, centroid)
+            coverage = float(np.mean(dist < tolerance))
+            residual = float(np.sqrt(np.mean(np.sort(dist)[:max(1, int(0.8 * len(dist)))] ** 2)))
+            results.append((coverage, residual, n, p))
+        results.sort(key=lambda r: (-r[0], r[1]))
+        for coverage, residual, n, _ in results[:4]:
+            print("  candidate coverage {:.3f}, trimmed residual {:.4f}, normal {}".format(coverage, residual, n))
+
+        best_normal, best_point = results[0][2], results[0][3]
+        # Best plane at least 10 deg away from the winner (ambiguity report only).
+        second = [r for r in results[1:] if abs(float(r[2] @ best_normal)) < np.cos(np.radians(10.0))]
+        second_coverage = float(second[0][0]) if second else 0.0
+
+        best_normal, best_point, dist = self._mirror_icp_plane(polish, target, tree, best_normal, best_point)
+        best_coverage = float(np.mean(dist < tolerance))
+        print("Symmetry plane polished: coverage {:.3f} (next distinct plane {:.3f}), normal {}".format(
+            best_coverage, second_coverage, best_normal))
+        if best_coverage - second_coverage < 0.03:
+            print("WARNING: symmetry plane is ambiguous (two different planes fit about equally well)")
+
+        if best_coverage < self.SYMMETRY_COVERAGE_THRESHOLD:
+            print("Mesh is not symmetric (coverage {:.3f} < {:.2f}); skipping.".format(
+                best_coverage, self.SYMMETRY_COVERAGE_THRESHOLD))
+            return None
+
+        # Tube guard: a tubular mesh is mirror symmetric across planes containing
+        # its axis, but only spans the tube *diameter* along that normal. True
+        # bilateral symmetry (skull, mandible, ...) spans a large fraction of the
+        # overall extent along the symmetry normal.
+        extent_best = float(np.ptp(centered @ best_normal))
+        max_extent = max(float(np.ptp(centered @ pc)) for pc in axes)
         relative_extent = extent_best / max_extent if max_extent > 0 else 0.0
         print("Symmetry normal relative extent: {:.3f}  (extent {:.1f} / max {:.1f})".format(
             relative_extent, extent_best, max_extent))
-
-        MIN_RELATIVE_EXTENT = 0.30  # symmetry normal must span >= 30 % of overall mesh size
-        if relative_extent < MIN_RELATIVE_EXTENT:
+        if relative_extent < self.SYMMETRY_MIN_RELATIVE_EXTENT:
             print("Symmetry is only cross-sectional (relative extent {:.3f} < {:.2f}); skipping.".format(
-                relative_extent, MIN_RELATIVE_EXTENT))
+                relative_extent, self.SYMMETRY_MIN_RELATIVE_EXTENT))
             return None
 
-        print("Symmetric plane found: normal={}, coverage={:.3f}".format(best_normal, best_coverage))
+        print("Symmetric plane found: normal={}, point={}, coverage={:.3f}".format(
+            best_normal, best_point, best_coverage))
         return {
             'normal': best_normal,
-            'point': centroid,
+            'point': best_point,
+            'coverage': best_coverage,
+            'tolerance': float(tolerance),
+            'second_coverage': second_coverage,
+            'method': 'mirror_icp_v2',
         }
+
+    def _symmetry_plane_metadata(self, symmetry_plane):
+        """JSON-safe record of the plane (normal, point, coverage, tolerance, method)."""
+        record = {
+            'normal': np.asarray(symmetry_plane['normal'], dtype=float).tolist(),
+            'point': np.asarray(symmetry_plane['point'], dtype=float).tolist(),
+        }
+        for key in ('coverage', 'second_coverage', 'tolerance'):
+            if symmetry_plane.get(key) is not None:
+                record[key] = float(symmetry_plane[key])
+        if symmetry_plane.get('method'):
+            record['method'] = str(symmetry_plane['method'])
+        return record
+
+    def symmetry_plane_coverage(self, vertices, faces, symmetry_plane, tolerance):
+        """Coverage (see find_symmetry_plane) of a given plane, on the same seeded samples."""
+        from scipy.spatial import cKDTree
+        target, polish = self._symmetry_surface_samples(vertices, faces, (
+            (self.SYMMETRY_TARGET_POINTS, 1),
+            (self.SYMMETRY_POLISH_POINTS, 3),
+        ))
+        n = self._plane_unit_normal(symmetry_plane)
+        p = np.asarray(symmetry_plane['point'], dtype=np.float64).reshape(3)
+        dist, _ = cKDTree(target).query(self._reflect_points(polish, n, p), k=1)
+        return float(np.mean(dist < float(tolerance)))
 
     def _refine_symmetry_plane_midline_weighted(self, vertices, symmetry_plane, unit):
         """
@@ -12415,7 +13222,17 @@ class RandomLandmarkingView(APIView):
         symmetry_plane = self.find_symmetry_plane(vertices, faces, voxel_size=unit)
         if symmetry_plane is None:
             return None, None, None
-        symmetry_plane = self._refine_symmetry_plane_midline_weighted(vertices, symmetry_plane, unit)
+        # The midline-weighted refinement (tuned for open preserved meshes) is kept, but
+        # since 2026-12-01 it only replaces the mirror-ICP plane when it mirrors the
+        # surface at least as well (same seeded samples and tolerance); its balance term
+        # can otherwise pull the plane toward an even vertex split on one-sided scans.
+        refined = self._refine_symmetry_plane_midline_weighted(vertices, symmetry_plane, unit)
+        refined_coverage = self.symmetry_plane_coverage(vertices, faces, refined, symmetry_plane['tolerance'])
+        print("Midline-weighted refinement coverage {:.3f} vs mirror-ICP {:.3f}".format(
+            refined_coverage, symmetry_plane['coverage']))
+        if refined_coverage >= symmetry_plane['coverage']:
+            symmetry_plane = dict(symmetry_plane, normal=refined['normal'], point=refined['point'],
+                                  coverage=refined_coverage, method='mirror_icp_v2+midline_refined')
 
         left_vertices, left_faces, right_vertices, right_faces = self.split_mesh(vertices, faces, symmetry_plane)
         if len(left_faces) < 10 or len(right_faces) < 10:
@@ -12464,6 +13281,11 @@ class RandomLandmarkingView(APIView):
         filename = request.data['filename']
         edit_lossy = request.data['edit']
         num_landmarks = request.data['num_landmarks']
+        # Landmark schemes: random landmarks replace the ACTIVE scheme's set only.
+        try:
+            scheme_id = resolve_request_scheme(request, directory)
+        except LandmarkSchemeError as exc:
+            return scheme_error_response(exc)
         steps = self.PROGRESS_STEPS
         _send_step_progress(0, steps, 'Random landmarking', filename)
         _send_step_progress(1, steps, 'Loading scan', filename)
@@ -12513,16 +13335,16 @@ class RandomLandmarkingView(APIView):
                 {'position': list(map(float, lm)), 'landmark_type': 'main'}
                 for lm in landmarks
             ]
-            landmarks_path = os.path.join(directory, sub_path, edit_base + "_landmarks.json")
+            landmarks_path = os.path.join(directory, sub_path, landmarks_filename(edit_base, scheme_id))
             atomic_write_json(landmarks_path, landmarks_serializable, indent=4)
 
-            distances_path = os.path.join(directory, sub_path, edit_base + "_landmark_distances.json")
+            distances_path = os.path.join(directory, sub_path, distances_filename(edit_base, scheme_id))
             atomic_write_json(distances_path, {
                     'distances': distances_residual.tolist(),
                     'snap_distance': snap_mag.tolist(),
                 }, indent=4)
 
-            json_metadata['landmarks'] = {
+            json_metadata[landmarks_metadata_key(scheme_id)] = {
                 'num_landmarks': int(len(landmarks)),
                 'mean_distance': float(np.mean(distances_residual)),
                 'std_distance': float(np.std(distances_residual)),
@@ -12537,16 +13359,21 @@ class RandomLandmarkingView(APIView):
                 'snap_source': 'preserved_mesh_ply',
             }
             if symmetry_plane is not None:
-                json_metadata['landmarks']['symmetry_plane'] = {
-                    'normal': np.asarray(symmetry_plane['normal'], dtype=float).tolist(),
-                    'point': np.asarray(symmetry_plane['point'], dtype=float).tolist(),
-                }
+                json_metadata[landmarks_metadata_key(scheme_id)]['symmetry_plane'] = \
+                    self._symmetry_plane_metadata(symmetry_plane)
             if icp_transform is not None:
-                json_metadata['landmarks']['symmetry_icp_transform'] = np.asarray(icp_transform, dtype=float).tolist()
+                json_metadata[landmarks_metadata_key(scheme_id)]['symmetry_icp_transform'] = np.asarray(icp_transform, dtype=float).tolist()
             atomic_write_json(json_path, json_metadata, indent=4)
 
+            # The message says which mode ran (shown in the viewer's snackbar).
+            if symmetry_plane is not None:
+                message = ('Symmetric specimen: {} landmarks placed on one side and mirrored '
+                           '(symmetry coverage {:.0%}).').format(len(landmarks), symmetry_plane['coverage'])
+            else:
+                message = ('Specimen not symmetric enough to mirror: {} random surface '
+                           'landmarks placed.').format(len(landmarks))
             return Response(
-                {'message': 'Random landmarking applied to preserved mesh successfully'},
+                {'message': message, 'mode': random_mode},
                 status=status.HTTP_200_OK
             )
 
@@ -12559,7 +13386,10 @@ class RandomLandmarkingView(APIView):
         nifti_data = nifti_voxels(nifti_img, original_dtype)
 
         # Get threshold from json metadata
-        threshold = json_metadata['threshold']
+        # Threshold of this edit (per-edit thresholds; rigidAlignment.resolve_edit_threshold).
+        threshold = resolve_edit_threshold(
+            json_metadata, os.path.dirname(json_path), filename, edit
+        )
 
         # Validate data before marching cubes (mirrors distance_analysis pattern)
         if np.any(np.isnan(nifti_data)) or np.any(np.isinf(nifti_data)):
@@ -12570,12 +13400,23 @@ class RandomLandmarkingView(APIView):
                 threshold, data_min, data_max))
             threshold = float(np.clip(threshold, data_min, data_max))
 
+        # Voxel size of THIS edit (fix 2026-12-01). Rigid alignment overwrites the global
+        # 'voxel_size' with the reference spacing and keeps the native one in
+        # 'alignment_previous_voxel_size'; raw volumes and edits before the first _aligned
+        # edit are still at the native spacing. Reading json_metadata['voxel_size'] here
+        # built the mesh, the symmetry plane, the ANTs halves and the saved landmarks at the
+        # wrong scale for those edits (landmarks off the mesh the viewer and Snap show,
+        # both of which use voxel_size_for_edit_stem). Every spacing below uses vs.
+        vs = float(voxel_size_for_edit_stem(
+            json_metadata, edit, filename, scan_dir=os.path.join(directory, sub_path)
+        ))
+
         # Marching cubes to get the surface mesh
         _send_step_progress(2, steps, 'Building surface mesh', filename)
         volume = gaussian_filter(nifti_data, sigma=1.0)
 
         # Apply the Marching Cubes algorithm to extract the mesh's vertices and faces from the volume data
-        vertices, faces, _, _ = measure.marching_cubes(volume, level=threshold, spacing=(json_metadata['voxel_size'], json_metadata['voxel_size'], json_metadata['voxel_size']))
+        vertices, faces, _, _ = measure.marching_cubes(volume, level=threshold, spacing=(vs, vs, vs))
         # The smoothed volume is only needed for marching cubes.
         del volume
 
@@ -12584,10 +13425,9 @@ class RandomLandmarkingView(APIView):
 
         # Find the symmetry plane; returns None when mesh is not sufficiently symmetric.
         _send_step_progress(3, steps, 'Finding symmetry plane', filename)
-        symmetry_plane = self.find_symmetry_plane(vertices, faces, voxel_size=json_metadata['voxel_size'])
+        symmetry_plane = self.find_symmetry_plane(vertices, faces, voxel_size=vs)
 
         if symmetry_plane is None:
-            vs = float(json_metadata['voxel_size'])
             outer_v, outer_f = self._resolve_outer_mesh(vertices, faces)
             print("Non-symmetric: {} landmarks (outer snap + metrics)".format(num_landmarks))
             _send_step_progress(5, steps, 'Placing landmarks', filename)
@@ -12606,7 +13446,7 @@ class RandomLandmarkingView(APIView):
                 {'position': list(map(float, lm)), 'landmark_type': 'main'}
                 for lm in landmarks
             ]
-            landmarks_path = os.path.join(directory, sub_path, edit_base + "_landmarks.json")
+            landmarks_path = os.path.join(directory, sub_path, landmarks_filename(edit_base, scheme_id))
             atomic_write_json(landmarks_path, landmarks_serializable, indent=4)
 
             mean_distance = float(np.mean(distances_residual))
@@ -12620,10 +13460,10 @@ class RandomLandmarkingView(APIView):
                 'distances': distances_residual.tolist(),
                 'snap_distance': snap_mag.tolist(),
             }
-            distances_path = os.path.join(directory, sub_path, edit_base + "_landmark_distances.json")
+            distances_path = os.path.join(directory, sub_path, distances_filename(edit_base, scheme_id))
             atomic_write_json(distances_path, distances_dict, indent=4)
 
-            json_metadata['landmarks'] = {
+            json_metadata[landmarks_metadata_key(scheme_id)] = {
                 'num_landmarks': int(num_landmarks),
                 'mean_distance': mean_distance,
                 'std_distance': std_distance,
@@ -12639,11 +13479,11 @@ class RandomLandmarkingView(APIView):
             atomic_write_json(json_path, json_metadata, indent=4)
 
             return Response(
-                {'message': 'Random surface landmarking applied (non-symmetric mesh)'},
+                {'message': ('Specimen not symmetric enough to mirror: {} random surface '
+                             'landmarks placed.').format(len(landmarks)),
+                 'mode': 'random_surface'},
                 status=status.HTTP_200_OK
             )
-
-        vs = float(json_metadata['voxel_size'])
 
         outer_vertices, outer_faces = self._resolve_outer_mesh(vertices, faces)
         print("Symmetry path: outer shell {} faces".format(len(outer_faces)))
@@ -12732,7 +13572,7 @@ class RandomLandmarkingView(APIView):
             {'position': list(map(float, lm)), 'landmark_type': 'main'}
             for lm in landmarks
         ]
-        landmarks_path = os.path.join(directory, sub_path, edit_base + "_landmarks.json")
+        landmarks_path = os.path.join(directory, sub_path, landmarks_filename(edit_base, scheme_id))
         atomic_write_json(landmarks_path, landmarks_serializable, indent=4)
 
         mean_distance = float(np.mean(distances_residual))
@@ -12746,10 +13586,10 @@ class RandomLandmarkingView(APIView):
             'distances': distances_residual.tolist(),
             'snap_distance': snap_mag.tolist(),
         }
-        distances_path = os.path.join(directory, sub_path, edit_base + "_landmark_distances.json")
+        distances_path = os.path.join(directory, sub_path, distances_filename(edit_base, scheme_id))
         atomic_write_json(distances_path, distances_dict, indent=4)
 
-        json_metadata['landmarks'] = {
+        json_metadata[landmarks_metadata_key(scheme_id)] = {
             'num_landmarks': int(len(landmarks)),
             'mean_distance': mean_distance,
             'std_distance': std_distance,
@@ -12761,10 +13601,17 @@ class RandomLandmarkingView(APIView):
             'snapped_std_distance': float(np.std(snap_mag)),
             'edit_name': edit_base,
             'mode': 'symmetry_mirror',
+            # Provenance (2026-12-01): the plane the landmarks were mirrored across, in the
+            # stored (array-order) mm frame of this edit, as the preserved-mesh path records.
+            'symmetry_plane': self._symmetry_plane_metadata(symmetry_plane),
         }
         atomic_write_json(json_path, json_metadata, indent=4)
 
-        return Response({'message': 'Automatic landmarking applied successfully'}, status=status.HTTP_200_OK)
+        return Response({
+            'message': ('Symmetric specimen: {} landmarks placed on one side and mirrored '
+                        '(symmetry coverage {:.0%}).').format(len(landmarks), symmetry_plane['coverage']),
+            'mode': 'symmetry_mirror',
+        }, status=status.HTTP_200_OK)
 
 
 def resolve_landmark_edit_stem(directory, sub_path, filename, edit):
@@ -12805,14 +13652,19 @@ class GetLandmarksView(APIView):
         directory = request.data['directory']
         filename = request.data['filename']
         edit = request.data['edit']
+        # Landmark schemes: load the active scheme's set (main = legacy file names).
+        try:
+            scheme_id = resolve_request_scheme(request, directory)
+        except LandmarkSchemeError as exc:
+            return scheme_error_response(exc)
 
         # Load the landmarks from the json file
         sub_path = atlas_sub_path(directory) if filename == "atlas" else "extracted/"+filename
         edit_stem = resolve_landmark_edit_stem(directory, sub_path, filename, edit)
         if edit_stem and edit_stem != filename:
-            landmarks_path = os.path.join(directory, sub_path, edit_stem + "_landmarks.json")
+            landmarks_path = os.path.join(directory, sub_path, landmarks_filename(edit_stem, scheme_id))
         else:
-            landmarks_path = os.path.join(directory, sub_path, filename + "_landmarks.json")
+            landmarks_path = os.path.join(directory, sub_path, landmarks_filename(filename, scheme_id))
 
         # If the landmarks file does not exist, return a 422 error with the message "Landmarks file not found"
         if not os.path.exists(landmarks_path):
@@ -12860,9 +13712,9 @@ class GetLandmarksView(APIView):
 
         # Load the distances from the json file
         if edit_stem and edit_stem != filename:
-            distances_path = os.path.join(directory, sub_path, edit_stem + "_landmark_distances.json")
+            distances_path = os.path.join(directory, sub_path, distances_filename(edit_stem, scheme_id))
         else:
-            distances_path = os.path.join(directory, sub_path, filename + "_landmark_distances.json")
+            distances_path = os.path.join(directory, sub_path, distances_filename(filename, scheme_id))
 
         if not os.path.exists(distances_path):
             distances = False
@@ -12961,6 +13813,11 @@ class GetAverageSnappedDistancesView(APIView):
         print("Getting average snapped distances from all subjects")
         directory = request.data.get('directory')
         filename = request.data.get('filename')
+        # Landmark schemes: the heatmap averages the active scheme's distances only.
+        try:
+            scheme_id = resolve_request_scheme(request, directory)
+        except LandmarkSchemeError as exc:
+            return scheme_error_response(exc)
 
         extracted_path = os.path.join(directory, "extracted")
         if not os.path.exists(extracted_path):
@@ -12988,13 +13845,13 @@ class GetAverageSnappedDistancesView(APIView):
                 continue  # Exclude subjects marked as faulty
 
             # Find latest landmarks file by modification time
-            landmarks_files = glob.glob(os.path.join(subject_dir, f"{subject}*_landmarks.json"))
+            landmarks_files = glob.glob(os.path.join(subject_dir, landmarks_filename(f"{subject}*", scheme_id)))
             if not landmarks_files:
                 continue
             latest_landmarks_file = sorted(landmarks_files, key=os.path.getmtime)[-1]
 
             # Derive landmark distances path
-            distances_path = latest_landmarks_file.replace("_landmarks.json", "_landmark_distances.json")
+            distances_path = landmarks_to_distances_name(latest_landmarks_file, scheme_id)
             if not os.path.exists(distances_path):
                 continue
 
@@ -13055,6 +13912,11 @@ class CohortLandmarkSnapDistancesView(APIView):
         directory = request.data.get('directory')
         exclude = request.data.get('exclude') or request.data.get('filename') or ''
         exclude = str(exclude or '').strip()
+        # Landmark schemes: residuals of the active scheme only.
+        try:
+            scheme_id = resolve_request_scheme(request, directory)
+        except LandmarkSchemeError as exc:
+            return scheme_error_response(exc)
 
         extracted_path = os.path.join(directory, "extracted")
         if not os.path.exists(extracted_path):
@@ -13093,19 +13955,19 @@ class CohortLandmarkSnapDistancesView(APIView):
             if metadata.get('faulty', False):
                 continue
 
-            lm_meta = metadata.get('landmarks') if isinstance(metadata.get('landmarks'), dict) else {}
+            lm_meta = metadata.get(landmarks_metadata_key(scheme_id)) if isinstance(metadata.get(landmarks_metadata_key(scheme_id)), dict) else {}
             edit_name = lm_meta.get('edit_name') if isinstance(lm_meta, dict) else None
             distances_path = None
             if edit_name:
-                candidate = os.path.join(subject_dir, f"{edit_name}_landmark_distances.json")
+                candidate = os.path.join(subject_dir, distances_filename(edit_name, scheme_id))
                 if os.path.isfile(candidate):
                     distances_path = candidate
             if distances_path is None:
-                landmarks_files = glob.glob(os.path.join(subject_dir, f"{subject}*_landmarks.json"))
+                landmarks_files = glob.glob(os.path.join(subject_dir, landmarks_filename(f"{subject}*", scheme_id)))
                 if not landmarks_files:
                     continue
                 latest_landmarks_file = sorted(landmarks_files, key=os.path.getmtime)[-1]
-                distances_path = latest_landmarks_file.replace("_landmarks.json", "_landmark_distances.json")
+                distances_path = landmarks_to_distances_name(latest_landmarks_file, scheme_id)
             if not distances_path or not os.path.isfile(distances_path):
                 continue
 
@@ -13169,6 +14031,11 @@ class GetLandmarkHistogramView(APIView):
         directory = request.data.get('directory')
         filename = request.data.get('filename')
         landmark_index = request.data.get('landmark_index')
+        # Landmark schemes: landmark indices are only comparable within one scheme.
+        try:
+            scheme_id = resolve_request_scheme(request, directory)
+        except LandmarkSchemeError as exc:
+            return scheme_error_response(exc)
 
         if landmark_index is None:
             return Response({'error': 'landmark_index required'}, status=status.HTTP_400_BAD_REQUEST)
@@ -13196,12 +14063,12 @@ class GetLandmarkHistogramView(APIView):
             if metadata.get('faulty', False):
                 continue  # Exclude subjects marked as faulty
 
-            landmarks_files = glob.glob(os.path.join(subject_dir, f"{subject}*_landmarks.json"))
+            landmarks_files = glob.glob(os.path.join(subject_dir, landmarks_filename(f"{subject}*", scheme_id)))
             if not landmarks_files:
                 continue
             latest_landmarks_file = sorted(landmarks_files, key=os.path.getmtime)[-1]
 
-            distances_path = latest_landmarks_file.replace("_landmarks.json", "_landmark_distances.json")
+            distances_path = landmarks_to_distances_name(latest_landmarks_file, scheme_id)
             if not os.path.exists(distances_path):
                 continue
 
@@ -13268,6 +14135,18 @@ class DeleteExtractedScanView(APIView):
         return Response({'message': 'Extracted scan deleted.'}, status=status.HTTP_200_OK)
 
 
+def _delete_propagates_linked(request):
+    """
+    Deletes follow the link group unless the request says propagate_linked=false (the
+    same opt-out the batch tools take). Only edits whose provenance ties them to the
+    deleted edit are touched; see DeleteEditView._linked_delete_partners.
+    """
+    value = request.data.get('propagate_linked', True)
+    if isinstance(value, str):
+        return value.strip().lower() not in ('false', '0', 'no', 'off')
+    return bool(value)
+
+
 class DeleteEditRangeView(APIView):
     """
     Delete a subject's edits from the last one down to a chosen edit, or down to and
@@ -13304,7 +14183,8 @@ class DeleteEditRangeView(APIView):
     # (the decorator below). The per-step DeleteEditView / DeleteExtractedScanView calls open
     # their own transaction on the same subject, which joins this one, and an error response
     # from any step is returned from here, so the decorator rolls back every step.
-    @crash_safe_view('delete_edit_range', lambda request: request_subjects(request, 'filename'))
+    @crash_safe_view('delete_edit_range', lambda request: request_subjects(
+        request, 'filename', linked=_delete_propagates_linked(request)))
     def post(self, request):
         directory = request.data.get('directory')
         filename = request.data.get('filename')
@@ -13339,6 +14219,8 @@ class DeleteEditRangeView(APIView):
                 break
             response = DeleteEditView().post(SimpleNamespace(data={
                 'directory': directory, 'filename': filename, 'edit': str(top),
+                # Each step also deletes the linked edits made by the same operation.
+                'propagate_linked': _delete_propagates_linked(request),
             }))
             if getattr(response, 'status_code', 200) >= 400:
                 return response
@@ -13403,9 +14285,106 @@ class DeleteEditView(APIView):
     # Adding a new derivative file? Write it from this method (or a helper it calls)
     # with an atomic_* helper; if it lands in another subject, add that subject to
     # the list the decorator resolves.
-    @crash_safe_view('delete_edit', lambda request: request_subjects(request, 'filename'))
+    #
+    # Linked groups (2026-11-30): the transaction covers the whole link group, because a
+    # delete on one member also deletes the edits the same linked operation wrote on the
+    # other members (see _linked_delete_partners). Before this, a delete never reached
+    # linked scans: a main's crop or rotation deleted and redone left its children with
+    # the old edit, and every later replay was applied to a diverged chain.
+    @crash_safe_view('delete_edit', lambda request: request_subjects(
+        request, 'filename', linked=_delete_propagates_linked(request)))
     def post(self, request):
-        
+        directory = request.data.get('directory')
+        filename = request.data.get('filename')
+        edit = request.data.get('edit')
+        partners = []
+        if (directory and filename and filename != "atlas" and edit is not None
+                and _delete_propagates_linked(request)):
+            try:
+                partners = self._linked_delete_partners(directory, filename, edit)
+            except Exception as partner_err:
+                print(f"Warning: could not resolve linked edits to delete with {filename} edit {edit}: {partner_err}")
+                partners = []
+
+        response = self._delete_one(request)
+        if getattr(response, 'status_code', 200) >= 400:
+            return response
+        if directory and filename and filename != "atlas" and edit is not None:
+            self._forget_deleted_edit_op(directory, filename)
+
+        if not partners:
+            return response
+        linked_results = []
+        for member, member_stem in partners:
+            member_number = edit_number_and_kind(member, member_stem)[0]
+            member_response = self._delete_one(SimpleNamespace(data={
+                'directory': directory, 'filename': member, 'edit': str(member_number),
+            }))
+            if getattr(member_response, 'status_code', 200) >= 400:
+                reason = (getattr(member_response, 'data', None) or {}).get('error') or 'delete failed'
+                # One transaction for the group: a member that cannot follow undoes them all.
+                return Response(
+                    {'error': f"Could not delete the matching edit {member_number} of linked scan {member}: {reason}"},
+                    status=getattr(member_response, 'status_code', status.HTTP_500_INTERNAL_SERVER_ERROR),
+                )
+            self._forget_deleted_edit_op(directory, member)
+            linked_results.append({'scan_name': member, 'status': 'success', 'edit': member_number})
+        print(f"\033[91malso deleted the matching edits of linked scans: {linked_results}\033[0m")
+        data = dict(getattr(response, 'data', None) or {})
+        data['linked_propagation'] = linked_results
+        return Response(data, status=response.status_code)
+
+    @staticmethod
+    def _linked_delete_partners(directory, filename, edit):
+        """
+        Members of filename's link group whose newest edit came from the same linked
+        operation as the edit being deleted: [(member, member_edit_stem), ...].
+
+        - Edits with provenance (linkedScans.linked_edit_ops, written since 2026-11-30)
+          match on op_id, whichever member is deleted from.
+        - Linked elastic (apply_linked_elastic_to_children) records elastic_from_linked
+          on each child; deleting the main's elastic also deletes those children's.
+        Edits made before provenance existed are never guessed at: they stay put.
+        """
+        stem = resolve_edit_stem(directory, filename, edit)
+        if not stem or stem == filename:
+            return []
+        partners = list(linked_op_partners(directory, filename, stem))
+        number, kind = edit_number_and_kind(filename, stem)
+        if kind == 'elastic' and is_linked_main(directory, filename):
+            group = get_link_group(directory, filename) or {}
+            known = {member for member, _ in partners}
+            for child in group.get('children', []):
+                if child in known:
+                    continue
+                child_meta = load_scan_metadata(directory, child) or {}
+                link = child_meta.get('elastic_from_linked') or {}
+                child_top = latest_edit_stem_any(directory, child)
+                if (link.get('main') == filename and link.get('main_elastic_edit') == stem
+                        and edit_number_and_kind(child, child_top)[1] == 'elastic'):
+                    partners.append((child, child_top))
+        return partners
+
+    @staticmethod
+    def _forget_deleted_edit_op(directory, scan_name):
+        """Drop provenance entries of edits no longer on disk (the one just deleted)."""
+        try:
+            json_path = os.path.join(directory, "extracted", scan_name, f"{scan_name}.json")
+            meta = load_scan_metadata(directory, scan_name)
+            if not meta or not load_linked_edit_ops(meta):
+                return
+            existing = set(list_edit_stems(directory, scan_name))
+            changed = False
+            for stem in list(load_linked_edit_ops(meta)):
+                if stem not in existing:
+                    changed = forget_linked_edit_op(meta, stem) or changed
+            if changed:
+                atomic_write_json(json_path, meta, indent=4)
+        except Exception as forget_err:
+            print(f"Warning: could not tidy linked edit provenance for {scan_name}: {forget_err}")
+
+    def _delete_one(self, request):
+        """Delete one subject's last edit (the original single-scan delete)."""
         directory = request.data['directory']
         filename = request.data['filename']
         edit = request.data['edit']
@@ -13468,8 +14447,15 @@ class DeleteEditView(APIView):
             )
 
             edit_payload_files = edit_files + lossy_files + mesh_edit_files
-            landmarks_files = glob.glob(os.path.join(scan_dir, f"{filename}_*_{edit}_*_landmarks.json"))
-            landmark_distances_files = glob.glob(os.path.join(scan_dir, f"{filename}_*_{edit}_*_landmark_distances.json"))
+            # Landmark schemes: deleting an edit removes its landmarks in EVERY scheme
+            # (the main-scheme glob alone would leave custom-scheme files orphaned).
+            landmarks_files = []
+            landmark_distances_files = []
+            for scheme_id in all_scheme_ids(directory):
+                landmarks_files += glob.glob(os.path.join(
+                    scan_dir, landmarks_filename(f"{filename}_*_{edit}_*", scheme_id)))
+                landmark_distances_files += glob.glob(os.path.join(
+                    scan_dir, distances_filename(f"{filename}_*_{edit}_*", scheme_id)))
             elastic_files = glob.glob(os.path.join(scan_dir, f"{filename}_*_{edit}_*.mat"))
             guidepoints_files = glob.glob(os.path.join(scan_dir, f"{filename}_*_{edit}_*_guidepoints.json"))
             guidepoints_reference_files = glob.glob(
@@ -13567,8 +14553,18 @@ class DeleteEditView(APIView):
                     except Exception as e:
                         print(f"Warning: could not update lossy_compression after delete: {e}")
 
+                # Which tool made the deleted edit: read from the part of each file name
+                # after the scan name ("_edit_3_aligned..."), never from the full path. A
+                # project or folder name containing a tool word (e.g. "adult_skulls_aligned")
+                # made every delete look like an alignment delete and wiped voxel_size.
+                def _edit_kind(token):
+                    return any(
+                        token in os.path.basename(file)[len(filename):]
+                        for file in edit_payload_files
+                    )
+
                 # Check if edit was an alignment by looking for "_aligned" in filenames
-                is_alignment = any("_aligned" in file for file in edit_payload_files)
+                is_alignment = _edit_kind("_aligned")
                 
                 # If it was an alignment, remove alignment metadata
                 if is_alignment:
@@ -13593,8 +14589,13 @@ class DeleteEditView(APIView):
                     scan_metadata['alignment_error'] = None
                     scan_metadata['alignment_calculated_parameters'] = None
                     scan_metadata['alignment_rigid_provenance'] = None
-                    if 'alignment_previous_voxel_size' in scan_metadata:
-                        scan_metadata['voxel_size'] = scan_metadata['alignment_previous_voxel_size']
+                    scan_metadata.pop('rigid_alignment_quality', None)  # rigidAlignmentQuality.RECORD_KEY
+                    # Restore the native spacing saved by the alignment. Only a real value:
+                    # the key stays in the metadata as null after an earlier restore (or a
+                    # second aligned edit), and copying that null wiped voxel_size.
+                    previous_voxel_size = scan_metadata.get('alignment_previous_voxel_size')
+                    if isinstance(previous_voxel_size, (int, float)) and previous_voxel_size > 0:
+                        scan_metadata['voxel_size'] = previous_voxel_size
                     scan_metadata['alignment_previous_voxel_size'] = None
                     # Subject-level ANTs/GPU rigid sidecar is not edit-numbered; remove it
                     # with the aligned edit so a later re-align cannot reuse a stale .mat.
@@ -13619,7 +14620,7 @@ class DeleteEditView(APIView):
                     atomic_write_json(json_path, scan_metadata, indent=4)
 
                 # Check if edit was an elastic registration by looking for "_elastic" in filenames
-                is_elastic = any("_elastic" in file for file in edit_payload_files)
+                is_elastic = _edit_kind("_elastic")
                 
                 # If it was an elastic registration, remove elastic registration metadata
                 if is_elastic:
@@ -13658,6 +14659,10 @@ class DeleteEditView(APIView):
                     scan_metadata['elastic_error'] = None
                     scan_metadata['elastic_to'] = None                        
                     scan_metadata['elastic_shift'] = None
+                    # Warp regularity (folding %) of the deleted edit's forward warp.
+                    scan_metadata.pop('elastic_regularity', None)
+                    # Linked child warped with its main's deformation: provenance goes with the edit.
+                    scan_metadata.pop('elastic_from_linked', None)
                     atomic_write_json(json_path, scan_metadata, indent=4)
                     
                     # If the atlas/atlas.json exists, open it and find the filename under atlas_subjects, then if found remove it
@@ -13668,7 +14673,7 @@ class DeleteEditView(APIView):
                             atlas_metadata['atlas_subjects'].remove(filename)
                             atomic_write_json(os.path.join(resolve_atlas_dir(directory), "atlas.json"), atlas_metadata, indent=4)
 
-                is_backfixed = any("_backfixed" in file for file in edit_payload_files)
+                is_backfixed = _edit_kind("_backfixed")
                 if is_backfixed:
                     with open(json_path, 'r') as jf:
                         scan_metadata = json.load(jf)
@@ -13687,30 +14692,39 @@ class DeleteEditView(APIView):
 
 
                 # Check if edit was a landmarks.json 
-                is_landmarks = any("_landmarks" in file for file in landmarks_files + landmark_distances_files)
-                # If so, remove the metadata associated with the landmarks entry in the main json metadata  
-                if is_landmarks:
+                # Landmark schemes: each scheme keeps its own summary key in the scan JSON
+                # ('landmarks' for main, 'landmarks_<id>' otherwise); reset each one whose
+                # files this edit held, unless the previous edit still has that scheme.
+                for scheme_id in all_scheme_ids(directory):
+                    is_landmarks = any(
+                        is_scheme_landmark_file(os.path.basename(file), scheme_id)
+                        for file in landmarks_files + landmark_distances_files
+                    )
+                    # If so, remove the metadata associated with the landmarks entry in the main json metadata  
+                    if not is_landmarks:
+                        continue
                     # Check if the previous edit has landmarks
                     has_previous_landmarks = False
                     if previous_edit is not None:
                         # Check if previous_edit file has corresponding landmarks
-                        landmarks_pattern = os.path.join(scan_dir, f"{filename}_*_{int(edit)-1}_*_landmarks.json")
+                        landmarks_pattern = os.path.join(scan_dir, landmarks_filename(f"{filename}_*_{int(edit)-1}_*", scheme_id))
                         has_previous_landmarks = bool(glob.glob(landmarks_pattern))
                     else:
                         # Check that the raw file has landmarks
-                        landmarks_pattern = os.path.join(scan_dir, f"{filename}_landmarks.json")
+                        landmarks_pattern = os.path.join(scan_dir, landmarks_filename(filename, scheme_id))
                         has_previous_landmarks = bool(glob.glob(landmarks_pattern))
-                    
+
                     # Only remove landmarks metadata if previous edit doesn't have landmarks
                     if not has_previous_landmarks:
                         with open(json_path, 'r') as jf:
                             scan_metadata = json.load(jf)
-                        if 'landmarks' in scan_metadata:
-                            scan_metadata['landmarks'] = None
+                        metadata_key = landmarks_metadata_key(scheme_id)
+                        if metadata_key in scan_metadata:
+                            scan_metadata[metadata_key] = None
                             atomic_write_json(json_path, scan_metadata, indent=4)
 
                 # Check if edit was a histogram matching by looking for "_histmatched" in filenames
-                is_histmatched = any("_histmatched" in file for file in edit_payload_files)
+                is_histmatched = _edit_kind("_histmatched")
                 if is_histmatched:
                     with open(json_path, 'r') as jf:
                         scan_metadata = json.load(jf)
@@ -13730,7 +14744,7 @@ class DeleteEditView(APIView):
 
                 # If an inserted _masked edit was deleted (the elastic at edit+1 has a pre-mask
                 # backup), restore that elastic and un-bump it back to the now-vacated slot.
-                is_masked = any("_masked" in file for file in edit_payload_files)
+                is_masked = _edit_kind("_masked")
                 if is_masked and is_inserted_mask:
                     next_edit_num = int(edit) + 1
 
@@ -13848,14 +14862,16 @@ class DeleteEditView(APIView):
                 tracked_remove(json_path)
             except:
                 pass
-            try:
-                tracked_remove(os.path.join(scan_dir, f"{filename}_landmark_distances.json"))
-            except:
-                pass
-            try:
-                tracked_remove(os.path.join(scan_dir, f"{filename}_landmarks.json"))
-            except:
-                pass
+            # Landmark schemes: the raw scan's landmarks of every scheme go with it.
+            for scheme_id in all_scheme_ids(directory):
+                try:
+                    tracked_remove(os.path.join(scan_dir, distances_filename(filename, scheme_id)))
+                except:
+                    pass
+                try:
+                    tracked_remove(os.path.join(scan_dir, landmarks_filename(filename, scheme_id)))
+                except:
+                    pass
 
             # If the folder is atlas and no edit, delete everything inside the folder
             if sub_path == "atlas":
@@ -13912,11 +14928,316 @@ def normalize_elastic_custom_options(request_data):
     }
 
 
+# Beta GPU elastic engines (quick_registration value → label for messages and errors).
+# See ElasticRegistrationView: they swap only the registration call for ANTs SyNOnly.
+GPU_ELASTIC_METHODS = {
+    'fireants': 'GPU elastic (FireANTs)',
+    'dinov3-elastic': 'DINOv3 elastic',
+}
+
+
 # Where each step of one subject's elastic registration starts, as a fraction of that
 # subject's share of the progress bar. The ANTs registration takes most of the time (minutes
 # per subject); composing/saving the warps, the threshold search and the final save follow.
 # Was an even 1/4 per step until 1.9.4, which left the bar crawling through the registration.
 ELASTIC_SCAN_SHARE = {"registration": 0.0, "saving_transforms": 0.8, "threshold": 0.9, "saving_outputs": 0.95}
+
+
+def _release_gpu_elastic_cache():
+    """
+    Hand PyTorch's cached CUDA memory back to the driver after a GPU elastic batch
+    (FireANTs / DINOv3 elastic). The caching allocator otherwise keeps several GB
+    reserved in the engine process after the last subject, which other programs
+    (and the GPU memory figures shown to the user) see as used. Never raises.
+    """
+    try:
+        import gc
+        import torch
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:  # noqa: BLE001 - housekeeping only
+        pass
+
+
+def _latest_registration_volume(directory, scan):
+    """Path of the scan's latest non-elastic edit (else its original NIfTI), or None."""
+    scan_dir = os.path.join(directory, "extracted", scan)
+    edit_files = glob.glob(os.path.join(scan_dir, f"{scan}_edit_*.nii.gz"))
+    latest = _select_latest_non_elastic_edit_file(edit_files, '_edit_') if edit_files else None
+    if latest:
+        return latest
+    original = os.path.join(scan_dir, f"{scan}.nii.gz")
+    return original if os.path.exists(original) else None
+
+
+def _registration_grid_for_preview(directory, reference, subjects=None):
+    """
+    (shape, spacing, source) of the elastic registration grid, from NIfTI headers only
+    (no volume is loaded). Every moving scan must share the reference grid
+    (ElasticRegistrationView enforces it), so the largest grid among the reference and
+    the subjects is the batch grid; for a preserved-mesh reference only the subjects
+    have volumes.
+    """
+    import nibabel as nib
+
+    candidates = [reference] + [s for s in (subjects or list_extracted_scan_names(directory)) if s != reference]
+    best = None
+    for scan in candidates:
+        path = _latest_registration_volume(directory, scan)
+        if not path:
+            continue
+        try:
+            header = nib.load(path).header
+        except Exception:  # noqa: BLE001 - unreadable header: skip this scan
+            continue
+        shape = tuple(int(n) for n in header.get_data_shape()[:3])
+        spacing = tuple(float(z) for z in header.get_zooms()[:3])
+        if best is None or np.prod(shape) > np.prod(best[0]):
+            best = (shape, spacing, os.path.basename(path))
+    if best is None:
+        return None
+    shape, spacing, source = best
+    # (No 512^3 shrink: GPU FireANTs plans any size itself since 2026-12-01.)
+    return shape, spacing, source
+
+
+class CpuAntsPlanPreviewView(APIView):
+    """
+    POST (read-only): CPU ANTs memory plan for a batch, before it runs (2026-12-01). Body:
+    {directory, reference, subjects?: [...], quick_registration, elastic_custom_options?:
+    {syn_metric, singleprecision}, use_mask?}. Response: antsWorker.plan_cpu_ants_grid
+    ({factor, grid, voxels, need_gb, budget_gb, available_gb, decision, ...}; factor 1.0 = full
+    resolution, else the automatic minimal shrink) plus registration_voxel_size and grid_source,
+    or {error} with 400 when not even a 64^3 grid fits.
+    """
+
+    def post(self, request):
+        data = request.data or {}
+        directory, reference = data.get('directory'), data.get('reference')
+        if not directory or not reference:
+            return Response({'error': 'directory and reference are required'}, status=status.HTTP_400_BAD_REQUEST)
+        subjects = data.get('subjects') if isinstance(data.get('subjects'), list) else None
+        grid = _registration_grid_for_preview(directory, reference, subjects)
+        if grid is None:
+            return Response({'error': 'No readable volume found to size the registration grid.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        shape, spacing, source = grid
+        quick = data.get('quick_registration')
+        custom = data.get('elastic_custom_options') if isinstance(data.get('elastic_custom_options'), dict) else {}
+        # Same metric / precision choice as ElasticRegistrationView's CPU memory plan.
+        metric = (antsWorker.ELASTIC_PRESET_METRICS.get(quick)
+                  or (custom.get('syn_metric', 'mattes') if quick == 'custom' else 'mattes'))
+        single = bool(custom.get('singleprecision', True)) if quick == 'custom' else True
+        try:
+            plan = antsWorker.plan_cpu_ants_grid(shape, metric, single=single, masked=bool(data.get('use_mask')))
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        f = float(plan['factor'])
+        plan['registration_voxel_size'] = [float(sp) / f for sp in spacing] if spacing is not None else None
+        plan['grid_source'] = source
+        return Response(plan, status=status.HTTP_200_OK)
+
+
+class GpuElasticPlanPreviewView(APIView):
+    """
+    POST (read-only): recommended GPU elastic (FireANTs) settings for a batch, before
+    it runs. Body: {directory, reference, subjects?: [...], gpu_elastic_options?: {...},
+    mask_needed?: bool|null (elastic questionnaire), priority?: 'speed'|'balanced'|
+    'accuracy', current?: {use_mask, use_fused_kernels, downscale_to_fit}}.
+
+    Response: gpuElastic.recommend_gpu_elastic_settings: {recommended: {use_mask,
+    use_fused_kernels, downscale_to_fit}, reasons: [...], predicted: {tier, need_gb,
+    voxel_size, grid, est_seconds_per_subject}, options: {lean, fused, lean_masked:
+    predicted memory / fit / downscaled voxel size each}, current: {fits, shortfall_gb,
+    ...} for the menu's present choice, free_vram_gb, budget_gb, fused_available, ...}
+    plus grid_source. 400 when no CUDA GPU / FireANTs or no readable volume.
+    The first call may take a few seconds (fused-kernel self-test, then cached).
+    """
+
+    def post(self, request):
+        from .gpuElastic import (GpuElasticError, ensure_gpu_elastic_cuda, normalize_gpu_elastic_options,
+                                 recommend_gpu_elastic_settings)
+        from .torchCompute import error_response_body
+
+        data = request.data or {}
+        directory = data.get('directory')
+        reference = data.get('reference')
+        if not directory or not reference:
+            return Response({'error': 'directory and reference are required'}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            device = ensure_gpu_elastic_cuda()
+        except GpuElasticError as exc:
+            return Response(error_response_body(exc), status=status.HTTP_400_BAD_REQUEST)
+        subjects = data.get('subjects') if isinstance(data.get('subjects'), list) else None
+        grid = _registration_grid_for_preview(directory, reference, subjects)
+        if grid is None:
+            return Response({'error': 'No readable volume found to size the registration grid.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        shape, spacing, source = grid
+        opts = normalize_gpu_elastic_options(data)
+        mask_needed = data.get('mask_needed', None)
+        mask_needed = None if mask_needed is None else bool(mask_needed)
+        priority = data.get('priority') if data.get('priority') in ('speed', 'balanced', 'accuracy') else None
+        current = data.get('current') if isinstance(data.get('current'), dict) else None
+        try:
+            result = recommend_gpu_elastic_settings(shape, spacing, opts, device, mask_needed=mask_needed,
+                                                    priority=priority, current=current)
+        except Exception as exc:  # noqa: BLE001 - advisory endpoint
+            return Response({'error': f'Could not compute the GPU plan: {exc}'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        result['grid_source'] = source
+        # Per-scan time of the recommended and of the current settings, from this machine's
+        # calibrated rates (elasticAutoBenchmark.estimate_scan_seconds: recipe work, double
+        # pass, per-scan overhead); the planner's fixed-rate figure stays as the fallback.
+        try:
+            from .elasticAutoBenchmark import estimate_scan_seconds
+
+            double_pass = bool(data.get('double_pass'))
+            full_vox = int(np.prod(shape))
+            pred = result.get('predicted') or {}
+            if pred.get('grid'):
+                result['predicted']['time'] = estimate_scan_seconds(
+                    device, pred['tier'], int(np.prod(pred['grid'])), full_vox,
+                    opts.get('scales') or [], opts.get('iterations') or [], double_pass,
+                    swap_level=int(pred.get('swap_level') or 0))
+            cur = result.get('current') or {}
+            if cur.get('grid'):
+                result['current']['time'] = estimate_scan_seconds(
+                    device, cur['tier'], int(np.prod(cur['grid'])), full_vox,
+                    opts.get('scales') or [], opts.get('iterations') or [], double_pass,
+                    swap_level=int(cur.get('swap_level') or 0))
+            # Downscale mode's Fastest / Finer choices: each with its own per-scan time.
+            for choice in (cur.get('downscale_choices') or []):
+                choice['time'] = estimate_scan_seconds(
+                    device, cur['tier'], int(choice['optimization_voxels']), full_vox,
+                    opts.get('scales') or [], opts.get('iterations') or [], double_pass,
+                    swap_level=int(choice.get('swap_level') or 0))
+        except Exception as exc:  # noqa: BLE001 - advisory
+            print(f"GPU elastic plan preview: per-scan time estimate failed ({exc})")
+        return Response(result, status=status.HTTP_200_OK)
+
+
+class ElasticAutoBenchmarkView(APIView):
+    """
+    POST: "Benchmark (automatic)" settings for GPU FireANTs elastic (pipeline/elasticAutoBenchmark.py).
+    Body: {directory, reference, subjects?: [...], priority?: 'speed'|'balanced'|'accuracy',
+    time_budget?: '5'|'10'|'confident', seed?: int, gpu_elastic_options?: {...}, dry_run?: bool
+    (measurements + candidates + ETA only), confirm?: bool (full-resolution confirmation, default true)}.
+
+    Read-only on the subjects: pilot warps live in the engine's temp folders and are deleted
+    after scoring. The report is also kept (atomic write, crash-safe protocol) in
+    <project>/atlas/cache/elastic_auto_benchmark/<reference>.json for the menu to reopen.
+    Progress goes over the usual progress channel (cancellable with the progress bar's cross).
+    """
+
+    def post(self, request):
+        from .elasticAutoBenchmark import AutoBenchmarkError, run_auto_benchmark
+        from .gpuElastic import GpuElasticError
+        from .torchCompute import error_response_body
+
+        data = request.data or {}
+        directory, reference = data.get('directory'), data.get('reference')
+        if not directory or not reference:
+            return Response({'error': 'directory and reference are required'}, status=status.HTTP_400_BAD_REQUEST)
+        channel_layer = get_channel_layer()
+
+        def progress(state):
+            if channel_layer is None:
+                return
+            async_to_sync(channel_layer.group_send)('progress_group', {
+                'type': 'send_progress',
+                'progress': float(state.get('fraction', 0.0)),
+                'scan_name': reference,
+                'custom_message': f"Elastic benchmark: {state.get('message', '')}",
+                # The progress consumer requires current / total in every message.
+                'current': int(state.get('current') or 0),
+                'total': int(state.get('total') or 0),
+            })
+
+        try:
+            result = run_auto_benchmark(
+                directory, reference,
+                subjects=data.get('subjects') if isinstance(data.get('subjects'), list) else None,
+                priority=data.get('priority'),
+                time_budget=str(data.get('time_budget', '10')),
+                seed=int(data.get('seed', 20261127)),
+                base_opts=data.get('gpu_elastic_options') if isinstance(data.get('gpu_elastic_options'), dict) else None,
+                confirm_full_resolution=bool(data.get('confirm', True)),
+                dry_run=bool(data.get('dry_run', False)),
+                flag_filter=normalize_flag_filter_value(data.get('flagFilter', 'off'), only_current_scan=False),
+                progress=progress,
+            )
+        except (AutoBenchmarkError, GpuElasticError) as exc:
+            return Response(error_response_body(exc), status=status.HTTP_400_BAD_REQUEST)
+        finally:
+            _release_gpu_elastic_cache()
+        if not result.get('seconds') is None and not data.get('dry_run'):
+            try:
+                cache_dir = os.path.join(directory, 'atlas', 'cache', 'elastic_auto_benchmark')
+                os.makedirs(cache_dir, exist_ok=True)
+                atomic_write_json(os.path.join(cache_dir, f'{reference}.json'), result, indent=2)
+            except OSError as exc:  # the report is still returned
+                result['cache_error'] = str(exc)
+        return Response(result, status=status.HTTP_200_OK)
+
+
+class GpuElasticStatusView(APIView):
+    """
+    GET: can the GPU elastic engines run here? Read-only, for the elastic menu's method cards
+    (GPU FireANTs SyN is recommended when a CUDA GPU is usable, and disabled with the reason
+    otherwise; FireANTs is not offered on the CPU, where it would be much slower than ANTs).
+
+    Response: {cuda: bool, device_name: str|None, total_memory_gb: float|None,
+               fireants_installed: bool, reason: str|None, fused_ops: {...}|None}; `reason` is
+    the same message the engine would fail with (torchCompute.select_torch_device), so the UI
+    can show it. `fused_ops` is pipeline/fusedOpsCheck.fused_ops_status (available, reason,
+    version, gpu, arch, torch, torch_cuda) plus `active` (FireANTs in this engine process is
+    bound to the kernels); the GPU elastic dialog shows the "Use fused CUDA kernels" checkbox
+    only when both are true. The first call runs the self-test in a child process (seconds,
+    then cached for the engine's lifetime).
+    """
+
+    def get(self, request):
+        status_info = {
+            'cuda': False,
+            'device_name': None,
+            'total_memory_gb': None,
+            'fireants_installed': False,
+            'reason': None,
+            'fused_ops': None,
+        }
+        try:
+            from .gpuElastic import GpuElasticError, ensure_gpu_elastic_cuda
+            try:
+                device = ensure_gpu_elastic_cuda()
+                import torch
+                props = torch.cuda.get_device_properties(device)
+                status_info.update({
+                    'cuda': True,
+                    'device_name': str(props.name),
+                    'total_memory_gb': round(props.total_memory / 1024 ** 3, 1),
+                    'fireants_installed': True,
+                })
+                try:
+                    from .fusedOpsCheck import fused_ops_status
+                    from .gpuElasticLean import fused_kernels_active
+                    fused = dict(fused_ops_status(device))
+                    fused['active'] = bool(fused.get('available')) and fused_kernels_active()
+                    status_info['fused_ops'] = fused
+                except Exception as fused_exc:  # status probe only
+                    status_info['fused_ops'] = {'available': False, 'active': False,
+                                                'reason': f"fused-kernel check failed: {fused_exc}"}
+            except GpuElasticError as exc:
+                status_info['reason'] = str(exc)
+                try:
+                    import fireants  # noqa: F401
+                    status_info['fireants_installed'] = True
+                except ImportError:
+                    pass
+        except Exception as exc:  # status probe only: never fail the menu
+            status_info['reason'] = f"GPU check failed: {exc}"
+        return Response(status_info, status=status.HTTP_200_OK)
 
 
 class ElasticRegistrationView(APIView):
@@ -13978,11 +15299,41 @@ class ElasticRegistrationView(APIView):
         use_distance_map = request.data.get('use_distance_map', False)
         elastic_custom_opts = normalize_elastic_custom_options(request.data if request.data else {})
 
+        # Beta GPU engines (Aurora beta testers, auroraBetaFeatures.js): FireANTs SyN
+        # (gpuElastic.py) and DINOv3 elastic (dinoElastic.py). They replace only the ANTs
+        # SyNOnly call below and return an ANTs-format forward warp and its inverse, so
+        # everything after the registration (staging, full-resolution apply, masks,
+        # threshold search, landmarks, atlas) is shared with the ANTs path. Their own
+        # affine initialization replaces the ANTs affine field; double pass is ANTs-only.
+        gpu_engine = quick_registration if quick_registration in GPU_ELASTIC_METHODS else None
+        gpu_elastic_opts = None
+        dino_elastic_opts = None
+        if gpu_engine:
+            from .gpuElastic import GpuElasticError, ensure_gpu_elastic_cuda, normalize_gpu_elastic_options
+            from .dinoElastic import normalize_dino_elastic_options
+            from .torchCompute import error_response_body
+            if gpu_engine == 'fireants':
+                gpu_elastic_opts = normalize_gpu_elastic_options(request.data)
+            else:
+                dino_elastic_opts = normalize_dino_elastic_options(request.data)
+            try:
+                ensure_gpu_elastic_cuda(GPU_ELASTIC_METHODS[gpu_engine])
+            except GpuElasticError as exc:
+                return Response(error_response_body(exc), status=status.HTTP_400_BAD_REQUEST)
+            # Double pass: ANTs and GPU FireANTs (2026-11-30: allowed for extreme shape
+            # differences; gpuElastic.run_gpu_elastic_double_pass returns the ANTs layout,
+            # composed below like an ANTs double pass). DINOv3 elastic runs a single pass.
+            if double_pass and gpu_engine != 'fireants':
+                print(f"Double pass is not available for {GPU_ELASTIC_METHODS[gpu_engine]}; ignored.")
+                double_pass = False
+
         print(f"\033[92melastic registration of {directory} to {reference}\033[0m")
         print(f"Flag filter: {flag_filter}")
         print(f"reference_mask_only (SyN fixed mask only): {reference_mask_only}")
         if quick_registration == "custom":
             print(f"Custom elastic options: {elastic_custom_opts}")
+        if gpu_engine:
+            print(f"{GPU_ELASTIC_METHODS[gpu_engine]} options: {gpu_elastic_opts or dino_elastic_opts}")
 
         # Load reference metadata and resolve the fixed image (NIfTI or temporary mesh voxelization).
         reference_json_path = os.path.join(directory, "extracted", reference, f"{reference}.json")
@@ -14122,6 +15473,78 @@ class ElasticRegistrationView(APIView):
 
         fixed_reference_shape = fixed_image.numpy().shape
 
+        # GPU elastic (FireANTs): ONE plan for the whole batch, before any subject runs
+        # (gpuElastic.plan_gpu_elastic_batch): tier (fused kernels or the lean PyTorch
+        # path) and optimization grid (full resolution, or one shrink factor for every
+        # subject when "Downscale to fit GPU" is on). Every subject shares the
+        # reference's registration grid (the loop below enforces it), including the
+        # view's own 512^3 shrink, mirrored here. If the full grid does not fit and
+        # downscaling is off, answer 400 now instead of failing mid-batch.
+        gpu_elastic_plan = None
+        if gpu_engine == 'fireants':
+            from .gpuElastic import GpuElasticError, plan_gpu_elastic_batch
+            from .torchCompute import error_response_body
+            # No 512^3 shrink for FireANTs since 2026-12-01: the GPU path plans any size itself
+            # (full resolution with RAM swap when Downscale is off, the minimal shrink when on;
+            # gpuElastic.solve_gpu_elastic_plan). CPU ANTs and DINOv3 keep the 512^3 cap below.
+            plan_shape = tuple(int(n) for n in fixed_reference_shape)
+            plan_spacing = tuple(float(s) for s in fixed_image.spacing)
+            def gpu_elastic_plan_device():
+                return ensure_gpu_elastic_cuda(GPU_ELASTIC_METHODS[gpu_engine])
+
+            try:
+                gpu_elastic_plan = plan_gpu_elastic_batch(
+                    plan_shape, plan_spacing, gpu_elastic_opts, bool(use_mask),
+                    gpu_elastic_plan_device(),
+                )
+            except GpuElasticError as exc:
+                return Response(error_response_body(exc), status=status.HTTP_400_BAD_REQUEST)
+            # Recommendation vs choice (provenance): recompute what the elastic menu would
+            # recommend for this batch (gpuElastic.recommend_gpu_elastic_settings, same inputs
+            # as /gpu-elastic-plan-preview/) and record it next to what was chosen. Advisory
+            # only: a failure here never blocks the run.
+            try:
+                from .gpuElastic import recommend_gpu_elastic_settings
+                _mask_needed = request.data.get('mask_needed', None)
+                _priority = request.data.get('elastic_priority')
+                _chosen = {
+                    'use_mask': bool(use_mask),
+                    'use_fused_kernels': gpu_elastic_opts.get('use_fused_kernels'),
+                    'downscale_to_fit': bool(gpu_elastic_opts.get('downscale_to_fit')),
+                    'downscale_swap_level': int(gpu_elastic_opts.get('downscale_swap_level') or 0),
+                }
+                _rec = recommend_gpu_elastic_settings(
+                    plan_shape, plan_spacing, gpu_elastic_opts, gpu_elastic_plan_device(),
+                    mask_needed=None if _mask_needed is None else bool(_mask_needed),
+                    priority=_priority if _priority in ('speed', 'balanced', 'accuracy') else None,
+                    current=_chosen,
+                )
+                _recommended = _rec['recommended']
+                gpu_elastic_plan['recommendation'] = {
+                    'recommended': _recommended,
+                    'reasons': _rec['reasons'],
+                    'chosen': _chosen,
+                    'followed': all(
+                        _chosen[k] is None or bool(_chosen[k]) == bool(_recommended[k]) for k in _recommended
+                    ),
+                    'mask_needed': _rec['mask_needed'],
+                    'priority': _rec['priority'],
+                    'menu_recommendation': request.data.get('gpu_elastic_recommendation'),
+                    'rules': _rec['rules'],
+                }
+            except Exception as rec_exc:  # noqa: BLE001 - provenance only
+                gpu_elastic_plan['recommendation'] = {'error': str(rec_exc)}
+            # "Benchmark (automatic)" mode (elasticAutoBenchmark.py): the menu sends the summary
+            # of the benchmark whose configuration this run uses (provenance only).
+            _auto = request.data.get('elastic_auto_benchmark')
+            if isinstance(_auto, dict):
+                gpu_elastic_plan['auto_benchmark'] = _auto
+            # Stored settings say what ran (the automatic choice resolved, locked for the batch).
+            gpu_elastic_opts['use_fused_kernels'] = bool(gpu_elastic_plan['use_fused_kernels'])
+
+        # Per-child results of applying each main's deformation to its linked scans.
+        linked_propagation = []
+
         # For each moving image, perform the elastic registration using ants
         for idx, moving_image_path in enumerate(moving_images_edits):
             # Get the latest edit number
@@ -14149,7 +15572,10 @@ class ElasticRegistrationView(APIView):
                         'type': 'send_progress',
                         'progress': progress,
                         'scan_name': moving_image_name,
-                        'custom_message': f'Registering {moving_image_name} elastically to the reference scan {reference} with SyNOnly...',
+                        'custom_message': (
+                            f'Registering {moving_image_name} elastically to the reference scan {reference} '
+                            f'with {GPU_ELASTIC_METHODS[gpu_engine] if gpu_engine else "SyNOnly"}...'
+                        ),
                         'total': total_scans,
                         'current': idx + 1,
                     }
@@ -14195,13 +15621,37 @@ class ElasticRegistrationView(APIView):
             original_shape = fullres_shape
             original_spacing = fullres_spacing
 
-            if moving_image_numpy.shape[0] * moving_image_numpy.shape[1] * moving_image_numpy.shape[2] > 512**3:
-                print(moving_image_numpy.shape, " - moving_image_numpy.shape")
-                print(fixed_image_numpy.shape, " - fixed_image_numpy.shape")
-                print(f"Image too large ({moving_image_numpy.shape[0]}x{moving_image_numpy.shape[1]}x{moving_image_numpy.shape[2]} = {int((moving_image_numpy.shape[0] * moving_image_numpy.shape[1] * moving_image_numpy.shape[2])/1000000)}M voxels), downsampling to a multiple of 512")
-                shrink_factor = 512**3 / (moving_image_numpy.shape[0] * moving_image_numpy.shape[1] * moving_image_numpy.shape[2])
-                shrink_factor = np.cbrt(shrink_factor)
-                print(shrink_factor, " - shrink_factor")
+            # Volumes above 512^3 voxels: single-precision ANTs calls when applying the warp
+            # (as the shrunk CPU path always did; the linked-child path uses the same size rule).
+            large_volume = int(np.prod(moving_image_numpy.shape)) > 512 ** 3
+            # Registration grid of this scan. GPU FireANTs: the grid its batch plan chose
+            # (plan_gpu_elastic_batch above), no shrink here. CPU ANTs (since 2026-12-01): the
+            # RAM equation (antsWorker.plan_cpu_ants_grid): full resolution when the ANTs worker
+            # plus Aurora's own processing fit the available RAM, else the minimal shrink,
+            # applied automatically; planned once per batch (first scan) so every scan keeps
+            # one voxel size. DINOv3 elastic keeps the fixed 512^3 cap.
+            shrink_factor = 1.0
+            _n_scan = int(np.prod(moving_image_numpy.shape))
+            if gpu_engine is None:
+                if getattr(self, '_cpu_ants_plan', None) is None:
+                    _preset_metric = antsWorker.ELASTIC_PRESET_METRICS.get(quick_registration)
+                    _metric = (_preset_metric if _preset_metric is not None
+                               else elastic_custom_opts.get('syn_metric', 'mattes') if quick_registration == 'custom'
+                               else 'mattes')   # unknown preset: plan the most memory-hungry metric
+                    _single = (bool(elastic_custom_opts.get('singleprecision', True)) if quick_registration == 'custom'
+                               else True)
+                    try:
+                        self._cpu_ants_plan = antsWorker.plan_cpu_ants_grid(
+                            moving_image_numpy.shape, _metric, single=_single, masked=bool(use_mask))
+                    except ValueError as exc:
+                        return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+                    print(f"CPU ANTs memory plan: {self._cpu_ants_plan}", flush=True)
+                shrink_factor = float(self._cpu_ants_plan['factor'])
+            elif gpu_engine != 'fireants' and _n_scan > 512 ** 3:
+                shrink_factor = float(np.cbrt(512 ** 3 / _n_scan))
+            if shrink_factor < 1.0:
+                print(f"Registration grid {moving_image_numpy.shape} ({_n_scan // 1000000} M voxels) shrunk by "
+                      f"{shrink_factor:.4f} ({'CPU ANTs memory plan' if gpu_engine is None else '512^3 cap'})")
                 
                 moving_image_numpy = zoom(moving_image_numpy, shrink_factor, order=1, grid_mode=True)
                 fixed_image_numpy = zoom(fixed_image_numpy, shrink_factor, order=1, grid_mode=True)
@@ -14361,7 +15811,7 @@ class ElasticRegistrationView(APIView):
             # converge early) and the SyN pass(es) share the rest by their planned cost
             # (antsWorker.schedule_work). Iteration counts are maxima, so the bar jumps ahead
             # when ANTs ends a level early.
-            affine_share = 0.1 if affine_initialization else 0.0
+            affine_share = 0.1 if (affine_initialization and not gpu_engine) else 0.0
 
             def registration_progress(start, end, step_label=None):
                 """antsWorker progress callback for the part [start, end] of the registration."""
@@ -14395,7 +15845,7 @@ class ElasticRegistrationView(APIView):
                     )
                 return report
 
-            if affine_initialization:
+            if affine_initialization and not gpu_engine:
                 # Calculate the affine transformation matrix using ants, then turn it into a deformation field and use it as the initial_transform for the non-linear elastic registration
                 initial_affine_path, initial_affine_field_path = self.registration_tools.calculate_affine_transform_as_field(
                     fixed_image_data, moving_image_data,
@@ -14427,13 +15877,30 @@ class ElasticRegistrationView(APIView):
                 "guided-mattes-5": {"syn_metric": "mattes", "syn_sampling": 128, "grad_step": 0.1, "flow_sigma": 1.8, "total_sigma": 0.0, "reg_iterations": [300, 200, 50, 20]},
 
                 # -------------------------
-                # CC (precision workhorse)
+                # CC (precision workhorse; the guided default)
                 # -------------------------
-                "guided-cc-1": {"syn_metric": "CC", "syn_sampling": 2, "grad_step": 0.3, "flow_sigma": 3.0, "total_sigma": 0.5, "reg_iterations": [150, 50, 0]},
-                "guided-cc-2": {"syn_metric": "CC", "syn_sampling": 3, "grad_step": 0.2, "flow_sigma": 3.0, "total_sigma": 0.2, "reg_iterations": [150, 50, 10, 0]},
-                "guided-cc-3": {"syn_metric": "CC", "syn_sampling": 3, "grad_step": 0.15, "flow_sigma": 2.5, "total_sigma": 0.0, "reg_iterations": [200, 70, 50, 0]},
-                "guided-cc-4": {"syn_metric": "CC", "syn_sampling": 4, "grad_step": 0.12, "flow_sigma": 2.0, "total_sigma": 0.0, "reg_iterations": [200, 100, 50, 10]},
-                "guided-cc-5": {"syn_metric": "CC", "syn_sampling": 5, "grad_step": 0.06, "flow_sigma": 1.8, "total_sigma": 0.0, "reg_iterations": [200, 100, 50, 20]},
+                # Tentative calibration (2026-11-26, unpublished): "fluid" CC. A larger update
+                # (flow) variance of 4-6 voxels^2 with a bigger step regularizes each update
+                # rather than the accumulated field, so large shape differences are reached
+                # without tearing; a small total variance (0.25) removes the residual folding.
+                # Validation (shared ~8 M-voxel grid, the 6 worst-registered pairs of 3 datasets,
+                # plus 12 homologous landmarks on an e17 mouse embryo pair): level 3 beat the
+                # previous level 3 on every pair (landmark error 0.086 vs 0.142 mm, on par with
+                # FireANTs), and total variance 0.25 cut folding from 0.3-1.1 % to <= 0.001 %
+                # at a Dice cost <= 0.005. Levels 1, 2, 4, 5 scale iterations / radius / flow
+                # around level 3 and were not validated one by one. About 2-3x the time of the
+                # old level 3. ANTs flow_sigma / total_sigma are variances in voxel units.
+                "guided-cc-1": {"syn_metric": "CC", "syn_sampling": 2, "grad_step": 0.3, "flow_sigma": 6.0, "total_sigma": 0.5, "reg_iterations": [100, 50, 0]},
+                "guided-cc-2": {"syn_metric": "CC", "syn_sampling": 2, "grad_step": 0.3, "flow_sigma": 6.0, "total_sigma": 0.25, "reg_iterations": [100, 70, 20, 0]},
+                "guided-cc-3": {"syn_metric": "CC", "syn_sampling": 2, "grad_step": 0.3, "flow_sigma": 6.0, "total_sigma": 0.25, "reg_iterations": [100, 70, 50, 20]},
+                "guided-cc-4": {"syn_metric": "CC", "syn_sampling": 2, "grad_step": 0.3, "flow_sigma": 5.0, "total_sigma": 0.25, "reg_iterations": [150, 100, 70, 30]},
+                "guided-cc-5": {"syn_metric": "CC", "syn_sampling": 3, "grad_step": 0.3, "flow_sigma": 4.0, "total_sigma": 0.25, "reg_iterations": [200, 150, 100, 50]},
+                # Previous CC levels (before 2026-11-26), kept for reference / reproducibility:
+                # "guided-cc-1": {"syn_metric": "CC", "syn_sampling": 2, "grad_step": 0.3, "flow_sigma": 3.0, "total_sigma": 0.5, "reg_iterations": [150, 50, 0]},
+                # "guided-cc-2": {"syn_metric": "CC", "syn_sampling": 3, "grad_step": 0.2, "flow_sigma": 3.0, "total_sigma": 0.2, "reg_iterations": [150, 50, 10, 0]},
+                # "guided-cc-3": {"syn_metric": "CC", "syn_sampling": 3, "grad_step": 0.15, "flow_sigma": 2.5, "total_sigma": 0.0, "reg_iterations": [200, 70, 50, 0]},
+                # "guided-cc-4": {"syn_metric": "CC", "syn_sampling": 4, "grad_step": 0.12, "flow_sigma": 2.0, "total_sigma": 0.0, "reg_iterations": [200, 100, 50, 10]},
+                # "guided-cc-5": {"syn_metric": "CC", "syn_sampling": 5, "grad_step": 0.06, "flow_sigma": 1.8, "total_sigma": 0.0, "reg_iterations": [200, 100, 50, 20]},
 
                 # -------------------------
                 # DEMONS (controlled fluid refinement)
@@ -14463,13 +15930,24 @@ class ElasticRegistrationView(APIView):
                 "guided-mattes-4": {"syn_metric": "mattes", "syn_sampling": 128, "grad_step": 0.05, "flow_sigma": 1.55, "total_sigma": 0.0, "reg_iterations": [300, 200, 50, 10]},
                 "guided-mattes-5": {"syn_metric": "mattes", "syn_sampling": 128, "grad_step": 0.04, "flow_sigma": 1.35, "total_sigma": 0.0, "reg_iterations": [300, 200, 50, 20]},
                 # -------------------------
-                # CC (precision workhorse)
+                # CC (precision workhorse; the guided default)
                 # -------------------------
-                "guided-cc-1": {"syn_metric": "CC", "syn_sampling": 2, "grad_step": 0.08, "flow_sigma": 2.2, "total_sigma": 0.3, "reg_iterations": [150, 50, 0]},
-                "guided-cc-2": {"syn_metric": "CC", "syn_sampling": 3, "grad_step": 0.06, "flow_sigma": 1.9, "total_sigma": 0.1, "reg_iterations": [150, 50, 10, 0]},
-                "guided-cc-3": {"syn_metric": "CC", "syn_sampling": 3, "grad_step": 0.05, "flow_sigma": 1.55, "total_sigma": 0.0, "reg_iterations": [200, 70, 50, 0]},
-                "guided-cc-4": {"syn_metric": "CC", "syn_sampling": 4, "grad_step": 0.04, "flow_sigma": 1.25, "total_sigma": 0.0, "reg_iterations": [200, 100, 50, 10]},
-                "guided-cc-5": {"syn_metric": "CC", "syn_sampling": 5, "grad_step": 0.03, "flow_sigma": 1.05, "total_sigma": 0.0, "reg_iterations": [200, 100, 50, 20]},
+                # Tentative (2026-11-26): half the first-pass step and a smaller update variance
+                # (4 at level 3), same total variance. Level 3's second pass (step 0.15, flow 4,
+                # total 0) added 0.01-0.04 Dice on 5 of the 6 validation pairs; total variance
+                # 0.25 is added because without it the composed field folded 0.3-0.6 % on the
+                # embryo pairs (not yet re-validated with it).
+                "guided-cc-1": {"syn_metric": "CC", "syn_sampling": 2, "grad_step": 0.15, "flow_sigma": 4.0, "total_sigma": 0.5, "reg_iterations": [100, 50, 0]},
+                "guided-cc-2": {"syn_metric": "CC", "syn_sampling": 2, "grad_step": 0.15, "flow_sigma": 4.0, "total_sigma": 0.25, "reg_iterations": [100, 70, 20, 0]},
+                "guided-cc-3": {"syn_metric": "CC", "syn_sampling": 2, "grad_step": 0.15, "flow_sigma": 4.0, "total_sigma": 0.25, "reg_iterations": [100, 70, 50, 20]},
+                "guided-cc-4": {"syn_metric": "CC", "syn_sampling": 2, "grad_step": 0.15, "flow_sigma": 3.5, "total_sigma": 0.25, "reg_iterations": [150, 100, 70, 30]},
+                "guided-cc-5": {"syn_metric": "CC", "syn_sampling": 3, "grad_step": 0.15, "flow_sigma": 3.0, "total_sigma": 0.25, "reg_iterations": [200, 150, 100, 50]},
+                # Previous CC second-pass levels (before 2026-11-26):
+                # "guided-cc-1": {"syn_metric": "CC", "syn_sampling": 2, "grad_step": 0.08, "flow_sigma": 2.2, "total_sigma": 0.3, "reg_iterations": [150, 50, 0]},
+                # "guided-cc-2": {"syn_metric": "CC", "syn_sampling": 3, "grad_step": 0.06, "flow_sigma": 1.9, "total_sigma": 0.1, "reg_iterations": [150, 50, 10, 0]},
+                # "guided-cc-3": {"syn_metric": "CC", "syn_sampling": 3, "grad_step": 0.05, "flow_sigma": 1.55, "total_sigma": 0.0, "reg_iterations": [200, 70, 50, 0]},
+                # "guided-cc-4": {"syn_metric": "CC", "syn_sampling": 4, "grad_step": 0.04, "flow_sigma": 1.25, "total_sigma": 0.0, "reg_iterations": [200, 100, 50, 10]},
+                # "guided-cc-5": {"syn_metric": "CC", "syn_sampling": 5, "grad_step": 0.03, "flow_sigma": 1.05, "total_sigma": 0.0, "reg_iterations": [200, 100, 50, 20]},
                 # -------------------------
                 # DEMONS (controlled fluid refinement)
                 # -------------------------
@@ -14506,6 +15984,8 @@ class ElasticRegistrationView(APIView):
                 pass_iterations = [guided_presets[quick_registration]["reg_iterations"]]
                 if double_pass:
                     pass_iterations.append(guided_presets_second[quick_registration]["reg_iterations"])
+            elif gpu_engine:
+                pass_iterations = []  # GPU engines report their own level/iteration progress
             else:
                 pass_iterations = [elastic_custom_opts["reg_iterations"]]
                 if double_pass:
@@ -14543,7 +16023,80 @@ class ElasticRegistrationView(APIView):
                     reg_kwargs["syn_sampling"] = preset["syn_sampling"]
                 return antsWorker.registration(progress=progress, **reg_kwargs)
 
-            if quick_registration in guided_presets:
+            gpu_engine_result = None
+            if gpu_engine:
+                engine_label = GPU_ELASTIC_METHODS[gpu_engine]
+
+                def gpu_engine_progress(state):
+                    """Live progress of a GPU engine: a stage name (DINOv3 encode) or level/iteration."""
+                    if channel_layer is None:
+                        return
+                    details = []
+                    if state.get("stage"):
+                        details.append(state["stage"])
+                    elif state.get("level"):
+                        details.append(f'level {state["level"]}/{state["levels"]}')
+                        details.append(f'iteration {state["iteration"]}/{state["iterations"]}')
+                        metric_text = antsWorker.describe_metric(state.get("metric"), state.get("value"))
+                        if metric_text.startswith('similarity'):
+                            details.append(metric_text)
+                    within = float(state.get("fraction", 0.0))
+                    async_to_sync(channel_layer.group_send)(
+                        'progress_group',
+                        {
+                            'type': 'send_progress',
+                            'progress': (idx + within * ELASTIC_SCAN_SHARE['saving_transforms']) / total_scans,
+                            'scan_name': moving_image_name,
+                            'custom_message': (
+                                f'{engine_label}: registering {moving_image_name} to {reference}'
+                                + (f' ({", ".join(details)})' if details else '')
+                            ),
+                            'total': total_scans,
+                            'current': idx + 1,
+                        }
+                    )
+
+                gpu_fixed_mask = fixed_image_mask if use_mask else None
+                gpu_moving_mask = moving_image_mask if use_mask else None
+                try:
+                    if gpu_engine == 'fireants':
+                        from .gpuElastic import run_gpu_elastic_double_pass, run_gpu_elastic_registration
+                        # Double pass: [W2, W1] in the ANTs layout; the composition and
+                        # inversion below are the ANTs double-pass code, unchanged.
+                        _run_fireants = run_gpu_elastic_double_pass if double_pass else run_gpu_elastic_registration
+                        elastix_transform = _run_fireants(
+                            fixed_image_data, moving_image_data, gpu_elastic_opts,
+                            fixed_mask=gpu_fixed_mask, moving_mask=gpu_moving_mask,
+                            affine_initialization=bool(affine_initialization),
+                            progress=gpu_engine_progress, scan_name=moving_image_name,
+                            plan=gpu_elastic_plan,
+                        )
+                    else:
+                        from .dinoElastic import run_dino_elastic_registration
+                        # Foreground for the joint PCA bank and the variance ratios: the
+                        # scans' thresholds (raw intensities, registration grid), or the
+                        # reference mask file when "Prefer mask over threshold" supplied it.
+                        fixed_fg = fixed_image_numpy > reference_threshold
+                        if use_mask and prefer_mask and fixed_mask_created:
+                            fixed_fg = fixed_image_mask.numpy() > 0.5
+                        moving_fg = moving_image_numpy > threshold
+                        elastix_transform = run_dino_elastic_registration(
+                            fixed_image_data, moving_image_data, fixed_fg, moving_fg, dino_elastic_opts,
+                            fixed_mask=gpu_fixed_mask, moving_mask=gpu_moving_mask,
+                            affine_initialization=bool(affine_initialization),
+                            progress=gpu_engine_progress, scan_name=moving_image_name,
+                        )
+                        fixed_fg = moving_fg = None
+                except Exception as exc:  # noqa: BLE001 - reported to the user, earlier subjects stay committed
+                    import traceback
+                    traceback.print_exc()
+                    _release_gpu_elastic_cache()
+                    return Response(
+                        {"error": f"{engine_label} failed for {moving_image_name}: {exc}"},
+                        status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    )
+                gpu_engine_result = elastix_transform.get('engine_result')
+            elif quick_registration in guided_presets:
                 elastix_transform = run_preset_registration(
                     [initial_affine_field_path if affine_initialization else "Identity"],
                     guided_presets[quick_registration],
@@ -14574,7 +16127,8 @@ class ElasticRegistrationView(APIView):
             ants_temp_outputs.extend(elastix_transform['fwdtransforms'] + elastix_transform['invtransforms'])
             elastic_ants_runs = [antsWorker.run_stats(elastix_transform)]
 
-            if double_pass:
+            # ANTs second pass (GPU FireANTs already ran both passes in run_gpu_elastic_double_pass).
+            if double_pass and not gpu_engine:
                 fwd_warps = [t for t in elastix_transform['fwdtransforms'] if t.endswith('.nii.gz')]
                 if quick_registration in guided_presets:
                     elastix_transform = run_preset_registration(
@@ -14619,7 +16173,13 @@ class ElasticRegistrationView(APIView):
             cleanup_memory(stage=f"{moving_image_name}: after SyN")
             # Compute cost of this scan's registration (all passes); saved in the subject
             # JSON as elastic_compute for the scientific report's compute paragraph.
-            elastic_compute = antsWorker.summarize_runs(elastic_ants_runs, fixed_image_data)
+            elastic_compute = (
+                elastix_transform.get('compute') or {} if gpu_engine
+                else antsWorker.summarize_runs(elastic_ants_runs, fixed_image_data)
+            )
+            if gpu_engine is None and getattr(self, '_cpu_ants_plan', None) and elastic_compute is not None:
+                # CPU ANTs memory plan (antsWorker.plan_cpu_ants_grid): registration grid and why.
+                elastic_compute = dict(elastic_compute, cpu_memory_plan=self._cpu_ants_plan)
 
             # From here on every output is written into the hidden staging folder and
             # only moved into the subject folder once all of them are saved (see
@@ -14653,115 +16213,20 @@ class ElasticRegistrationView(APIView):
             if len(nii_transforms) >= 2:
                 print(f"Found {len(nii_transforms)} displacement fields, combining them...")
 
-                for i in range(len(nii_transforms)-1):
-                
-                    # Create path for the combined warp field
-                    combined_warp = os.path.join(elastic_staging_dir,
-                                                f"{moving_image_name}_edit_{latest_edit}_elastic_fwd.nii.gz")
-                    
-                    # load the displacement fields in order
-                    displacement_field = nib.load(nii_transforms[len(nii_transforms)-1])
-                    displacement_field_affine = displacement_field.affine
-                    displacement_field_header = displacement_field.header
-                    original_dtype_displacement_field = displacement_field.get_data_dtype()
-                    displacement_field_numpy = nifti_voxels(displacement_field, original_dtype_displacement_field)
-                    A = displacement_field_numpy
-
-                    # load the displacement fields in order
-                    displacement_field = nib.load(nii_transforms_inv[len(nii_transforms_inv)-2])
-                    original_dtype_displacement_field = displacement_field.get_data_dtype()
-                    displacement_field_numpy = nifti_voxels(displacement_field, original_dtype_displacement_field)
-                    B_inv = displacement_field_numpy
-
-                    # load the displacement fields in order
-                    displacement_field = nib.load(nii_transforms[len(nii_transforms)-2])
-                    original_dtype_displacement_field = displacement_field.get_data_dtype()
-                    displacement_field_numpy = nifti_voxels(displacement_field, original_dtype_displacement_field)
-                    B = displacement_field_numpy
-                
-                    displacement_field = None
-                    displacement_field_numpy = None
-
-                    comp = A - B_inv
-
-                    # compose the two displacement fields
-                    # We need to properly compose the vector fields
-                    # For each position in the output (target) space:
-                    # 1. Get the displacement vector from field B
-                    # 2. Apply inverse of A to find where that point came from
-                    # 3. Get the displacement vector from A at that point
-                    # 4. Add the vectors together
-
-                    # compose the two displacement fields
-                    # A, A_inv, B all have shape (X, Y, Z, 1, 3)
-                    C = np.zeros_like(B)
-                    X, Y, Z = B.shape[:3]
-
-                    voxel_spacing = fixed_spacing
-
-                    print(f"Combining displacement fields...")
-
-                    # Create coordinate grids for the entire volume
-                    xx, yy, zz = np.meshgrid(np.arange(X), np.arange(Y), np.arange(Z), indexing='ij')
-                    
-                    # To get the inverse displacement field, we have to negate x and y according to the direction matrix of the moving image
-                    direction_weights = [np.array(fixed_image.direction)[0, 0], np.array(fixed_image.direction)[1, 1], np.array(fixed_image.direction)[2, 2]]
-                    print(f"direction_weights: {direction_weights}")
-                    inv_field = -B[:, :, :, 0, :]  # shape (X,Y,Z,3)
-                    #inv_field[:, :, :, 0] = inv_field[:, :, :, 0] * direction_weights[0]
-                    #inv_field[:, :, :, 1] = inv_field[:, :, :, 1] * direction_weights[1]
-                    #inv_field[:, :, :, 2] = inv_field[:, :, :, 2] * direction_weights[2]
-                    
-                    # Compute source coordinates by adding grid positions to normalized inverse vectors
-                    inv_vox = inv_field / np.array(voxel_spacing)
-                    src_x = xx + inv_vox[:, :, :, 0]
-                    src_y = yy + inv_vox[:, :, :, 1]
-                    src_z = zz + inv_vox[:, :, :, 2]
-                    
-                    # Sample from B for each vector component and add corresponding A component
-                    for c in range(B.shape[4]):
-                        C[:, :, :, 0, c] = map_coordinates(
-                            comp[:, :, :, 0, c],
-                            [src_x.flatten(), src_y.flatten(), src_z.flatten()],
-                            order=1
-                        ).reshape(X, Y, Z)
-
-                    # extract center for debugging
-                    print(f"Debugging center A: {X//2}, {Y//2}, {Z//2}")
-                    inv_plane = - A[X//2, Y//2, Z//2, 0, :]  # shape (3)
-                    print(f"Debugging center inv_plane: {inv_plane}")
-
-                    # compute floating source coords
-                    inv_vox = inv_plane / np.array(voxel_spacing)  
-                    print(f"Debugging center inv_vox: {inv_vox}")
-                    src_x = X//2 + inv_vox[0]
-                    src_y = Y//2 + inv_vox[1]
-                    src_z = Z//2 + inv_vox[2]
-                    print(f"Debugging center src_x: {src_x}")
-                    print(f"Debugging center src_y: {src_y}")
-                    print(f"Debugging center src_z: {src_z}")
-
-                    # Sample (src_x, src_y, and src_z) from anywhere in B, later we will use trilinear interpolation
-                    print(f"Debugging center B vector: {B[int(src_x), int(src_y), int(src_z), 0, :]}")
-
-                    print(f"Debugging center C: {C[X//2, Y//2, Z//2, 0, :]}")
-
-                    # Intermediate compose on the registration grid; FOV must still
-                    # match full-res reference so physical sampling stays consistent.
-                    if len(nii_transforms) > 2:
-                        temp_dir = tempfile.gettempdir()
-                        composed_file_path = os.path.join(
-                            temp_dir,
-                            f"{moving_image_name}_edit_{latest_edit}_elastic_composed_{i}_half_res.nii.gz",
-                        )
-                        self.registration_tools.save_displacement_field_nifti(
-                            composed_file_path, C, fixed_image
-                        )
-                        ants_temp_outputs.append(composed_file_path)
-                        nii_transforms = nii_transforms[:-2]
-                        nii_transforms_inv = nii_transforms_inv[:-1]
-                        nii_transforms.append(composed_file_path)
-
+                # Path of the single combined forward warp (one vector per voxel).
+                combined_warp = os.path.join(elastic_staging_dir,
+                                             f"{moving_image_name}_edit_{latest_edit}_elastic_fwd.nii.gz")
+                # EXACT composition (2026-11-30): u(x) = u2(x) + u1(x + u2(x)), i.e. the chain the
+                # passes define (ants.apply_transforms order [W2, W1, ...]: a reference point goes
+                # through W2, then W1), evaluated in physical space with linear interpolation by
+                # ITK (compositeTransform → displacement field). The previous merge,
+                # C(x) = (u1 - u2^-1)(x - u2(x)), read pass 1 at the wrong point and kept only
+                # about two thirds of the second pass's gain (benchmark: NCC 0.8334 vs 0.8405 for
+                # the exact chain). Still ONE field; the inverse below is unchanged.
+                start_time = time.time()
+                C, _composed_tmp_path = compose_displacement_fields_exact(nii_transforms)
+                ants_temp_outputs.append(_composed_tmp_path)
+                print(f"Composed {len(nii_transforms)} displacement fields exactly - Time: {time.time() - start_time:.2f}s")
                 # Keep the composed warp on its registration grid (often shrink-res).
                 # Do NOT reuse the ANTs temp header: lock FOV to full-res fixed_image
                 # so ants.apply_transforms / mask prop sample the correct physical frame.
@@ -14859,6 +16324,34 @@ class ElasticRegistrationView(APIView):
             elastix_transform = None
             cleanup_memory(stage=f"{moving_image_name}: warps saved")
 
+            # Deformation regularity of the forward warp that is saved and applied, for
+            # every engine (ANTs presets / custom, FireANTs, DINOv3 elastic) and for the
+            # composed field of a double pass. det J of x + u(x) on the warp's own grid
+            # (gpuElastic.jacobian_statistics, LPS-aware): folding = fraction of voxels
+            # with det J <= 0, i.e. where the mapping is not locally invertible. A
+            # preceding affine .mat has constant det J > 0, so the warp carries all of
+            # it. Stored as elastic_regularity and cleared with the other elastic QA keys.
+            elastic_regularity = None
+            forward_warp_path = next(
+                (t for t in list_of_transforms if str(t).endswith('_elastic_fwd.nii.gz')),
+                None,
+            )
+            if forward_warp_path is not None and os.path.isfile(forward_warp_path):
+                try:
+                    from .gpuElastic import jacobian_statistics
+                    elastic_regularity = jacobian_statistics(forward_warp_path)
+                    elastic_regularity['field'] = 'forward'
+                    print(
+                        f"[{moving_image_name}] forward warp regularity: folding "
+                        f"{100.0 * elastic_regularity['folding_fraction']:.3f}% "
+                        f"min|J| {elastic_regularity['min_jacobian']:.3f} "
+                        f"SDlogJ {elastic_regularity['sd_log_jacobian']:.3f}"
+                    )
+                except Exception as reg_err:  # QA only: never fail the registration
+                    print(f"[{moving_image_name}] warp regularity not computed: {reg_err}")
+                    elastic_regularity = None
+                cleanup_memory(stage=f"{moving_image_name}: warp regularity")
+
 
 
             # Apply the transformation to the moving image with background value
@@ -14881,6 +16374,33 @@ class ElasticRegistrationView(APIView):
                     ants.image_read(moving_image_path),
                     reference_is_preserved_mesh,
                 )
+                # Large volumes (> 512^3) were registered on a shrunken copy, so the
+                # full-resolution scan is reloaded here to apply the warp. The reload is
+                # in raw intensities, but every step below works on the [-1, 1] scale
+                # the normal path uses: apply_transforms marks voxels sampled from
+                # outside the scan with -1, those are filled with the background value
+                # converted to [-1, 1], and restore_range maps the image's min/max back
+                # to the original range. Before this fix the raw image went through
+                # those steps unscaled, so the fill landed near 0 in raw intensities
+                # and became the image minimum, which restore_range then used to stretch
+                # (shift) the low intensities of the whole volume. Normalizing the
+                # reloaded image, and taking the range and background mapping from the
+                # full-resolution data instead of the shrunken copy, makes large volumes
+                # follow exactly the same recipe as volumes registered at full size.
+                fullres_moving_numpy = moving_image_data.numpy()
+                moving_image_range = [float(np.min(fullres_moving_numpy)), float(np.max(fullres_moving_numpy))]
+                adjusted_background_value = self.registration_tools.get_adjusted_background_value(
+                    background_value, fullres_moving_numpy, -1, 1
+                )
+                moving_image_data = ants.from_numpy(
+                    self.registration_tools.min_max_normalize(fullres_moving_numpy, -1, 1),
+                    spacing=moving_image_data.spacing,
+                    origin=moving_image_data.origin,
+                    direction=moving_image_data.direction,
+                )
+                fullres_moving_numpy = None
+                print(f"Full-resolution moving image normalized to [-1, 1] for the warp "
+                      f"(range {moving_image_range}, adjusted background {adjusted_background_value})")
             elif use_distance_map:
                 # Distance-map mode used EDT images for registration; restore originals so the
                 # transform is applied to the actual intensity image, not the intermediate EDT.
@@ -14892,7 +16412,7 @@ class ElasticRegistrationView(APIView):
                     moving=moving_image_data, 
                     transformlist=list_of_transforms, 
                     defaultvalue=-1,
-                    singleprecision=True if shrinked else False,
+                    singleprecision=True if (shrinked or large_volume) else False,
                     verbose=True
                 )
 
@@ -14927,7 +16447,14 @@ class ElasticRegistrationView(APIView):
                         'type': 'send_progress',
                         'progress': progress,
                         'scan_name': moving_image_name,
-                        'custom_message': f'Finding the optimal threshold for {moving_image_name} to best match the reference scan {reference}...',
+                        # The threshold search only runs with Dice adjustment; otherwise this
+                        # stage only measures Dice / NCC / surface agreement (the message used to
+                        # say "Finding the optimal threshold" in both cases).
+                        'custom_message': (
+                            f'Finding the optimal threshold for {moving_image_name} to best match the reference scan {reference}...'
+                            if do_dice_adjustment
+                            else f'Measuring registration quality (Dice, NCC, surface) of {moving_image_name} against {reference}...'
+                        ),
                         'total': total_scans,
                         'current': idx + 1,
                     }
@@ -14968,44 +16495,15 @@ class ElasticRegistrationView(APIView):
                 std_distance : float
                     The standard deviation of bidirectional surface distances.
                 """
+                # Shared with the elastic auto-benchmark (module-level, unchanged maths).
                 try:
-                    error_threshold = 6 * json_metadata['voxel_size']
-
-                    moving_image_numpy_gaussian = gaussian_filter(moving_image_numpy, sigma=0.3)
-                    fixed_image_numpy_gaussian = gaussian_filter(fixed_image_numpy, sigma=0.3)
-
-                    # Marching cubes to get surfaces
-                    vertices_moving, faces_moving, _, _ = measure.marching_cubes(
-                        moving_image_numpy_gaussian,
-                        level=threshold_moving,
-                        spacing=(json_metadata['voxel_size'],) * 3
-                    )
-                    vertices_fixed, faces_fixed, _, _ = measure.marching_cubes(
-                        fixed_image_numpy_gaussian,
-                        level=threshold_fixed,
-                        spacing=(json_metadata['voxel_size'],) * 3
-                    )
-
-                    # Optionally invert normals for consistency (as in other parts of code)
-                    faces_moving = faces_moving[:, ::-1]
-                    faces_fixed = faces_fixed[:, ::-1]
-
-                    # Extract outer shells of the moving and fixed images using the alpaca outer mesh method
-                    outer_vertices_moving, outer_faces_moving = alpaca.get_outer_mesh(vertices_moving, faces_moving)
-                    outer_vertices_fixed, outer_faces_fixed = alpaca.get_outer_mesh(vertices_fixed, faces_fixed)
-
-                    # Calculate distances from moving shell to fixed shell
-                    distances_moving_to_fixed = alpaca.calculate_landmark_distances(outer_vertices_moving, outer_vertices_fixed, outer_faces_fixed)
-
-                    distance_portion = np.sum(distances_moving_to_fixed > error_threshold) / len(distances_moving_to_fixed)
-
-                    del vertices_moving, faces_moving, vertices_fixed, faces_fixed, outer_vertices_moving, outer_faces_moving, outer_vertices_fixed, outer_faces_fixed, distances_moving_to_fixed
-                    del moving_image_numpy_gaussian, fixed_image_numpy_gaussian
-                    gc.collect()
-                except Exception as e:
-                    distance_portion = 0
-
-                return distance_portion
+                    voxel_size = json_metadata['voxel_size']
+                except Exception:  # noqa: BLE001 - as before: a failure counts as 0
+                    return 0
+                return elastic_surface_distance_portion(
+                    moving_image_numpy, fixed_image_numpy, threshold_moving, threshold_fixed,
+                    spacing_mm=voxel_size, error_threshold_mm=6 * voxel_size,
+                )
             
             if do_dice_adjustment:
 
@@ -15191,7 +16689,7 @@ class ElasticRegistrationView(APIView):
                             moving=mask_ants,
                             transformlist=list_of_transforms,
                             defaultvalue=0,  # Use 0 for mask background
-                            singleprecision=True if shrinked else False,
+                            singleprecision=True if (shrinked or large_volume) else False,
                             interpolator='nearestNeighbor',  # Nearest neighbor for binary mask
                             verbose=False
                         )
@@ -15273,10 +16771,16 @@ class ElasticRegistrationView(APIView):
             json_metadata['elastic_dice'] = float(highest_dice_score)
             json_metadata['elastic_ncc'] = float(elastic_ncc)
             json_metadata['elastic_surface_distance'] = float(1.0 - surface_distance)
+            if elastic_regularity:
+                json_metadata['elastic_regularity'] = elastic_regularity
+            else:
+                json_metadata.pop('elastic_regularity', None)  # never keep a previous run's numbers
             _elastic_settings = {
                 'registration_method': request.data['quick_registration'],
                 'affine_initialization': request.data['affine_initialization'],
-                'double_pass': request.data['double_pass'],
+                # What ran: GPU FireANTs may run a second pass (2026-11-30); DINOv3 elastic
+                # never does (double_pass is forced off for it above).
+                'double_pass': bool(double_pass) if gpu_engine else request.data['double_pass'],
                 'use_mask': request.data['use_mask'],
                 'reference_mask_only': reference_mask_only,
                 'do_dice_adjustment': request.data['do_dice_adjustment'],
@@ -15286,9 +16790,34 @@ class ElasticRegistrationView(APIView):
                 'mask_label': mask_label,
                 'use_distance_map': bool(use_distance_map),
             }
+            if _elastic_settings['double_pass']:
+                # How the two passes became one field (compose_displacement_fields_exact since
+                # 2026-11-30; earlier runs used the approximate merge and have no such key).
+                _elastic_settings['double_pass_composition'] = 'exact'
+            if quick_registration in guided_presets and not gpu_engine:
+                # The SyN parameters that ran, so the Scientific Report and a later audit do
+                # not depend on today's preset table (the CC levels were re-calibrated on
+                # 2026-11-26; runs without syn_parameters used the previous values).
+                _elastic_settings['syn_parameters'] = dict(guided_presets[quick_registration])
+                if _elastic_settings['double_pass']:
+                    _elastic_settings['syn_parameters_second'] = dict(guided_presets_second[quick_registration])
             if quick_registration == 'custom':
                 _elastic_settings['elastic_custom_options'] = elastic_custom_opts
+            elif gpu_engine == 'fireants':
+                _elastic_settings['gpu_elastic_options'] = gpu_elastic_opts
+                if _elastic_settings['double_pass']:
+                    from .gpuElastic import second_pass_options
+                    _sp = second_pass_options(gpu_elastic_opts)
+                    _elastic_settings['gpu_elastic_second_pass'] = {'scales': _sp['scales'], 'iterations': _sp['iterations']}
+            elif gpu_engine == 'dinov3-elastic':
+                _elastic_settings['dino_elastic_options'] = dino_elastic_opts
             json_metadata['elastic_settings'] = _elastic_settings
+            # Beta GPU engines: what the engine actually did (grid, pyramid, adaptive K,
+            # channel weights, deformation regularity), for the Scientific Report and audit.
+            if gpu_engine_result:
+                json_metadata['elastic_engine_result'] = gpu_engine_result
+            else:
+                json_metadata.pop('elastic_engine_result', None)
             # A pending redo to the promoted atlas is done once this elastic is committed.
             json_metadata.pop(ELASTIC_REDO_PENDING_KEY, None)
             if elastic_compute:
@@ -15304,7 +16833,15 @@ class ElasticRegistrationView(APIView):
                 if '_edit_' in os.path.basename(moving_image_path)
                 else moving_image_name
             )
-            snapshot_previous_edit_threshold(json_metadata, previous_stem, previous_threshold)
+            # Pin every older edit first (scan_dir given) so the elastic threshold
+            # below reaches only the elastic edit (still in staging, so not on disk).
+            snapshot_previous_edit_threshold(
+                json_metadata,
+                previous_stem,
+                previous_threshold,
+                scan_dir=os.path.join(directory, "extracted", moving_image_name),
+                scan_name=moving_image_name,
+            )
             json_metadata['threshold'] = float(best_threshold)
             json_metadata['elastic_shift'] = float(previous_threshold - best_threshold)
             json_metadata['elastic_error'] = float(intensity_mean_absolute_error)
@@ -15347,6 +16884,23 @@ class ElasticRegistrationView(APIView):
             _commit_elastic_staging_dir(subject_scan_dir, subject_json_basename)
             print(f"Committed elastic outputs for {moving_image_name}")
 
+            # Linked scans (Link Scans, split channels _ch<k>): the deformation just
+            # learnt is applied to each same-shape linked child, which is never
+            # registered itself (apply_linked_elastic_to_children). The transforms
+            # were committed under the same names into the subject folder.
+            if has_link_partners(directory, moving_image_name):
+                linked_propagation.extend(apply_linked_elastic_to_children(
+                    directory,
+                    moving_image_name,
+                    transforms=[os.path.join(subject_scan_dir, os.path.basename(t)) for t in list_of_transforms],
+                    fixed_image=fixed_image,
+                    reference_is_preserved_mesh=reference_is_preserved_mesh,
+                    registration_tools=self.registration_tools,
+                    progress_base=(idx + ELASTIC_SCAN_SHARE['saving_outputs']) / total_scans,
+                    total=total_scans,
+                    current=idx + 1,
+                ))
+
             # --- Memory Cleanup Start ---
             print(f"Cleaning up memory for {moving_image_name}...")
             # Clear variables specific to this loop iteration
@@ -15386,6 +16940,9 @@ class ElasticRegistrationView(APIView):
             print(f"Memory cleaned up for {moving_image_name}.")
             # --- Memory Cleanup End ---
 
+        if gpu_engine:
+            _release_gpu_elastic_cache()
+
         # Send progress update after each scan is processed
         channel_layer = get_channel_layer()
         if channel_layer is not None:
@@ -15402,7 +16959,736 @@ class ElasticRegistrationView(APIView):
                 }
             )
 
-        return Response({'message': 'Elastic registration complete'}, status=status.HTTP_200_OK)
+        return Response(
+            {'message': 'Elastic registration complete', 'linked_propagation': linked_propagation},
+            status=status.HTTP_200_OK,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Linked scans: the main scan's learnt elastic deformation, applied to its children
+# ---------------------------------------------------------------------------
+# A link group (Link Scans, or the multichannel split into `_ch<k>` scans) shares one
+# voxel grid, so only the main scan is registered elastically. Its learnt forward
+# transforms (`<main>_edit_<n>_elastic_fwd.nii.gz`, plus `_elastic_fwd.mat` when the
+# run saved one) are then applied to each same-shape linked child with exactly the
+# image recipe the main used (normalize to [-1, 1], linear interpolation, background
+# from the scan border, original range and dtype restored), and its paired mask with
+# nearest neighbour. The child gets its own `_edit_<n>_elastic` volume, lossy copy,
+# masks and `elastic_to`, so it shows the deformed shape everywhere a registered scan
+# does; it never gets `_elastic_fwd` / `_elastic_inv` warps, which stay on the main.
+# Its threshold is left as it is (the main's Dice threshold search is specific to the
+# main's intensities). Every engine (ANTs SyN presets, custom, FireANTs, DINOv3
+# elastic) saves ANTs-format warps through the same code, so all of them share this.
+# Outputs go through the elastic staging folder and are committed with the subject
+# JSON last (_commit_elastic_staging_dir), like the main's.
+LINKED_ELASTIC_SOURCE_KEY = 'elastic_from_linked'
+
+# Elastic quality fields that describe a registration the child never ran.
+_LINKED_ELASTIC_METADATA_KEYS_TO_DROP = (
+    'elastic_dice',
+    'elastic_ncc',
+    'elastic_error',
+    'elastic_settings',
+    'elastic_surface_distance',
+    'elastic_engine_result',
+    'elastic_compute',
+    'elastic_regularity',
+)
+
+
+def _latest_committed_elastic_edit_number(scan_dir, scan_name):
+    """Highest edit number among the committed `*_edit_<n>_elastic.nii.gz` volumes, or None."""
+    numbers = []
+    for path in _voxel_elastic_primary_volumes(scan_dir, scan_name):
+        match = re.search(r'_edit_(\d+)_elastic\.nii\.gz$', os.path.basename(path))
+        if match:
+            numbers.append(int(match.group(1)))
+    return max(numbers) if numbers else None
+
+
+def _committed_elastic_forward_transforms(directory, main_name):
+    """
+    The main scan's committed forward transforms, in the order ANTs applies them.
+
+    Returns (elastic_edit_number, [paths]). The order is the one the registration
+    returned (deformable warp first, then the initial affine `.mat` when present),
+    which is how ElasticRegistrationView saved and applied them. A double-pass run
+    keeps only its composed warp (no `.mat`), exactly as it was applied to the main.
+    """
+    scan_dir = os.path.join(directory, "extracted", main_name)
+    edit_number = _latest_committed_elastic_edit_number(scan_dir, main_name)
+    if edit_number is None:
+        return None, []
+    base = os.path.join(scan_dir, f"{main_name}_edit_{edit_number}_elastic_fwd")
+    transforms = []
+    if os.path.isfile(base + '.nii.gz'):
+        transforms.append(base + '.nii.gz')
+        if os.path.isfile(base + '.mat'):
+            transforms.append(base + '.mat')
+    return edit_number, transforms
+
+
+def _elastic_reference_fixed_image(directory, reference):
+    """
+    The fixed image (output grid) of an elastic registration to `reference`.
+
+    Same selection as ElasticRegistrationView: the reference's latest edit (raw when
+    it has none), or the temporary voxelization of a preserved-mesh reference.
+    Returns (ants_image, reference_is_preserved_mesh) or (None, False) when missing.
+    """
+    reference_json_path = os.path.join(directory, "extracted", reference, f"{reference}.json")
+    if not os.path.isfile(reference_json_path):
+        return None, False
+    with open(reference_json_path, 'r') as jf:
+        reference_metadata = json.load(jf)
+    if is_preserved_mesh_metadata(reference_metadata):
+        volume, spacing, _affine, _threshold, _mask = build_temporary_mesh_reference_volume(
+            directory, reference, reference_metadata,
+        )
+        return ants.from_numpy(volume, spacing=spacing, origin=(0.0, 0.0, 0.0), direction=np.eye(3)), True
+    reference_dir = os.path.join(directory, "extracted", reference)
+    fixed_image_path = os.path.join(reference_dir, f"{reference}.nii.gz")
+    edit_numbers = []
+    for path in glob.glob(os.path.join(reference_dir, f"{reference}_edit_*.nii.gz")):
+        match = re.search(r'_edit_(\d+)_', path)
+        if match:
+            edit_numbers.append(int(match.group(1)))
+    if edit_numbers:
+        matches = glob.glob(os.path.join(reference_dir, f"{reference}_edit_{max(edit_numbers)}_*.nii.gz"))
+        if matches:
+            fixed_image_path = matches[0]
+    if not os.path.isfile(fixed_image_path):
+        return None, False
+    return ants.image_read(fixed_image_path), False
+
+
+def _send_linked_elastic_progress(progress, scan_name, message, total, current):
+    channel_layer = get_channel_layer()
+    if channel_layer is None:
+        return
+    async_to_sync(channel_layer.group_send)(
+        'progress_group',
+        {
+            'type': 'send_progress',
+            'progress': progress,
+            'scan_name': scan_name,
+            'custom_message': message,
+            'total': total,
+            'current': current,
+        }
+    )
+
+
+# CRASH-SAFE PROTOCOL (see pipeline/crashSafety.py): every file this writes goes through
+# an atomic_* helper into the child's elastic staging folder, and the staged outputs are
+# committed with _commit_elastic_staging_dir (one SubjectTransaction, subject JSON last).
+def _apply_main_elastic_to_linked_child(directory, child, main_name, main_elastic_edit,
+                                        reference, transforms, fixed_image,
+                                        reference_is_preserved_mesh, registration_tools):
+    """Warp one linked child with the main's transforms; returns its result entry."""
+    child_dir = os.path.join(directory, "extracted", child)
+    child_json_path = os.path.join(child_dir, f"{child}.json")
+    with open(child_json_path, 'r') as jf:
+        metadata = json.load(jf)
+
+    # Source: the child's latest non-elastic edit (raw when it has none), as for a main.
+    source_path = _select_latest_non_elastic_edit_file(
+        glob.glob(os.path.join(child_dir, f"{child}_edit_*.nii.gz")), '_edit_'
+    ) or os.path.join(child_dir, f"{child}.nii.gz")
+    if not os.path.isfile(source_path):
+        return {'scan_name': child, 'status': 'failed', 'reason': 'no volume found'}
+
+    moving = _moving_volume_for_mesh_reference_registration(
+        ants.image_read(source_path), reference_is_preserved_mesh
+    )
+    moving_numpy = moving.numpy()
+    fixed_shape = tuple(fixed_image.numpy().shape)
+    if tuple(moving_numpy.shape) != fixed_shape:
+        return {
+            'scan_name': child, 'status': 'skipped',
+            'reason': f'shape {tuple(moving_numpy.shape)} differs from the reference grid {fixed_shape}',
+        }
+
+    new_edit = 0
+    while glob.glob(os.path.join(child_dir, f"{child}_edit_{new_edit}_*.nii.gz")):
+        new_edit += 1
+    source_stem = (
+        normalize_threshold_edit_stem(os.path.basename(source_path), child)
+        if '_edit_' in os.path.basename(source_path) else child
+    )
+    # Same switch as the main: single precision for volumes above 512^3 and for volumes the main
+    # registered shrunk. Since 2026-12-01 CPU ANTs may shrink below 512^3 (RAM plan,
+    # antsWorker.plan_cpu_ants_grid), so "shrunk" is read from the main's warp itself: its grid
+    # is coarser than the scan's (header only).
+    large = int(np.prod(moving_numpy.shape)) > 512 ** 3
+    if not large:
+        try:
+            import nibabel as nib
+            for _t in (transforms or []):
+                if isinstance(_t, str) and _t.endswith(('.nii', '.nii.gz')) and os.path.isfile(_t):
+                    if tuple(int(n) for n in nib.load(_t).header.get_data_shape()[:3]) != tuple(fixed_shape):
+                        large = True
+                    break
+        except Exception as exc:  # noqa: BLE001 - precision switch only
+            print(f"Linked elastic: could not read the main's warp grid ({exc}); using the size rule")
+
+    staging_dir = _create_elastic_staging_dir(child_dir)
+    try:
+        # Image: the main's recipe (ElasticRegistrationView) step by step.
+        original_dtype = moving_numpy.dtype
+        moving_range = [float(np.min(moving_numpy)), float(np.max(moving_numpy))]
+        background_value = registration_tools.get_background_value(
+            moving_numpy, mode="border", threshold=metadata['threshold']
+        )
+        adjusted_background_value = registration_tools.get_adjusted_background_value(
+            background_value, moving_numpy, -1, 1
+        )
+        moving_normalized = ants.from_numpy(
+            registration_tools.min_max_normalize(moving_numpy, -1, 1),
+            spacing=moving.spacing, origin=moving.origin, direction=moving.direction,
+        )
+        moving_numpy = None
+        warped = ants.apply_transforms(
+            fixed=fixed_image,
+            moving=moving_normalized,
+            transformlist=transforms,
+            defaultvalue=-1,
+            singleprecision=large,
+            verbose=False,
+        ).numpy()
+        moving_normalized = None
+        warped = np.where(warped == -1, adjusted_background_value, warped)
+        warped = registration_tools.restore_range(warped, moving_range[0], moving_range[1]).astype(original_dtype)
+        warped = _moving_volume_for_mesh_reference_save(warped, reference_is_preserved_mesh)
+
+        source_nifti = nib.load(source_path)
+        elastic_base = f"{child}_edit_{new_edit}_elastic"
+        atomic_nib_save(
+            nib.Nifti1Image(warped, source_nifti.affine, source_nifti.header),
+            os.path.join(staging_dir, f"{elastic_base}.nii.gz"),
+        )
+
+        # Paired mask of the source edit: same transforms, nearest neighbour.
+        lossy_mask = None
+        mask_src_path = os.path.join(child_dir, f"{source_stem}.nii.mask.gz")
+        if os.path.isfile(mask_src_path):
+            mask_read = os.path.join(staging_dir, f"{source_stem}_source_mask_read.nii.gz")
+            shutil.copyfile(mask_src_path, mask_read)
+            try:
+                mask_img = nib.load(mask_read)
+                mask_dtype = mask_img.get_data_dtype()
+                mask_data = nifti_voxels(mask_img, mask_dtype, round_values=True)
+                if reference_is_preserved_mesh:
+                    mask_data = _swap_voxel_volume_xz(mask_data)
+                fixed_proxy = ants.from_numpy(
+                    np.zeros(fixed_shape, dtype=np.float32),
+                    spacing=fixed_image.spacing, origin=fixed_image.origin, direction=fixed_image.direction,
+                )
+                mask_warped = ants.apply_transforms(
+                    fixed=fixed_proxy,
+                    moving=ants.from_numpy(
+                        mask_data.astype(np.float32),
+                        spacing=moving.spacing, origin=moving.origin, direction=moving.direction,
+                    ),
+                    transformlist=transforms,
+                    defaultvalue=0,
+                    singleprecision=large,
+                    interpolator='nearestNeighbor',
+                    verbose=False,
+                ).numpy().astype(mask_dtype)
+                mask_data = fixed_proxy = None
+                mask_warped = _moving_volume_for_mesh_reference_save(mask_warped, reference_is_preserved_mesh)
+                atomic_nib_save(
+                    nib.Nifti1Image(mask_warped, source_nifti.affine, source_nifti.header),
+                    os.path.join(staging_dir, f"{elastic_base}.nii.mask.gz"),
+                )
+                if 'lossy_compression' in metadata:
+                    resolution_factor = 2
+                    lc = metadata.get('lossy_compression')
+                    lc_entry = lc[-1] if isinstance(lc, list) and lc else (lc if isinstance(lc, dict) else {})
+                    try:
+                        resolution_factor = int(lc_entry.get('resolution_factor', resolution_factor))
+                    except (TypeError, ValueError, AttributeError):
+                        pass
+                    step = slice(None, None, resolution_factor)
+                    lossy_mask = np.ascontiguousarray(mask_warped[step, step, step]).astype(mask_dtype, copy=False)
+                mask_warped = None
+            finally:
+                try:
+                    os.remove(mask_read)
+                except OSError:
+                    pass
+        moving = None
+
+        # Subject JSON: registered to the main's reference through the main's warp.
+        # The threshold stays the child's own; the source edit is pinned at it so
+        # deleting the elastic edit restores it cleanly (per-edit thresholds).
+        snapshot_previous_edit_threshold(
+            metadata, source_stem, metadata.get('threshold'),
+            scan_dir=child_dir, scan_name=child,
+        )
+        metadata['elastic_to'] = reference
+        metadata['elastic_shift'] = 0.0
+        for key in _LINKED_ELASTIC_METADATA_KEYS_TO_DROP:
+            metadata.pop(key, None)
+        metadata.pop(ELASTIC_REDO_PENDING_KEY, None)
+        metadata[LINKED_ELASTIC_SOURCE_KEY] = {
+            'main': main_name,
+            'main_elastic_edit': f"{main_name}_edit_{main_elastic_edit}_elastic",
+            'transforms': [os.path.basename(t) for t in transforms],
+            'source_edit': source_stem,
+            'applied_at': datetime.now().isoformat(timespec='seconds'),
+        }
+        json_basename = f"{child}.json"
+        staged_json_path = os.path.join(staging_dir, json_basename)
+        atomic_write_json(staged_json_path, metadata, indent=4)
+
+        # Lossy copy after the JSON (save_as_lossy_nifti reads lossy_compression from it).
+        lossy_path = os.path.join(staging_dir, f"{child}_lossy_edit_{new_edit}_elastic.nii.gz")
+        registration_tools.save_as_lossy_nifti(warped, metadata['voxel_size'], staged_json_path, lossy_path)
+        warped = None
+        if lossy_mask is not None:
+            atomic_nib_save(
+                nib.Nifti1Image(lossy_mask, nib.load(lossy_path).affine, source_nifti.header),
+                os.path.join(staging_dir, f"{child}_lossy_edit_{new_edit}_elastic.nii.mask.gz"),
+            )
+            lossy_mask = None
+
+        _commit_elastic_staging_dir(child_dir, json_basename)
+    except Exception:
+        _remove_elastic_staging_dir(child_dir)
+        raise
+    finally:
+        cleanup_memory(stage=f"{child}: linked elastic applied")
+    print(f"Applied the elastic deformation of {main_name} to linked scan {child} (edit {new_edit})")
+    return {'scan_name': child, 'status': 'success', 'edit': f"{child}_edit_{new_edit}_elastic"}
+
+
+def apply_linked_elastic_to_children(directory, main_name, *, transforms=None, fixed_image=None,
+                                     reference_is_preserved_mesh=None, registration_tools=None,
+                                     progress_base=None, total=1, current=1):
+    """
+    Apply a link main's committed elastic deformation to its linked children.
+
+    `main_name` must be the main of its link group with a complete voxel elastic
+    registration. ElasticRegistrationView passes the transforms and fixed image it
+    just used; the standalone ApplyLinkedElasticView lets them be read back from disk.
+    Children that are faulty, preserved meshes, already elastically registered, or on
+    another grid are skipped with a reason. Returns one result entry per child, in
+    the linked_propagation format of the other linked tools (status success /
+    skipped / failed, with a reason).
+    """
+    group = get_link_group(directory, main_name)
+    if not group or group['main'] != main_name or not group['children']:
+        return []
+    if not _has_complete_voxel_elastic_registration(directory, main_name):
+        return [
+            {'scan_name': child, 'status': 'skipped', 'reason': f'{main_name} has no elastic registration'}
+            for child in group['children']
+        ]
+    reference = _subject_elastic_to_value(directory, main_name)
+    main_elastic_edit, committed = _committed_elastic_forward_transforms(directory, main_name)
+    transforms = list(transforms) if transforms else committed
+    missing = [t for t in transforms if not os.path.isfile(t)]
+    if not transforms or missing:
+        return [
+            {'scan_name': child, 'status': 'failed', 'reason': f'elastic warp of {main_name} not found'}
+            for child in group['children']
+        ]
+    if fixed_image is None:
+        fixed_image, reference_is_preserved_mesh = _elastic_reference_fixed_image(directory, reference)
+        if fixed_image is None:
+            return [
+                {'scan_name': child, 'status': 'failed', 'reason': f'reference {reference} not found'}
+                for child in group['children']
+            ]
+    registration_tools = registration_tools or RegistrationTools()
+
+    results = []
+    for child in group['children']:
+        child_metadata = load_scan_metadata(directory, child) or {}
+        if child_metadata.get('faulty', False):
+            results.append({'scan_name': child, 'status': 'skipped', 'reason': 'faulty'})
+            continue
+        if is_preserved_mesh_metadata(child_metadata):
+            results.append({'scan_name': child, 'status': 'skipped', 'reason': 'preserved mesh'})
+            continue
+        # Leftovers of an interrupted run (staging folder, warp-only files) go first.
+        scrub_incomplete_voxel_elastic_registration(directory, child)
+        if _has_complete_voxel_elastic_registration(directory, child):
+            results.append({
+                'scan_name': child, 'status': 'skipped',
+                'reason': 'elastic registration present (delete it to apply again)',
+            })
+            continue
+        _send_linked_elastic_progress(
+            progress_base if progress_base is not None else 0,
+            child,
+            f'Applying the elastic deformation of {main_name} to the linked scan {child}...',
+            total, current,
+        )
+        try:
+            results.append(_apply_main_elastic_to_linked_child(
+                directory, child, main_name, main_elastic_edit, reference, transforms,
+                fixed_image, reference_is_preserved_mesh, registration_tools,
+            ))
+        except Exception as exc:
+            import traceback
+            traceback.print_exc()
+            results.append({'scan_name': child, 'status': 'failed', 'reason': str(exc)})
+    return results
+
+
+class ApplyLinkedElasticView(APIView):
+    """
+    Apply learnt elastic deformations to linked children, on its own.
+
+    For link mains registered before their children were linked (or before this
+    existed). GET {directory}: the pending children count. POST {directory,
+    subjects?}: every link main with a complete voxel elastic registration (only
+    `subjects` when given) applies its deformation to its children that have none.
+    """
+    registration_tools = RegistrationTools()
+
+    @staticmethod
+    def _mains_with_pending_children(directory):
+        pending = {}
+        for name in list_extracted_scan_names(directory):
+            if not is_linked_main(directory, name):
+                continue
+            if not _has_complete_voxel_elastic_registration(directory, name):
+                continue
+            group = get_link_group(directory, name)
+            children = [
+                child for child in (group or {}).get('children', [])
+                if not _has_complete_voxel_elastic_registration(directory, child)
+            ]
+            if children:
+                pending[name] = children
+        return pending
+
+    def get(self, request):
+        directory = request.query_params.get('directory')
+        if not directory:
+            return Response({'error': 'directory is required'}, status=status.HTTP_400_BAD_REQUEST)
+        pending = self._mains_with_pending_children(directory)
+        return Response({'pending': pending, 'children': sum(len(v) for v in pending.values())})
+
+    def post(self, request):
+        directory = request.data.get('directory')
+        if not directory:
+            return Response({'error': 'directory is required'}, status=status.HTTP_400_BAD_REQUEST)
+        # Same live-run marker as elastic registration, so a project reload during the
+        # run does not scrub the children's staging folders.
+        run_key = _elastic_run_key(directory)
+        with _ACTIVE_ELASTIC_RUN_LOCK:
+            _ACTIVE_ELASTIC_RUN_DIRECTORIES.add(run_key)
+        try:
+            pending = self._mains_with_pending_children(directory)
+            only_subjects = request.data.get('subjects')
+            if isinstance(only_subjects, (list, tuple)):
+                wanted = {name for name in only_subjects if isinstance(name, str)}
+                pending = {main: kids for main, kids in pending.items() if main in wanted}
+            if not pending:
+                return Response({
+                    'message': 'No linked scans are waiting for an elastic deformation.',
+                    'linked_propagation': [],
+                })
+            mains = sorted(pending)
+            results = []
+            for idx, main_name in enumerate(mains):
+                results.extend(apply_linked_elastic_to_children(
+                    directory, main_name,
+                    registration_tools=self.registration_tools,
+                    progress_base=idx / len(mains), total=len(mains), current=idx + 1,
+                ))
+            _send_linked_elastic_progress(
+                1, 'all', 'Linked elastic deformations applied.', len(mains), len(mains)
+            )
+            applied = sum(1 for r in results if r.get('status') == 'success')
+            return Response({
+                'message': f'Applied learnt elastic deformations to {applied} linked scan{"" if applied == 1 else "s"}',
+                'linked_propagation': results,
+            })
+        finally:
+            with _ACTIVE_ELASTIC_RUN_LOCK:
+                _ACTIVE_ELASTIC_RUN_DIRECTORIES.discard(run_key)
+
+
+# ---------------------------------------------------------------------------
+# Linked atlas channels: the atlas of each linked channel, built like the atlas
+# ---------------------------------------------------------------------------
+# The atlas itself is built from the link mains only (CreateAtlasView filters linked
+# children out). Each linked channel (child named <main><suffix>, e.g. the `_ch<k>`
+# scans of a multichannel split) gets its own atlas with the same recipe and the same
+# mean shape: the intensity mean of that channel's elastically registered children
+# plus the reference's own child of that channel, warped by the atlas's average
+# inverse deformation, with the background fill, range restore and uint16 storage of
+# the atlas. A channel is built only when every atlas subject and the reference have
+# it, so it averages exactly the same specimens as the atlas.
+#
+# The population atlas is a single special subject (atlas/ folder, the name 'atlas'
+# hard-coded across viewer and tools), so the channels are kept in the hidden
+# atlas/.linked_channels/ folder as atlas<suffix>.nii.gz / _lossy.nii.gz / .json.
+# Promoting the atlas to the project reference (MakeAtlasReferenceView) turns each one
+# into a normal extracted subject ReferenceAtlas<suffix> linked to ReferenceAtlas
+# (atlas_paths.promote_linked_atlas_channels).
+def _link_child_suffixes(directory, main_name):
+    """
+    {channel key: child} for the linked children of `main_name` (which must be its
+    group's main). The key is the child's link channel (linkedScans.link_channel_of):
+    its stored `link_channel`, else the key derived from the group's names. For children
+    named <main_name><suffix> the derived key is that suffix, exactly as before, so
+    suffix-named projects keep their atlas channel names (atlas<suffix>).
+    """
+    group = get_link_group(directory, main_name)
+    if not group or group['main'] != main_name:
+        return {}
+    suffixes = {}
+    for child in group['children']:
+        key = link_channel_of(directory, child, group=group)
+        if not key:
+            continue
+        if key in suffixes:
+            # Two children of one main claim the same channel (a hand-set link_channel):
+            # neither can be paired safely, so the channel is left out for this main.
+            print(f"[LinkedAtlasChannels] {main_name}: {suffixes[key]} and {child} share link channel "
+                  f"'{key}'; that channel is skipped for this subject")
+            suffixes[key] = None
+            continue
+        suffixes[key] = child
+    return {key: child for key, child in suffixes.items() if child}
+
+
+def _latest_edit_volume_path(directory, scan_name):
+    """Latest edit by number (raw when none): the reference selection of CreateAtlasView."""
+    scan_dir = os.path.join(directory, "extracted", scan_name)
+    edit_numbers = []
+    for path in glob.glob(os.path.join(scan_dir, f"{scan_name}_edit_*.nii.gz")):
+        match = re.search(r'_edit_(\d+)_', path)
+        if match:
+            edit_numbers.append(int(match.group(1)))
+    if edit_numbers:
+        matches = glob.glob(os.path.join(scan_dir, f"{scan_name}_edit_{max(edit_numbers)}_*.nii.gz"))
+        if matches:
+            return matches[0]
+    return os.path.join(scan_dir, f"{scan_name}.nii.gz")
+
+
+def _latest_elastic_volume_path(directory, scan_name):
+    """
+    The committed elastic volume of a scan's latest elastic edit, or None.
+
+    A linked child's elastic is its main's deformation applied to it
+    (LINKED_ELASTIC_SOURCE_KEY, no warps of its own). It counts only while it still
+    matches: its `main_elastic_edit` must be the main's current latest elastic edit and
+    the elastic must be the child's newest edit. Otherwise (the main was re-registered,
+    or the child was edited after) the child is not on the atlas's deformation and
+    averaging it into a linked atlas channel would mix shapes, so None is returned.
+    """
+    scan_dir = os.path.join(directory, "extracted", scan_name)
+    edit_number = _latest_committed_elastic_edit_number(scan_dir, scan_name)
+    if edit_number is None or not _has_complete_voxel_elastic_registration(directory, scan_name):
+        return None
+    elastic_stem = f"{scan_name}_edit_{edit_number}_elastic"
+    linked_source = (load_scan_metadata(directory, scan_name) or {}).get(LINKED_ELASTIC_SOURCE_KEY)
+    if isinstance(linked_source, dict) and linked_source.get('main'):
+        main_name = linked_source['main']
+        main_dir = os.path.join(directory, "extracted", main_name)
+        main_edit_number = _latest_committed_elastic_edit_number(main_dir, main_name)
+        main_elastic_stem = (f"{main_name}_edit_{main_edit_number}_elastic"
+                             if main_edit_number is not None else None)
+        if linked_source.get('main_elastic_edit') != main_elastic_stem:
+            print(f"[LinkedAtlasChannels] {scan_name}: its elastic came from "
+                  f"{linked_source.get('main_elastic_edit')}, but {main_name}'s latest elastic is "
+                  f"{main_elastic_stem}; not used")
+            return None
+        # The stem alone is not proof: a main whose elastic was deleted and redone (e.g.
+        # to a new reference) usually gets the same `_edit_<n>_elastic` name again. The
+        # child's elastic must also target the main's current reference.
+        child_target = _subject_elastic_to_value(directory, scan_name)
+        main_target = _subject_elastic_to_value(directory, main_name)
+        if child_target != main_target:
+            print(f"[LinkedAtlasChannels] {scan_name}: its elastic targets {child_target}, but "
+                  f"{main_name}'s elastic targets {main_target}; not used")
+            return None
+        if latest_edit_stem_any(directory, scan_name) != elastic_stem:
+            print(f"[LinkedAtlasChannels] {scan_name}: edited after its linked elastic "
+                  f"({latest_edit_stem_any(directory, scan_name)}); not used")
+            return None
+    return os.path.join(scan_dir, f"{elastic_stem}.nii.gz")
+
+
+# CRASH-SAFE PROTOCOL (see pipeline/crashSafety.py): runs inside CreateAtlasView's
+# transaction on the atlas folder; every file goes through an atomic_* helper and the
+# previous build's channel files are removed with tracked_remove (undoable).
+def _build_one_linked_atlas_channel(directory, suffix, members, reference_child, reference_path,
+                                    inverse_path, channels_dir, registration_tools):
+    """Average one channel, give it the atlas's mean shape and save it (see block comment)."""
+    average = None
+    threshold_sum = 0.0
+    geometry = None
+    for child, path in members:
+        image = ants.image_read(path)
+        array = image.numpy()
+        if geometry is None:
+            geometry = (image.spacing, image.origin, image.direction, array.shape)
+        elif array.shape != geometry[3]:
+            raise ValueError(f'{child} has shape {array.shape}, the channel needs {geometry[3]}')
+        average = array if average is None else average + array
+        image = array = None
+        with open(os.path.join(directory, "extracted", child, f"{child}.json"), 'r') as jf:
+            child_metadata = json.load(jf)
+        # Threshold of this edit (per-edit thresholds), as the atlas reads its subjects'.
+        threshold_sum += resolve_edit_threshold(
+            child_metadata, os.path.join(directory, "extracted", child), child, os.path.basename(path)
+        )
+    reference_array = ants.image_read(reference_path).numpy()
+    if reference_array.shape != geometry[3]:
+        raise ValueError(f'{reference_child} has shape {reference_array.shape}, the channel needs {geometry[3]}')
+    average = average + reference_array
+    reference_array = None
+    with open(os.path.join(directory, "extracted", reference_child, f"{reference_child}.json"), 'r') as jf:
+        channel_metadata = json.load(jf)
+    threshold_sum += channel_metadata['threshold']
+    count = len(members) + 1
+    average = average / count
+    average_threshold = threshold_sum / count
+
+    # Same steps as the atlas: background from the border, [-1, 1] for the warp,
+    # -1 (outside) filled with the background, original range restored.
+    background_value = registration_tools.get_background_value(average, mode="border", threshold=average_threshold)
+    adjusted_background_value = registration_tools.get_adjusted_background_value(background_value, average, -1, 1)
+    min_max_values = [average.min(), average.max()]
+    spacing, origin, direction, _shape = geometry
+    normalized = ants.from_numpy(
+        registration_tools.min_max_normalize(average, -1, 1),
+        spacing=spacing, origin=origin, direction=direction,
+    )
+    average = None
+    warped = ants.apply_transforms(
+        fixed=normalized,
+        moving=normalized,
+        transformlist=[inverse_path],
+        whichtoinvert=[0],
+        defaultvalue=-1,  # Has to be -1 to avoid ants flag error (as for the atlas)
+        verbose=False,
+    ).numpy()
+    normalized = None
+    warped[warped == -1] = adjusted_background_value
+    restored = registration_tools.restore_range(warped, min_max_values[0], min_max_values[1])
+    warped = None
+
+    name = f"atlas{suffix}"
+    volume_path = os.path.join(channels_dir, f"{name}.nii.gz")
+    atomic_ants_write(
+        ants.from_numpy(restored.astype(np.float64), spacing=spacing, origin=origin, direction=direction),
+        volume_path,
+    )
+    # uint16 like the atlas (ANTs has no uint16 pixel type: re-save through nibabel).
+    written = nib.load(volume_path)
+    as_uint16 = np.clip(np.rint(np.asanyarray(written.dataobj, dtype=np.float32)), 0, 65535).astype(np.uint16)
+    header = written.header.copy()
+    header.set_data_dtype(np.uint16)
+    header.set_slope_inter(1.0, 0.0)
+    atomic_nib_save(nib.Nifti1Image(as_uint16, written.affine, header), volume_path)
+    written = as_uint16 = None
+
+    # Metadata: the reference channel's JSON with the atlas's own resets.
+    channel_metadata['threshold'] = average_threshold
+    for key in ('elastic_dice', 'elastic_ncc', 'elastic_error', 'elastic_to', 'elastic_surface_distance',
+                'elastic_regularity', 'alignment_shift', 'alignment_error', 'alignment_to', 'landmarks'):
+        channel_metadata[key] = None
+    # linked_to is set when the atlas is promoted; link_channel (LINK_CHANNEL_KEY) belonged
+    # to the reference child's group, the promoted channel derives its own from its name.
+    for key in ('linked_to', LINKED_ELASTIC_SOURCE_KEY, LINK_CHANNEL_KEY, 'faulty', 'flag', 'rigid_alignment_quality'):
+        channel_metadata.pop(key, None)
+    channel_metadata['name'] = name
+    channel_metadata['atlas_reference'] = reference_child
+    channel_metadata['atlas_subjects'] = [child for child, _path in members]
+    channel_metadata['atlas_linked_channel'] = {'atlas': 'atlas', 'suffix': suffix}
+    channel_metadata['lossy_compression'] = []
+    json_path = os.path.join(channels_dir, f"{name}.json")
+    atomic_write_json(json_path, channel_metadata, indent=4)
+    registration_tools.save_as_lossy_nifti(
+        restored, channel_metadata['voxel_size'], json_path,
+        os.path.join(channels_dir, f"{name}_lossy.nii.gz"),
+    )
+    restored = None
+    cleanup_memory(stage=f"atlas{suffix}: linked atlas channel saved")
+    return name
+
+
+def build_linked_atlas_channels(directory, reference, dataset_images, inverse_path, registration_tools):
+    """
+    Build every linked atlas channel after the atlas (called by CreateAtlasView).
+
+    Returns one entry per channel suffix: {'channel', 'name', 'status', 'reason'}.
+    Writes atlas_linked_channels (the built names) into atlas.json.
+    """
+    atlas_dir = resolve_atlas_dir(directory)
+    channels_dir = os.path.join(atlas_dir, LINKED_ATLAS_CHANNELS_DIRNAME)
+    # A rebuilt atlas has a new mean shape: the previous build's channels go first.
+    if os.path.isdir(channels_dir):
+        for entry in os.listdir(channels_dir):
+            entry_path = os.path.join(channels_dir, entry)
+            if os.path.isfile(entry_path):
+                tracked_remove(entry_path)
+
+    subject_suffixes = {main: _link_child_suffixes(directory, main) for main in dataset_images}
+    reference_suffixes = _link_child_suffixes(directory, reference)
+    candidates = set(reference_suffixes)
+    for suffixes in subject_suffixes.values():
+        candidates.update(suffixes)
+    if not candidates:
+        return []
+
+    results = []
+    built = []
+    for idx, suffix in enumerate(sorted(candidates)):
+        reference_child = reference_suffixes.get(suffix)
+        members = []
+        missing = []
+        for main in dataset_images:
+            child = subject_suffixes[main].get(suffix)
+            path = _latest_elastic_volume_path(directory, child) if child else None
+            if path is None:
+                missing.append(main)
+            else:
+                members.append((child, path))
+        if reference_child is None:
+            results.append({'channel': suffix, 'status': 'skipped',
+                            'reason': f'the reference {reference} has no {suffix} linked scan'})
+            continue
+        if missing:
+            results.append({'channel': suffix, 'status': 'skipped',
+                            'reason': f'no elastically registered {suffix} linked scan for {", ".join(missing)}'})
+            continue
+        _send_linked_elastic_progress(
+            0.99, f"atlas{suffix}",
+            f'Building the linked atlas channel atlas{suffix} from {len(members) + 1} scans...',
+            len(candidates), idx + 1,
+        )
+        os.makedirs(channels_dir, exist_ok=True)
+        try:
+            name = _build_one_linked_atlas_channel(
+                directory, suffix, members, reference_child, _latest_edit_volume_path(directory, reference_child),
+                inverse_path, channels_dir, registration_tools,
+            )
+            built.append(name)
+            results.append({'channel': suffix, 'name': name, 'status': 'success'})
+        except Exception as exc:
+            import traceback
+            traceback.print_exc()
+            results.append({'channel': suffix, 'status': 'failed', 'reason': str(exc)})
+
+    atlas_json_path = os.path.join(atlas_dir, "atlas.json")
+    with open(atlas_json_path, 'r') as jf:
+        atlas_metadata = json.load(jf)
+    atlas_metadata['atlas_linked_channels'] = built
+    atomic_write_json(atlas_json_path, atlas_metadata, indent=4)
+    return results
 
 
 class CreateAtlasView(APIView):
@@ -15500,6 +17786,51 @@ class CreateAtlasView(APIView):
         # Get all the directories in the extracted directory except the atlas and any faulty files
         dataset_images = [f for f in list_extracted_scan_names(directory)
                          if f != reference and f not in faulty_files]
+        # Linked children are not part of the population: they hold their main's
+        # deformation (another channel of the same specimen) and no warps of their own.
+        dataset_images = filter_out_linked_children(directory, dataset_images)
+
+        # Linked scan projects build the atlas with its linked channels and promote it
+        # straight away to ReferenceAtlas (see promote_linked_atlas below). Only one
+        # ReferenceAtlas can exist, so an existing one blocks the run up front, before
+        # any work, instead of leaving a new atlas that cannot be promoted.
+        if is_reference_atlas_promoted(directory) and any(
+            has_link_partners(directory, name) for name in dataset_images + [reference]
+        ):
+            return Response(
+                {
+                    'message': (
+                        f'This project has linked scans, so the new atlas and its linked channels '
+                        f'are promoted to {REFERENCE_ATLAS_SUBJECT}, but {REFERENCE_ATLAS_SUBJECT} '
+                        f'already exists. Delete {REFERENCE_ATLAS_SUBJECT} (and its linked scans) '
+                        f'and choose another reference, then create the atlas again.'
+                    ),
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Every subject's warps must map to this reference. After the reference changed (another
+        # scan chosen, or an atlas promoted to ReferenceAtlas), older registrations still map to
+        # the previous one; with a same-size grid every check below would pass and those warps
+        # would be averaged into the atlas silently. Refuse up front, naming each subject.
+        other_reference = []
+        for dataset_image in dataset_images:
+            reason = elastic_target_reason(load_scan_metadata(directory, dataset_image), reference)
+            if reason:
+                other_reference.append(f"{dataset_image} ({reason})")
+        if other_reference:
+            print(f"[CreateAtlas] Subjects registered to another reference than {reference}: {other_reference}")
+            return Response(
+                {
+                    'message': (
+                        f'The elastic registrations of {len(other_reference)} subject(s) target another '
+                        f'reference than {reference}: {", ".join(other_reference)}. Redo their elastic '
+                        f'registration to {reference}, then create the atlas again.'
+                    ),
+                    'subjects': [entry.split(' (')[0] for entry in other_reference],
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         # Find the latest edit of each dataset image that matches with _elastic.nii.gz and their inverse transformation matching with _elastic_inv.nii.gz
         dataset_images_transformed = []
@@ -15557,6 +17888,115 @@ class CreateAtlasView(APIView):
 
         print(f"{len(dataset_images_transformed)} dataset images: {dataset_images_transformed}")
         print(f"{len(dataset_images_fwd_transformations)} dataset image forward transformations: {dataset_images_fwd_transformations}")
+
+        # --- Check the grids and pick one common grid for the forward warps ---
+        # The warped volumes (_elastic) are always on the reference's full-res grid, but
+        # the warps (_elastic_fwd) need not be: the GPU elastic (FireANTs, beta) engine
+        # sizes its optimization grid by the free VRAM at run time, so each subject of
+        # one batch can get a different warp grid; the ANTs path keeps full resolution
+        # below 512^3 voxels and shrinks above it; mixed-engine projects combine both.
+        # All of them are FOV-matched to the reference (save_displacement_field_nifti),
+        # so they are the same kind of continuous field sampled on different grids.
+        # Averaging needs one grid: the finest warp grid of the population is used and
+        # coarser warps are resampled onto it in physical space
+        # (RegistrationTools.resample_displacement_field_to_grid), which gives the very
+        # displacements ANTs applies at those points. Grids that do not cover the
+        # reference's field of view, or warped volumes off the reference grid, cannot be
+        # matched this way and stop the run with a message naming the subjects.
+        reference_header = nib.load(reference_image).header
+        reference_shape = tuple(int(s) for s in reference_header.get_data_shape()[:3])
+        reference_extent = self.registration_tools.physical_extent_mm(
+            reference_shape, reference_header.get_zooms()[:3]
+        )
+        off_grid_volumes = []
+        off_fov_warps = []
+        warp_grids = []
+        for subject_name, elastic_path, fwd_path in zip(
+            dataset_images, dataset_images_transformed, dataset_images_fwd_transformations
+        ):
+            elastic_shape = tuple(int(s) for s in nib.load(elastic_path).header.get_data_shape()[:3])
+            if elastic_shape != reference_shape:
+                off_grid_volumes.append(f"{subject_name} {elastic_shape}")
+            fwd_header = nib.load(fwd_path).header
+            fwd_shape = tuple(int(s) for s in fwd_header.get_data_shape()[:3])
+            fwd_extent = self.registration_tools.physical_extent_mm(fwd_shape, fwd_header.get_zooms()[:3])
+            # Same tolerance as RegistrationTools.ensure_displacement_field_fov.
+            if not np.allclose(fwd_extent, reference_extent, rtol=0.02, atol=0.05):
+                off_fov_warps.append(
+                    f"{subject_name} ({', '.join(f'{e:.2f}' for e in fwd_extent)} mm)"
+                )
+            warp_grids.append((subject_name, fwd_path, fwd_shape))
+
+        if off_grid_volumes:
+            print(f"[CreateAtlas] Elastic volumes off the reference grid {reference_shape}: {off_grid_volumes}")
+            return Response(
+                {
+                    'message': (
+                        f'The elastic results of {len(off_grid_volumes)} subject(s) are not on the grid '
+                        f'of the reference {reference} {reference_shape}: {", ".join(off_grid_volumes)}. '
+                        f'The reference grid changed after they were registered (for example a crop or a '
+                        f're-extraction). Redo their rigid alignment and elastic registration to {reference}, '
+                        f'then create the atlas again.'
+                    ),
+                    'subjects': [entry.split(' ')[0] for entry in off_grid_volumes],
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if off_fov_warps:
+            print(
+                f"[CreateAtlas] Forward warps whose field of view differs from the reference "
+                f"({', '.join(f'{e:.2f}' for e in reference_extent)} mm): {off_fov_warps}"
+            )
+            return Response(
+                {
+                    'message': (
+                        f'The elastic warps of {len(off_fov_warps)} subject(s) do not cover the field of view '
+                        f'of the reference {reference} ({", ".join(f"{e:.2f}" for e in reference_extent)} mm): '
+                        f'{", ".join(off_fov_warps)}. Redo their elastic registration to {reference}, '
+                        f'then create the atlas again.'
+                    ),
+                    'subjects': [entry.split(' ')[0] for entry in off_fov_warps],
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # The atlas is written to <project>/atlas. On a network share a folder can be
+        # read-only for Aurora (e.g. the Windows read-only attribute on a CIFS mount shows
+        # as r-x), which used to surface as a bare 500 from makedirs.
+        if not os.access(directory, os.W_OK):
+            print(f"[CreateAtlas] Project folder is not writable: {directory}")
+            return Response(
+                {
+                    'message': (
+                        f'Aurora cannot write in the project folder {directory}: it is read-only for '
+                        f'this computer (on a network share this is usually the Windows read-only '
+                        f'attribute of the folder). Make the folder writable, then create the atlas again.'
+                    ),
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        warp_target_path = None
+        warp_target_shape = None
+        warp_target_geometry = None
+        if warp_grids:
+            # Finest grid = most voxels (all grids span the same FOV).
+            _target_subject, warp_target_path, warp_target_shape = max(
+                warp_grids, key=lambda entry: int(np.prod(entry[2]))
+            )
+            distinct_grids = sorted({entry[2] for entry in warp_grids})
+            if len(distinct_grids) > 1:
+                warp_target_image = ants.image_read(warp_target_path)
+                warp_target_geometry = {
+                    'origin': warp_target_image.origin,
+                    'spacing': warp_target_image.spacing,
+                    'direction': warp_target_image.direction,
+                }
+                del warp_target_image
+                print(
+                    f"[CreateAtlas] Forward warps are on {len(distinct_grids)} different grids {distinct_grids}; "
+                    f"resampling them to the finest one {warp_target_shape} (from {_target_subject}) before averaging"
+                )
 
         # Initialize WebSocket progress tracking
         total_scans = len(dataset_images_transformed)
@@ -15621,6 +18061,22 @@ class CreateAtlasView(APIView):
             # Load the forward transformation dataset image with its metadata, and turn it into a numpy array
             forward_transformation_dataset_image = ants.image_read(dataset_images_fwd_transformations[i])
             forward_transformation_dataset_image_numpy = forward_transformation_dataset_image.numpy()
+            # Warps on a coarser grid than the common one: resample in physical space (see above).
+            if warp_target_geometry is not None and tuple(forward_transformation_dataset_image_numpy.shape[:3]) != tuple(warp_target_shape):
+                print(
+                    f"[CreateAtlas] {dataset_images[i]}: resampling forward warp "
+                    f"{tuple(forward_transformation_dataset_image_numpy.shape[:3])} -> {tuple(warp_target_shape)}"
+                )
+                forward_transformation_dataset_image_numpy = self.registration_tools.resample_displacement_field_to_grid(
+                    forward_transformation_dataset_image_numpy,
+                    {
+                        'origin': forward_transformation_dataset_image.origin,
+                        'spacing': forward_transformation_dataset_image.spacing,
+                        'direction': forward_transformation_dataset_image.direction,
+                    },
+                    warp_target_shape,
+                    warp_target_geometry,
+                )
 
             # Add the transformed dataset image numpy to the average intensity image numpy
             if average_intensity_image is None:
@@ -15642,7 +18098,8 @@ class CreateAtlasView(APIView):
             # Open the json metadata and extract the threshold
             with open(os.path.join(directory, "extracted", dataset_images[i], f"{dataset_images[i]}.json"), 'r') as jf:
                 dataset_image_metadata = json.load(jf)
-            threshold = dataset_image_metadata['threshold']
+            # Threshold of this edit (per-edit thresholds; rigidAlignment.resolve_edit_threshold).
+            threshold = resolve_edit_threshold(dataset_image_metadata, os.path.join(directory, 'extracted', dataset_images[i]), dataset_images[i], os.path.basename(dataset_images_transformed[i]))
             if average_threshold is None:
                 average_threshold = threshold
             else:
@@ -15710,14 +18167,16 @@ class CreateAtlasView(APIView):
             spacing=image_spacing,      # Use preserved metadata
             origin=image_origin,        # Use preserved metadata
             direction=image_direction)  # Use preserved metadata
-        # Load the latest subject who is not the reference as a nibabel image
-        latest_subject_transform = nib.load(dataset_images_fwd_transformations[0])
+        # Header template: the warp on the common grid (the finest warp grid, see above),
+        # so the averaged field keeps that grid's FOV-matched affine.
+        latest_subject_transform = nib.load(warp_target_path)
 
-        # Turn latest_subject_transform into a numpy array
-        latest_subject_transform_numpy = latest_subject_transform.get_fdata()
-
-        # Adapt the shape of average_forward_transformation_deformation to the shape of latest_subject_transform_numpy
-        average_forward_transformation_deformation = np.resize(average_forward_transformation_deformation, latest_subject_transform_numpy.shape)
+        # ANTs gives (X, Y, Z, 3); the NIfTI warp layout is (X, Y, Z, 1, 3). Same number of
+        # values on the same grid, so a reshape (never np.resize, which would silently repeat
+        # or drop values if the sizes ever differed).
+        average_forward_transformation_deformation = np.reshape(
+            average_forward_transformation_deformation, latest_subject_transform.shape
+        )
         
         # Create the deformation field nifti by cloning the header from the template
         deformation_field_nifti = nib.Nifti1Image(
@@ -15828,13 +18287,24 @@ class CreateAtlasView(APIView):
         reference_metadata['elastic_error'] = None
         reference_metadata['elastic_to'] = None
         reference_metadata['elastic_surface_distance'] = None
+        reference_metadata['elastic_regularity'] = None
         reference_metadata['name'] = 'atlas'
         reference_metadata['atlas_reference'] = reference
         reference_metadata['atlas_subjects'] = dataset_images
         reference_metadata['alignment_shift'] = None
         reference_metadata['alignment_error'] = None
         reference_metadata['alignment_to'] = None
+        reference_metadata.pop('rigid_alignment_quality', None)  # rigidAlignmentQuality.RECORD_KEY
+        # The reference's link fields describe the reference's own group, not the atlas: a
+        # copied linked_to would make the atlas look like a linked child of the reference
+        # (and batch tools would skip it). promote_linked_atlas_channels sets linked_to
+        # itself (ReferenceAtlas as its own main) when linked atlas channels exist.
+        for key in ('linked_to', LINKED_ELASTIC_SOURCE_KEY, LINKED_EDIT_OPS_KEY, LINK_CHANNEL_KEY):
+            reference_metadata.pop(key, None)
         reference_metadata['landmarks'] = None
+        # Landmark schemes: custom-scheme summaries of the reference do not describe the atlas.
+        for scheme_id in all_scheme_ids(directory)[1:]:
+            reference_metadata.pop(landmarks_metadata_key(scheme_id), None)
         reference_metadata['lossy_compression'] = []
         atomic_write_json(os.path.join(resolve_atlas_dir(directory), f"atlas.json"), reference_metadata, indent=4)
 
@@ -15861,6 +18331,17 @@ class CreateAtlasView(APIView):
             os.path.join(resolve_atlas_dir(directory), f"atlas.json"),
             os.path.join(resolve_atlas_dir(directory), f"atlas_lossy.nii.gz")
         )
+        average_intensity_image_transformed_numpy_restored = None
+
+        # Linked channels: one atlas per channel of the link groups, averaged from the
+        # linked children and given this atlas's mean shape (build_linked_atlas_channels).
+        linked_atlas_channels = build_linked_atlas_channels(
+            directory,
+            reference,
+            dataset_images,
+            average_inverse_transformation_deformation_path,
+            self.registration_tools,
+        )
 
         # Send progress update before each scan is processed
         channel_layer = get_channel_layer()
@@ -15878,7 +18359,31 @@ class CreateAtlasView(APIView):
                 }
             )
 
-        return Response({'message': 'Atlas created'}, status=status.HTTP_200_OK)
+        message = 'Atlas created'
+        built_channels = [c['name'] for c in linked_atlas_channels if c.get('status') == 'success']
+        if built_channels:
+            message += f" with {len(built_channels)} linked channel{'' if len(built_channels) == 1 else 's'} ({', '.join(built_channels)})"
+        not_built = [c for c in linked_atlas_channels if c.get('status') != 'success']
+        if not_built:
+            message += '. Not built: ' + '; '.join(f"{c['channel']}: {c.get('reason') or c['status']}" for c in not_built)
+        # Linked scan projects: an atlas with linked channels is promoted straight away
+        # (the UI then calls MakeAtlasReferenceView, as the Promote button does), so the
+        # atlas and its channels become ReferenceAtlas and its linked scans. Promotion
+        # runs as its own request because it moves the atlas folder this view's
+        # transaction covers. Only one ReferenceAtlas can exist: an existing one blocks
+        # the run at the start; the check here is only a safety net.
+        promote_linked_atlas = bool(built_channels) and not is_reference_atlas_promoted(directory)
+        if built_channels and not promote_linked_atlas:
+            message += (f". Not promoted: {REFERENCE_ATLAS_SUBJECT} already exists, so the atlas "
+                        f"and its linked channels stay as the population atlas")
+        return Response(
+            {
+                'message': message,
+                'linked_atlas_channels': linked_atlas_channels,
+                'promote_linked_atlas': promote_linked_atlas,
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class RegistrationHeatmapView(APIView):
@@ -16165,7 +18670,8 @@ class PhysicallyAccurateMeshView(APIView):
             spacing = voxel_size_for_edit_stem(
                 metadata, edit, filename, scan_dir=os.path.join(directory, sub_path)
             )
-            threshold = metadata['threshold']
+            # Threshold of this edit (per-edit thresholds; rigidAlignment.resolve_edit_threshold).
+            threshold = resolve_edit_threshold(metadata, os.path.join(directory, sub_path), filename, edit)
             print(f"Using voxel spacing: {spacing}, threshold: {threshold}")
 
             # Stages for the progress bar (see stepProgress.py).
@@ -16203,6 +18709,9 @@ class PhysicallyAccurateMeshView(APIView):
             # swapped, so exported reference PLYs should use the same basis as
             # preserved-mesh aligned edits. Swapping X/Z flips handedness, so
             # reverse winding once more to keep normals consistent.
+            # Landmark exports of voxel subjects apply the same 0<->2 swap
+            # (coordinateFrames.landmark_positions_to_export_frame), so this PLY
+            # and the exported landmarks overlay exactly outside Aurora.
             vertices = vertices[:, [2, 1, 0]]
             faces = faces[:, ::-1]
 
@@ -16343,13 +18852,16 @@ def strip_nifti_basename(filename):
     return basename
 
 
-def _resolve_primary_edit_nifti_path(scan_dir, scan_name, edit_number=None, prefer_landmarks=False):
+def _resolve_primary_edit_nifti_path(scan_dir, scan_name, edit_number=None, prefer_landmarks=False,
+                                     scheme_id=MAIN_SCHEME_ID):
     """
     Resolve the primary volume NIfTI for a subject (latest edit, or a specific slot).
 
     Unsorted globs of `{name}_edit_{n}*.nii.gz` can return orphaned
     `*_mask_temp.nii.gz` leftovers from mask conversion; those must never be
     treated as the edit volume when building `*_landmarks.json` paths.
+
+    prefer_landmarks looks for landmark files of `scheme_id` (landmarkSchemes.py).
     """
     if edit_number is None:
         highest = -1
@@ -16383,7 +18895,7 @@ def _resolve_primary_edit_nifti_path(scan_dir, scan_name, edit_number=None, pref
         with_landmarks = [
             path for path in candidates
             if os.path.isfile(
-                os.path.join(scan_dir, f"{strip_nifti_basename(path)}_landmarks.json")
+                os.path.join(scan_dir, landmarks_filename(strip_nifti_basename(path), scheme_id))
             )
         ]
         if with_landmarks:
@@ -16586,9 +19098,14 @@ def _load_upload_mesh_and_metadata(directory, filename, edit):
     nifti_img = nib.load(nifti_path)
     original_dtype = nifti_img.get_data_dtype()
     nifti_data = nifti_voxels(nifti_img, original_dtype)
-    nifti_data = gaussian_filter(nifti_data, sigma=0.3)
+    # Same array as scipy's gaussian_filter, computed in threaded slabs
+    # (parallelVolumeOps; pipeline/tests/test_parallel_gaussian.py).
+    nifti_data = parallelVolumeOps.gaussian_filter(nifti_data, 0.3)
 
-    threshold = json_metadata['threshold']
+    # Threshold of this edit (per-edit thresholds; rigidAlignment.resolve_edit_threshold).
+    threshold = resolve_edit_threshold(
+        json_metadata, os.path.dirname(json_path), filename, edit
+    )
     voxel_size = json_metadata['voxel_size']
     vertices, faces, _, _ = measure.marching_cubes(
         nifti_data,
@@ -16652,11 +19169,14 @@ def _save_landmarks_bundle(
     std_distance,
     outliers,
     outliers_six,
+    scheme_id=MAIN_SCHEME_ID,
 ):
-    landmarks_path = os.path.join(directory, sub_path, edit + "_landmarks.json")
+    # scheme_id: which landmark scheme the bundle belongs to (landmarkSchemes.py); main
+    # keeps the legacy file names and the legacy 'landmarks' summary key.
+    landmarks_path = os.path.join(directory, sub_path, landmarks_filename(edit, scheme_id))
     atomic_write_json(landmarks_path, landmarks_list, indent=4)
 
-    distances_path = os.path.join(directory, sub_path, edit + "_landmark_distances.json")
+    distances_path = os.path.join(directory, sub_path, distances_filename(edit, scheme_id))
     distances_dict = {
         'distances': distances.tolist(),
         'snap_distance': None,
@@ -16664,7 +19184,7 @@ def _save_landmarks_bundle(
     atomic_write_json(distances_path, distances_dict, indent=4)
 
     num_landmarks = len(landmarks_list)
-    json_metadata['landmarks'] = {
+    json_metadata[landmarks_metadata_key(scheme_id)] = {
         'num_landmarks': int(num_landmarks),
         'mean_distance': float(mean_distance),
         'std_distance': float(std_distance),
@@ -16672,6 +19192,10 @@ def _save_landmarks_bundle(
         'outliers_six': int(outliers_six) if outliers_six is not None else None,
     }
     atomic_write_json(json_path, json_metadata, indent=4)
+
+
+# Progress-bar steps of the upload fit (UploadLandmarksView, action 'fit').
+LANDMARK_UPLOAD_FIT_STEPS = 5
 
 
 class UploadLandmarksView(APIView):
@@ -16697,8 +19221,25 @@ class UploadLandmarksView(APIView):
             # are enabled. Without snap, use the full mesh so internal landmarks are not biased
             # toward the exterior during RANSAC / mesh ICP.
             fit_use_outer_shell = snap_to_mesh and use_outer_shell
+            # Landmark schemes: the upload lands in the active scheme only (validated
+            # before anything is computed, so a bad id never writes anything).
+            try:
+                scheme_id = resolve_request_scheme(request, directory)
+            except LandmarkSchemeError as exc:
+                return scheme_error_response(exc)
 
-            print(f"Processing landmark upload for {filename}, edit: {edit}, action: {action}")
+            print(f"Processing landmark upload for {filename}, edit: {edit}, action: {action}, scheme: {scheme_id}")
+
+            # The fit can take a while on large meshes: report its stages on the progress
+            # bar (see stepProgress.py; the client opens the bar for action 'fit').
+            # Steps: 1 mesh, 2 outer shell, 3 RANSAC pose, 4 mesh ICP, 5 snap + save.
+            fit_steps = None
+            if action == 'fit':
+                fit_steps = StepProgress(
+                    LANDMARK_UPLOAD_FIT_STEPS, filename, 'Fitting landmarks to mesh'
+                )
+                fit_steps.start()
+                fit_steps(1, 'Building the scan mesh')
 
             edit = _normalize_upload_edit(edit, filename)
             print(f"Using edit: {edit}")
@@ -16725,6 +19266,7 @@ class UploadLandmarksView(APIView):
                     f"(allow_scaling={allow_scaling}, snap_to_mesh={snap_to_mesh}, "
                     f"use_outer_shell={use_outer_shell}, fit_use_outer_shell={fit_use_outer_shell})..."
                 )
+                fit_steps(2, 'Extracting the outer shell')
                 fit_mesh_vertices, fit_mesh_faces = _prepare_upload_fit_mesh(
                     vertices,
                     faces,
@@ -16733,12 +19275,23 @@ class UploadLandmarksView(APIView):
                 )
                 # Outer shell is always built for registration; full mesh handles interior
                 # landmarks and final distance reporting when snap is off.
-                if is_preserved_mesh:
+                # When the fit mesh already IS the outer shell (snap + shell on), reuse it:
+                # the second _prepare_upload_fit_mesh call had exactly the same inputs
+                # (flipped winding, outer shell), so it returned the same mesh, and the
+                # outer-shell extraction is the slowest part of building it.
+                if is_preserved_mesh or fit_use_outer_shell:
                     outer_shell_vertices, outer_shell_faces = fit_mesh_vertices, fit_mesh_faces
                 else:
                     outer_shell_vertices, outer_shell_faces = _prepare_upload_fit_mesh(
                         vertices, faces, use_outer_shell=True
                     )
+
+                # Fit stages -> progress-bar steps (the RANSAC pool's tier -> capsule).
+                fit_stage_steps = {'ransac': 3, 'icp': 4, 'snap': 5}
+
+                def report_fit_stage(stage, message):
+                    fit_steps(fit_stage_steps.get(stage, 4), message)
+
                 fitted_array = landmark_upload_aligner.fit_landmarks_to_mesh(
                     landmarks_array,
                     fit_mesh_vertices,
@@ -16749,6 +19302,8 @@ class UploadLandmarksView(APIView):
                     outer_shell_vertices=outer_shell_vertices,
                     outer_shell_faces=outer_shell_faces,
                     voxel_size=voxel_size,
+                    progress_callback=report_fit_stage,
+                    resource_tier_callback=fit_steps.set_resource_tier,
                 )
                 for i, fitted_position in enumerate(fitted_array):
                     landmarks_list[i]['position'] = fitted_position.tolist()
@@ -16848,6 +19403,8 @@ class UploadLandmarksView(APIView):
                     'threshold_used': LANDMARK_UPLOAD_MISMATCH_VOXEL_MULTIPLIER,
                 }, status=status.HTTP_409_CONFLICT)
 
+            if fit_steps is not None:
+                fit_steps(LANDMARK_UPLOAD_FIT_STEPS, 'Saving landmarks')
             _save_landmarks_bundle(
                 directory,
                 sub_path,
@@ -16861,6 +19418,7 @@ class UploadLandmarksView(APIView):
                 std_distance,
                 outliers,
                 outliers_six,
+                scheme_id=scheme_id,
             )
 
             response_payload = {'message': 'Landmarks uploaded successfully'}
@@ -16923,7 +19481,9 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
         shrink_factor = None
         
         # If any coordinate is significantly outside field bounds, calculate shrink factor
-        if (original_shape[0] != field_shape[0] and original_shape[1] != field_shape[1] and original_shape[2] != field_shape[2]):
+        # Any axis differing (fix 2026-12-01): a minimal shrink (e.g. 0.996) can round a short
+        # axis to the same size, and requiring all three to differ then skipped the scaling.
+        if tuple(int(n) for n in original_shape[:3]) != tuple(int(n) for n in field_shape):
             # Calculate shrink factor as the average ratio of coordinate bounds to field dimensions
             print("Original shape: ", original_shape)
             print("Field shape: ", field_shape)
@@ -17096,7 +19656,9 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
         return image_transformed
 
 
-    def distance_analysis(self, directory, filename, edit, landmarks, snap_distance):
+    def distance_analysis(self, directory, filename, edit, landmarks, snap_distance,
+                          scheme_id=MAIN_SCHEME_ID):
+        # scheme_id: landmark scheme whose distances file + summary key are written.
 
         # Get the sub path
         if filename == "atlas":
@@ -17127,6 +19689,7 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
             metadata=json_metadata,
             json_path=json_path,
             distances_basename=distances_basename,
+            scheme_id=scheme_id,
         )
 
     def snap_landmarks_to_mesh(self, landmarks, vertices, faces, voxel_size):
@@ -17159,6 +19722,12 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
 
     def post(self, request, *args, **kwargs):
         directory = request.data.get('directory')
+        # Landmark schemes: transfer reads AND writes the active scheme only (the source
+        # set and every target subject's set belong to the same scheme).
+        try:
+            scheme_id = resolve_request_scheme(request, directory)
+        except LandmarkSchemeError as exc:
+            return scheme_error_response(exc)
         reference = request.data.get('reference')
         transferType = request.data.get('transferType')
         autoSnapToMesh = request.data.get('autoSnapToMesh')
@@ -17171,6 +19740,9 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
             request.data.get('flagFilter', 'off') if request.data else 'off',
         )
         flagged_set = load_flagged_subject_names(directory) if directory else set()
+        # Subjects whose elastic targets another reference than `reference` (their warps
+        # would carry the landmarks from the wrong frame): skipped, and named in the reply.
+        skipped_other_reference = []
 
         if transferType == "atlas-to-subjects":
             print(f"Transferring landmarks from atlas to {directory}")
@@ -17187,7 +19759,7 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
                             faulty_files.append(file)
 
             # list all _landmarks.json in the atlas folder
-            landmarks_files = [f for f in os.listdir(os.path.join(directory, "atlas")) if f.endswith("_landmarks.json")]
+            landmarks_files = [f for f in os.listdir(os.path.join(directory, "atlas")) if f.endswith(landmarks_suffix(scheme_id))]
             landmarks_files = [os.path.basename(f) for f in landmarks_files]
 
             # if it is more than one, check if any has the word edit, if so get the number of the edits and load the latest one (highest number)
@@ -17201,7 +19773,7 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
                     latest_atlas_file = os.path.join(resolve_atlas_dir(directory), "atlas.nii.gz")
                 else:
                     # Wildcards must be expanded with glob; a literal '*' in the path fails on Windows (OSError 22).
-                    landmarks_pattern = os.path.join(resolve_atlas_dir(directory), f"atlas_edit_{edit_number}_*_landmarks.json")
+                    landmarks_pattern = os.path.join(resolve_atlas_dir(directory), landmarks_filename(f"atlas_edit_{edit_number}_*", scheme_id))
                     atlas_pattern = os.path.join(resolve_atlas_dir(directory), f"atlas_edit_{edit_number}*.nii.gz")
                     landmarks_matches = sorted(glob.glob(landmarks_pattern))
                     if not landmarks_matches:
@@ -17209,7 +19781,7 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
                             {
                                 'message': (
                                     f'No atlas landmarks file found for edit {edit_number}. '
-                                    f'Expected pattern: atlas_edit_{edit_number}_*_landmarks.json'
+                                    f'Expected pattern: {landmarks_filename(f"atlas_edit_{edit_number}_*", scheme_id)}'
                                 )
                             },
                             status=status.HTTP_400_BAD_REQUEST,
@@ -17243,6 +19815,15 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
                                and os.path.isdir(os.path.join(directory, "extracted", f))]
             extracted_folders = apply_flag_filter(extracted_folders, flagged_set, flag_filter)
             extracted_folders = filter_out_linked_children(directory, extracted_folders)
+            extracted_folders, skipped_other_reference = drop_subjects_registered_elsewhere(
+                directory, extracted_folders, reference, "TransferLandmarks")
+            if not extracted_folders and skipped_other_reference:
+                return Response(
+                    {'message': 'No subject can receive the atlas landmarks: '
+                                + '; '.join(f"{s['scan_name']} {s['reason']}" for s in skipped_other_reference),
+                     'skipped': skipped_other_reference},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
             extracted_folders.sort()
             print(extracted_folders)
 
@@ -17380,7 +19961,8 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
             # Load json metadata
             with open(os.path.join(directory, "extracted", reference, f"{reference}.json"), 'r') as jf:
                 ref_json_metadata = json.load(jf)
-            reference_threshold = ref_json_metadata['threshold']
+            # Threshold of this edit (per-edit thresholds; rigidAlignment.resolve_edit_threshold).
+            reference_threshold = resolve_edit_threshold(ref_json_metadata, reference_scan_dir, reference, os.path.basename(reference_nifti_path) if reference_nifti_path else None)
             ref_voxel_size = ref_json_metadata['voxel_size']
 
             snap_distance = None
@@ -17434,7 +20016,7 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
 
             # Perform distance analysis (extract positions only)
             positions_array = np.array([lm['position'] for lm in landmarks_atlas])
-            self.distance_analysis(directory, reference, reference_file, positions_array, snap_distance)
+            self.distance_analysis(directory, reference, reference_file, positions_array, snap_distance, scheme_id=scheme_id)
 
             if autoSnapToMesh:
                 del reference_nifti_data, vertices, faces
@@ -17457,7 +20039,7 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
                 )
             
             # Save the landmarks to a json file in the reference folder with the latest edit as the prepend
-            landmarks_path = os.path.join(directory, "extracted", reference, f"{reference_file}_landmarks.json")
+            landmarks_path = os.path.join(directory, "extracted", reference, landmarks_filename(reference_file, scheme_id))
             print(f"Saving landmarks to {landmarks_path}")
             atomic_write_json(landmarks_path, landmarks_atlas, indent=4)
 
@@ -17528,7 +20110,7 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
             
                     # Skip this folder if landmarks already exist and overwriteExistingLandmarks is False
                     if not overwriteExistingLandmarks:
-                        landmarks_check_path = os.path.join(directory, "extracted", folder, f"{edit_file}_landmarks.json")
+                        landmarks_check_path = os.path.join(directory, "extracted", folder, landmarks_filename(edit_file, scheme_id))
                         if os.path.exists(landmarks_check_path):
                             print(f"Landmarks already exist for {folder} ({landmarks_check_path}), skipping...")
                             k += 1
@@ -17619,7 +20201,8 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
                         # Load json metadata
                         with open(os.path.join(directory, "extracted", folder, f"{folder}.json"), 'r') as jf:
                             current_json_metadata = json.load(jf)
-                        current_threshold = current_json_metadata['threshold']
+                        # Threshold of this edit (per-edit thresholds; rigidAlignment.resolve_edit_threshold).
+                        current_threshold = resolve_edit_threshold(current_json_metadata, os.path.join(directory, 'extracted', folder), folder, edit_file)
                         current_voxel_size = current_json_metadata['voxel_size']
 
                         # Add validation:
@@ -17665,10 +20248,10 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
 
                     # Perform distance analysis (extract positions only)
                     positions_array = np.array([lm['position'] for lm in initial_landmark_copy])
-                    self.distance_analysis(directory, folder, edit_file, positions_array, snap_distance)
+                    self.distance_analysis(directory, folder, edit_file, positions_array, snap_distance, scheme_id=scheme_id)
 
                     # Save the landmarks
-                    landmarks_path = os.path.join(directory, "extracted", folder, f"{edit_file}_landmarks.json")
+                    landmarks_path = os.path.join(directory, "extracted", folder, landmarks_filename(edit_file, scheme_id))
                     print(f"Saving landmarks to {landmarks_path}")
                     atomic_write_json(landmarks_path, initial_landmark_copy, indent=4)
 
@@ -17711,6 +20294,8 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
                                and os.path.isdir(os.path.join(directory, "extracted", f))]
             extracted_folders = apply_flag_filter(extracted_folders, flagged_set, flag_filter)
             extracted_folders = filter_out_linked_children(directory, extracted_folders)
+            extracted_folders, skipped_other_reference = drop_subjects_registered_elsewhere(
+                directory, extracted_folders, reference, "TransferLandmarks")
             # Only subjects with an elastic registration can receive landmarks (the loop below
             # skips the rest); drop them here so the progress count matches the real work.
             extracted_folders = [
@@ -17723,7 +20308,10 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
             total_scans = len(extracted_folders)
             if total_scans == 0:
                 return Response(
-                    {'message': f'No subjects with an elastic registration found to transfer landmarks from {reference}'},
+                    {'message': f'No subjects with an elastic registration to {reference} found to transfer landmarks from {reference}'
+                                + (' (skipped: ' + '; '.join(f"{s['scan_name']} {s['reason']}" for s in skipped_other_reference) + ')'
+                                   if skipped_other_reference else ''),
+                     'skipped': skipped_other_reference},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
@@ -17748,7 +20336,7 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
             # NIfTI edit stem.
             _, reference_metadata_for_landmarks = self._load_metadata(directory, reference)
             if is_preserved_mesh_metadata(reference_metadata_for_landmarks):
-                landmarks_ref = self._load_latest_mesh_landmarks(directory, reference)
+                landmarks_ref = self._load_latest_mesh_landmarks(directory, reference, scheme_id=scheme_id)
                 if not landmarks_ref:
                     return Response({'message': f'No landmarks found for mesh reference {reference}'}, status=status.HTTP_400_BAD_REQUEST)
                 ref_voxel_size = None
@@ -17758,7 +20346,7 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
                 # Prefer the edit that already has landmarks; never pick orphaned
                 # `*_mask_temp.nii.gz` leftovers from mask conversion.
                 reference_nifti_path = _resolve_primary_edit_nifti_path(
-                    reference_scan_dir, reference, prefer_landmarks=True
+                    reference_scan_dir, reference, prefer_landmarks=True, scheme_id=scheme_id
                 )
                 reference_file = (
                     strip_nifti_basename(reference_nifti_path)
@@ -17766,7 +20354,7 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
                 )
 
                 # Load the reference landmarks (new format with position and landmark_type)
-                landmarks_path = os.path.join(directory, "extracted", reference, f"{reference_file}_landmarks.json")
+                landmarks_path = os.path.join(directory, "extracted", reference, landmarks_filename(reference_file, scheme_id))
                 if not os.path.isfile(landmarks_path):
                     return Response(
                         {
@@ -17829,6 +20417,7 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
                             edit_stem = self.transfer_reference_landmarks_to_mesh_subject(
                                 directory, folder, reference, initial_landmark_copy,
                                 overwrite_existing=overwriteExistingLandmarks,
+                                scheme_id=scheme_id,
                             )
                             if edit_stem is None:
                                 print(f"No elastic mesh edit found for {folder}, skipping...")
@@ -17877,7 +20466,7 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
 
                     # Skip this folder if landmarks already exist and overwriteExistingLandmarks is False
                     if not overwriteExistingLandmarks:
-                        landmarks_check_path = os.path.join(directory, "extracted", folder, f"{edit_file}_landmarks.json")
+                        landmarks_check_path = os.path.join(directory, "extracted", folder, landmarks_filename(edit_file, scheme_id))
                         if os.path.exists(landmarks_check_path):
                             print(f"Landmarks already exist for {folder} ({landmarks_check_path}), skipping...")
                             k += 1
@@ -17916,7 +20505,8 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
                         # Load json metadata
                         with open(os.path.join(directory, "extracted", folder, f"{folder}.json"), 'r') as jf:
                             current_json_metadata = json.load(jf)
-                        current_threshold = current_json_metadata['threshold']
+                        # Threshold of this edit (per-edit thresholds; rigidAlignment.resolve_edit_threshold).
+                        current_threshold = resolve_edit_threshold(current_json_metadata, os.path.join(directory, 'extracted', folder), folder, edit_file)
                         current_voxel_size = current_json_metadata['voxel_size']
 
                         # Add validation:
@@ -17962,10 +20552,10 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
 
                     # Perform distance analysis (extract positions only)
                     positions_array = np.array([lm['position'] for lm in initial_landmark_copy])
-                    self.distance_analysis(directory, folder, edit_file, positions_array, snap_distance)
+                    self.distance_analysis(directory, folder, edit_file, positions_array, snap_distance, scheme_id=scheme_id)
 
                     # Save the landmarks
-                    landmarks_path = os.path.join(directory, "extracted", folder, f"{edit_file}_landmarks.json")
+                    landmarks_path = os.path.join(directory, "extracted", folder, landmarks_filename(edit_file, scheme_id))
                     print(f"Saving landmarks to {landmarks_path}")
                     atomic_write_json(landmarks_path, initial_landmark_copy, indent=4)
 
@@ -18003,7 +20593,7 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
 
             # Check if atlas landmarks already exist and overwriteExistingLandmarks is False
             if not overwriteExistingLandmarks:
-                atlas_landmarks_path = os.path.join(resolve_atlas_dir(directory), "atlas_landmarks.json")
+                atlas_landmarks_path = os.path.join(resolve_atlas_dir(directory), landmarks_filename("atlas", scheme_id))
                 if os.path.exists(atlas_landmarks_path):
                     return Response({'message': 'Atlas landmarks already exist and overwrite is disabled'}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -18012,7 +20602,7 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
             # Load reference landmarks
             reference_scan_dir = os.path.join(directory, "extracted", reference)
             reference_nifti_path = _resolve_primary_edit_nifti_path(
-                reference_scan_dir, reference, prefer_landmarks=True
+                reference_scan_dir, reference, prefer_landmarks=True, scheme_id=scheme_id
             )
             reference_file = (
                 strip_nifti_basename(reference_nifti_path)
@@ -18020,7 +20610,7 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
             )
 
             # Load the reference landmarks (new format with position and landmark_type)
-            landmarks_path = os.path.join(directory, "extracted", reference, f"{reference_file}_landmarks.json")
+            landmarks_path = os.path.join(directory, "extracted", reference, landmarks_filename(reference_file, scheme_id))
             if not os.path.isfile(landmarks_path):
                 return Response(
                     {
@@ -18135,10 +20725,10 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
 
             # Perform distance analysis (extract positions only)
             positions_array = np.array([lm['position'] for lm in landmarks])
-            self.distance_analysis(directory, "atlas", atlas_file, positions_array, snap_distance)
+            self.distance_analysis(directory, "atlas", atlas_file, positions_array, snap_distance, scheme_id=scheme_id)
 
             # Save the landmarks
-            landmarks_path = os.path.join(resolve_atlas_dir(directory), "atlas_landmarks.json")
+            landmarks_path = os.path.join(resolve_atlas_dir(directory), landmarks_filename("atlas", scheme_id))
             print(f"Saving landmarks to {landmarks_path}")
             atomic_write_json(landmarks_path, landmarks, indent=4)
 
@@ -18184,6 +20774,14 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
                     {'message': f'Selected scan "{current_subject}" is marked faulty'},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
+            # Its warps must map to this reference, not to an earlier one.
+            target_reason = elastic_target_reason(subject_metadata, reference)
+            if target_reason:
+                return Response(
+                    {'message': f'Selected scan "{current_subject}" is {target_reason}: redo its elastic '
+                                f'registration to {reference} first'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
             channel_layer = get_channel_layer()
             if channel_layer is not None:
@@ -18208,19 +20806,19 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
                 ref_mesh_path = self._source_mesh_path(directory, reference, "latest", ref_metadata)
                 reference_file = self._mesh_stem(ref_mesh_path)
                 landmarks_out_path = os.path.join(
-                    directory, "extracted", reference, f"{reference_file}_landmarks.json"
+                    directory, "extracted", reference, landmarks_filename(reference_file, scheme_id)
                 )
             else:
                 reference_scan_dir = os.path.join(directory, "extracted", reference)
                 reference_nifti_path = _resolve_primary_edit_nifti_path(
-                    reference_scan_dir, reference, prefer_landmarks=True
+                    reference_scan_dir, reference, prefer_landmarks=True, scheme_id=scheme_id
                 )
                 reference_file = (
                     strip_nifti_basename(reference_nifti_path)
                     if reference_nifti_path else reference
                 )
                 landmarks_out_path = os.path.join(
-                    directory, "extracted", reference, f"{reference_file}_landmarks.json"
+                    directory, "extracted", reference, landmarks_filename(reference_file, scheme_id)
                 )
 
             if not overwriteExistingLandmarks and os.path.exists(landmarks_out_path):
@@ -18241,6 +20839,7 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
                 try:
                     transferred, transfer_distances = self.transfer_mesh_subject_landmarks_to_reference(
                         directory, current_subject, reference,
+                        scheme_id=scheme_id,
                     )
                 except ValueError as exc:
                     return Response({'message': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
@@ -18300,7 +20899,7 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
                     )
                 edit_file = strip_nifti_basename(edit_nifti_path)
 
-                landmarks_path = os.path.join(subject_dir, f"{edit_file}_landmarks.json")
+                landmarks_path = os.path.join(subject_dir, landmarks_filename(edit_file, scheme_id))
                 if not os.path.isfile(landmarks_path):
                     return Response(
                         {
@@ -18451,14 +21050,15 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
 
             positions_array = np.array([lm['position'] for lm in landmarks])
             self.distance_analysis(
-                directory, reference, reference_file, positions_array, snap_distance
+                directory, reference, reference_file, positions_array, snap_distance,
+                scheme_id=scheme_id,
             )
 
             # If mesh transfer produced query distances and snap was off, still record them
             if transfer_distances is not None and snap_distance is None:
                 distances_path = os.path.join(
                     directory, "extracted", reference,
-                    f"{reference_file}_landmark_distances.json",
+                    distances_filename(reference_file, scheme_id),
                 )
                 try:
                     if os.path.isfile(distances_path):
@@ -18507,7 +21107,11 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        return Response({'message': 'Landmarks transferred successfully'}, status=status.HTTP_200_OK)
+        message = 'Landmarks transferred successfully'
+        if skipped_other_reference:
+            message += (f". Skipped {len(skipped_other_reference)} subject(s) registered to another reference: "
+                        + '; '.join(f"{s['scan_name']} {s['reason']}" for s in skipped_other_reference))
+        return Response({'message': message, 'skipped': skipped_other_reference}, status=status.HTTP_200_OK)
 
 
 class PropagateMaskView(APIView):
@@ -18578,6 +21182,32 @@ class PropagateMaskView(APIView):
         if skipped_meshes:
             print(f"Skipping preserved mesh subjects for mask propagation: {skipped_meshes}")
         return voxel_folders
+
+    @staticmethod
+    def _split_warp_targets(directory, folders, reference):
+        """
+        (kept, skipped) for propagation through the subjects' own inverse warps to
+        `reference`. Skipped, each with its reason (returned to the UI instead of the
+        silent "no inverse field" skip): linked children, which follow their main's
+        deformation and have no warp of their own, and subjects registered to another
+        reference (drop_subjects_registered_elsewhere), whose warps lead to another frame.
+        """
+        kept, skipped = [], []
+        for folder in folders:
+            if is_linked_child(directory, folder):
+                skipped.append({'scan_name': folder,
+                                'reason': 'linked scan (follows its main scan, no warp of its own)'})
+            else:
+                kept.append(folder)
+        kept, other_reference = drop_subjects_registered_elsewhere(directory, kept, reference, "PropagateMask")
+        return kept, skipped + other_reference
+
+    @staticmethod
+    def _skipped_suffix(skipped):
+        if not skipped:
+            return ''
+        return (f". Skipped {len(skipped)}: "
+                + '; '.join(f"{s['scan_name']} ({s['reason']})" for s in skipped))
 
     # CRASH-SAFE PROTOCOL (see pipeline/crashSafety.py): every file this writes goes through
     # an atomic_* helper, so a crash never leaves a half-written file. Subject data written
@@ -18897,6 +21527,12 @@ class PropagateMaskView(APIView):
                 else:
                     extracted_folders = []
             
+            # Only subjects whose own inverse warp leads to this reference can receive it.
+            extracted_folders, skipped_targets = self._split_warp_targets(directory, extracted_folders, reference)
+            if only_current_subject and current_subject and not extracted_folders and skipped_targets:
+                return Response({'message': f"Cannot propagate to {current_subject}: {skipped_targets[0]['reason']}.",
+                                 'skipped': skipped_targets}, status=status.HTTP_400_BAD_REQUEST)
+
             total_scans = len(extracted_folders) + 1  # +1 for reference
             
             # Send progress update
@@ -19089,7 +21725,8 @@ class PropagateMaskView(APIView):
 
                     # Post-processing: apply threshold
                     if do_threshold:
-                        subject_threshold = folder_metadata.get('threshold', 0)
+                        # Threshold of this edit (per-edit thresholds; rigidAlignment.resolve_edit_threshold).
+                        subject_threshold = resolve_edit_threshold(folder_metadata, os.path.join(directory, 'extracted', folder), folder, os.path.basename(target_image_path), default=0)
                         self._apply_threshold_to_mask(
                             mask_path=mask_output,
                             image_path=target_image_path,
@@ -19130,7 +21767,8 @@ class PropagateMaskView(APIView):
                     }
                 )
 
-            return Response({'message': 'Atlas mask propagated successfully to all subjects'}, status=status.HTTP_200_OK)
+            return Response({'message': 'Atlas mask propagated successfully to all subjects' + self._skipped_suffix(skipped_targets),
+                             'skipped': skipped_targets}, status=status.HTTP_200_OK)
         
         # ------------------------ Reference to Subjects ------------------------
         elif transferType == "reference-to-subjects":
@@ -19209,8 +21847,14 @@ class PropagateMaskView(APIView):
                 else:
                     extracted_folders = []
             
+            # Only subjects whose own inverse warp leads to this reference can receive it.
+            extracted_folders, skipped_targets = self._split_warp_targets(directory, extracted_folders, reference)
+            if not extracted_folders and skipped_targets:
+                return Response({'message': 'No subject can receive the reference mask' + self._skipped_suffix(skipped_targets),
+                                 'skipped': skipped_targets}, status=status.HTTP_400_BAD_REQUEST)
+
             total_scans = len(extracted_folders)
-            
+
             # Propagate to each subject
             for idx, folder in enumerate(extracted_folders):
                 # Send progress update
@@ -19332,7 +21976,8 @@ class PropagateMaskView(APIView):
 
                     # Post-processing: apply threshold 
                     if do_threshold:
-                        subject_threshold = folder_metadata.get('threshold', 0)
+                        # Threshold of this edit (per-edit thresholds; rigidAlignment.resolve_edit_threshold).
+                        subject_threshold = resolve_edit_threshold(folder_metadata, os.path.join(directory, 'extracted', folder), folder, os.path.basename(target_image_path), default=0)
                         self._apply_threshold_to_mask(
                             mask_path=mask_output,
                             image_path=target_image_path,
@@ -19374,7 +22019,8 @@ class PropagateMaskView(APIView):
                     }
                 )
 
-            return Response({'message': 'Reference mask propagated successfully to all subjects'}, status=status.HTTP_200_OK)
+            return Response({'message': 'Reference mask propagated successfully to all subjects' + self._skipped_suffix(skipped_targets),
+                             'skipped': skipped_targets}, status=status.HTTP_200_OK)
         
         # ------------------------ Reference to Atlas ------------------------
         elif transferType == "reference-to-atlas":
@@ -19586,6 +22232,14 @@ class PropagateMaskView(APIView):
             if subject_metadata.get('faulty', False):
                 return Response(
                     {'message': f'Selected scan "{current_subject}" is marked faulty'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            # Its warp must lead to this reference, not to an earlier one.
+            target_reason = elastic_target_reason(subject_metadata, reference)
+            if target_reason:
+                return Response(
+                    {'message': f'Selected scan "{current_subject}" is {target_reason}: redo its elastic '
+                                f'registration to {reference} first'},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
             if is_preserved_mesh_metadata(subject_metadata):
@@ -20097,7 +22751,9 @@ class SnapToMeshView(APIView):
     # an atomic_* helper, so a crash never leaves a half-written file. Subject data written
     # here is covered by the transaction that the calling view or batch loop opens. Adding a
     # new derivative file? Use an atomic_* helper and keep it inside that transaction.
-    def distance_analysis(self, directory, filename, edit, landmarks, vertices, faces, snap_distance):
+    def distance_analysis(self, directory, filename, edit, landmarks, vertices, faces, snap_distance,
+                          scheme_id=MAIN_SCHEME_ID):
+        # scheme_id: landmark scheme whose distances file + summary key are written.
 
         # Get the sub path
         if filename == "atlas":
@@ -20114,7 +22770,10 @@ class SnapToMeshView(APIView):
             json_metadata = json.load(jf)
 
         # Get threshold from json metadata
-        threshold = json_metadata['threshold']
+        # Threshold of this edit (per-edit thresholds; rigidAlignment.resolve_edit_threshold).
+        threshold = resolve_edit_threshold(
+            json_metadata, os.path.dirname(json_path), filename, edit
+        )
 
         # Get number of landmarks
         num_landmarks = len(landmarks)
@@ -20150,11 +22809,11 @@ class SnapToMeshView(APIView):
         }
 
         # Save the distances to a json file
-        distances_path = os.path.join(directory, sub_path, edit + "_landmark_distances.json")
+        distances_path = os.path.join(directory, sub_path, distances_filename(edit, scheme_id))
         atomic_write_json(distances_path, distances_dict, indent=4)
 
         # Add metadata entry named landmarks, within it add the number of landmarks and the accuracy
-        json_metadata['landmarks'] = {
+        json_metadata[landmarks_metadata_key(scheme_id)] = {
             'num_landmarks': int(num_landmarks),
             'mean_distance': float(mean_distance),
             'std_distance': float(std_distance),
@@ -20214,7 +22873,13 @@ class SnapToMeshView(APIView):
         if isinstance(use_outer_shell, str):
             use_outer_shell = use_outer_shell.strip().lower() in ('true', '1', 'yes', 'on')
 
-        print(f"Snapping landmarks to mesh for {filename} with edit {edit} (use_outer_shell={use_outer_shell})")
+        # Landmark schemes: snap the active scheme's landmarks only.
+        try:
+            scheme_id = resolve_request_scheme(request, directory)
+        except LandmarkSchemeError as exc:
+            return scheme_error_response(exc)
+
+        print(f"Snapping landmarks to mesh for {filename} with edit {edit} (use_outer_shell={use_outer_shell}, scheme={scheme_id})")
 
         # change edit to not-lossy
         if edit is not None:
@@ -20241,7 +22906,10 @@ class SnapToMeshView(APIView):
             json_metadata = json.load(jf)
 
         # Get threshold from json metadata
-        threshold = json_metadata['threshold']
+        # Threshold of this edit (per-edit thresholds; rigidAlignment.resolve_edit_threshold).
+        threshold = resolve_edit_threshold(
+            json_metadata, os.path.dirname(json_path), filename, edit
+        )
 
         if prefer_mask:
             mask_path = nifti_path.replace('.nii.gz', '.nii.mask.gz')
@@ -20277,7 +22945,7 @@ class SnapToMeshView(APIView):
             print(f"snap-to-mesh: using full marching-cubes surface without outer-shell extraction ({len(vertices)} vertices)")
 
         #load the landmarks (new format with position and landmark_type)
-        landmarks_path = os.path.join(directory, sub_path, edit.replace(".nii.gz", "_landmarks.json"))
+        landmarks_path = os.path.join(directory, sub_path, landmarks_filename(edit.replace(".nii.gz", ""), scheme_id))
         with open(landmarks_path, 'r') as jf:
             landmarks_data = json.load(jf)
             # Extract positions and types from new format
@@ -20307,10 +22975,11 @@ class SnapToMeshView(APIView):
 
         # recalculate the distance analysis
         steps(4, 'Measuring landmark distances')
-        self.distance_analysis(directory, filename, edit, snapped_positions, vertices, faces, snap_distance)
+        self.distance_analysis(directory, filename, edit, snapped_positions, vertices, faces, snap_distance,
+                               scheme_id=scheme_id)
 
         # Save the landmarks
-        landmarks_path = os.path.join(directory, sub_path, edit.replace(".nii.gz", "_landmarks.json"))
+        landmarks_path = os.path.join(directory, sub_path, landmarks_filename(edit.replace(".nii.gz", ""), scheme_id))
         atomic_write_json(landmarks_path, landmarks_list, indent=4)
 
 
@@ -20758,7 +23427,10 @@ class SaveLandmarkGuidepointsView(APIView):
                 directory, filename, edit, json_metadata, sub_path, use_outer_shell=use_outer_shell
             )
 
-        threshold = json_metadata['threshold']
+        # Threshold of this edit (per-edit thresholds; rigidAlignment.resolve_edit_threshold).
+        threshold = resolve_edit_threshold(
+            json_metadata, os.path.dirname(json_path), filename, edit
+        )
         if edit is not None:
             nifti_filename = edit + ".nii.gz"
         else:
@@ -20766,7 +23438,7 @@ class SaveLandmarkGuidepointsView(APIView):
 
         nifti_path = os.path.join(directory, sub_path, nifti_filename)
         nifti_img = nib.load(nifti_path)
-        nifti_data = nifti_voxels(nifti_img, np.int16)
+        nifti_data = nifti_voxels(nifti_img, nifti_img.get_data_dtype())  # stored dtype: an int16 cast wrapped uint16 values > 32767 negative (2026-11-24)
 
         volume = gaussian_filter(nifti_data, sigma=0.3)
         voxel_size = voxel_size_for_edit_stem(
@@ -20812,8 +23484,10 @@ class SaveLandmarkGuidepointsView(APIView):
         mesh_context=None,
         is_partial_save=False,
         use_outer_shell=True,
+        scheme_id=MAIN_SCHEME_ID,
     ):
         # mesh_context (when given) was built by the caller with the same use_outer_shell.
+        # scheme_id: landmark scheme whose distances file + summary key are updated.
         if mesh_context is not None:
             vertices, faces, voxel_size, json_metadata, sub_path = mesh_context
         else:
@@ -20823,7 +23497,7 @@ class SaveLandmarkGuidepointsView(APIView):
         distance_surface = 'outer_shell' if use_outer_shell else 'full_mesh'
 
         json_path = os.path.join(directory, sub_path, f"{filename}.json")
-        existing_landmarks_meta = json_metadata.get('landmarks') or {}
+        existing_landmarks_meta = json_metadata.get(landmarks_metadata_key(scheme_id)) or {}
         existing_outliers = existing_landmarks_meta.get('outliers')
         existing_outliers_six = existing_landmarks_meta.get('outliers_six')
         existing_snapped_outliers = existing_landmarks_meta.get('snapped_outliers')
@@ -20831,11 +23505,9 @@ class SaveLandmarkGuidepointsView(APIView):
         exclude_from_outliers = changed_indices if is_partial_save else set()
         has_voxel_size = isinstance(voxel_size, (int, float)) and voxel_size > 0
 
-        if edit is not None:
-            distances_filename = edit + "_landmark_distances.json"
-        else:
-            distances_filename = filename + "_landmark_distances.json"
-        distances_path = os.path.join(directory, sub_path, distances_filename)
+        # (local name kept distinct from the landmarkSchemes.distances_filename helper)
+        distances_name = distances_filename(edit if edit is not None else filename, scheme_id)
+        distances_path = os.path.join(directory, sub_path, distances_name)
 
         existing_distances = None
         existing_snap_distance = None
@@ -20928,7 +23600,7 @@ class SaveLandmarkGuidepointsView(APIView):
             landmarks_meta['snapped_mean_distance'] = None
             landmarks_meta['snapped_std_distance'] = None
 
-        json_metadata['landmarks'] = landmarks_meta
+        json_metadata[landmarks_metadata_key(scheme_id)] = landmarks_meta
         atomic_write_json(json_path, json_metadata, indent=4)
 
     def snap_guidepoints_to_mesh(self, guidepoints, vertices, faces, voxel_size=None):
@@ -20963,7 +23635,9 @@ class SaveLandmarkGuidepointsView(APIView):
     # an atomic_* helper, so a crash never leaves a half-written file. Subject data written
     # here is covered by the transaction that the calling view or batch loop opens. Adding a
     # new derivative file? Use an atomic_* helper and keep it inside that transaction.
-    def distance_analysis(self, directory, filename, edit, landmarks, snap_distance):
+    def distance_analysis(self, directory, filename, edit, landmarks, snap_distance,
+                          scheme_id=MAIN_SCHEME_ID):
+        # scheme_id: landmark scheme whose distances file + summary key are written.
         # Get the sub path
         if filename == "atlas":
             sub_path = "atlas"
@@ -20976,7 +23650,10 @@ class SaveLandmarkGuidepointsView(APIView):
             json_metadata = json.load(jf)
 
         # Get threshold from json metadata
-        threshold = json_metadata['threshold']
+        # Threshold of this edit (per-edit thresholds; rigidAlignment.resolve_edit_threshold).
+        threshold = resolve_edit_threshold(
+            json_metadata, os.path.dirname(json_path), filename, edit
+        )
 
         # Get number of landmarks
         num_landmarks = len(landmarks)
@@ -20989,7 +23666,7 @@ class SaveLandmarkGuidepointsView(APIView):
         
         nifti_path = os.path.join(directory, sub_path, nifti_filename)
         nifti_img = nib.load(nifti_path)
-        nifti_data = nifti_voxels(nifti_img, np.int16)
+        nifti_data = nifti_voxels(nifti_img, nifti_img.get_data_dtype())  # stored dtype: an int16 cast wrapped uint16 values > 32767 negative (2026-11-24)
         
         # Marching cubes to get the surface mesh (following SnapToMeshView format)
         volume = gaussian_filter(nifti_data, sigma=0.3)
@@ -21037,16 +23714,13 @@ class SaveLandmarkGuidepointsView(APIView):
             snapped_std_distance = None
 
         # Save the distances to a json file
-        if edit is not None:
-            distances_filename = edit + "_landmark_distances.json"
-        else:
-            distances_filename = filename + "_landmark_distances.json"
-        
-        distances_path = os.path.join(directory, sub_path, distances_filename)
+        # (local name kept distinct from the landmarkSchemes.distances_filename helper)
+        distances_name = distances_filename(edit if edit is not None else filename, scheme_id)
+        distances_path = os.path.join(directory, sub_path, distances_name)
         atomic_write_json(distances_path, distances_dict, indent=4)
 
         # Add metadata entry named landmarks, within it add the number of landmarks and the accuracy
-        json_metadata['landmarks'] = {
+        json_metadata[landmarks_metadata_key(scheme_id)] = {
             'num_landmarks': int(num_landmarks),
             'mean_distance': float(mean_distance),
             'std_distance': float(std_distance),
@@ -21086,6 +23760,12 @@ class SaveLandmarkGuidepointsView(APIView):
         if isinstance(use_outer_shell, str):
             use_outer_shell = use_outer_shell.strip().lower() in ('true', '1', 'yes', 'on')
         use_outer_shell = bool(use_outer_shell)
+        # Landmark schemes: the editor saves (or clears) the ACTIVE scheme's set only;
+        # an unknown id is refused before anything is written.
+        try:
+            scheme_id = resolve_request_scheme(request, directory)
+        except LandmarkSchemeError as exc:
+            return scheme_error_response(exc)
 
         if filename == "atlas":
             root_path = "atlas"
@@ -21097,11 +23777,11 @@ class SaveLandmarkGuidepointsView(APIView):
         if len(guidepoints) == 0:
             print(f"Deleting landmark guidepoints for {filename} with edit {edit}")
             if edit is not None:
-                guidepoints_path = os.path.join(directory, root_path, edit + "_landmarks.json")
-                guidepoints_distances_path = os.path.join(directory, root_path, edit + "_landmark_distances.json")
+                guidepoints_path = os.path.join(directory, root_path, landmarks_filename(edit, scheme_id))
+                guidepoints_distances_path = os.path.join(directory, root_path, distances_filename(edit, scheme_id))
             else:
-                guidepoints_path = os.path.join(directory, root_path, filename + "_landmarks.json")
-                guidepoints_distances_path = os.path.join(directory, root_path, filename + "_landmark_distances.json")
+                guidepoints_path = os.path.join(directory, root_path, landmarks_filename(filename, scheme_id))
+                guidepoints_distances_path = os.path.join(directory, root_path, distances_filename(filename, scheme_id))
             try:
                 tracked_remove(guidepoints_path)
             except Exception as e:
@@ -21115,7 +23795,7 @@ class SaveLandmarkGuidepointsView(APIView):
             json_path = os.path.join(directory, root_path, filename + ".json")
             with open(json_path, 'r') as jf:
                 json_metadata = json.load(jf)
-            json_metadata['landmarks'] = None
+            json_metadata[landmarks_metadata_key(scheme_id)] = None
             atomic_write_json(json_path, json_metadata, indent=4)
 
             return Response({'message': 'Landmark guidepoints deleted successfully'}, status=status.HTTP_200_OK)
@@ -21145,11 +23825,11 @@ class SaveLandmarkGuidepointsView(APIView):
         _send_step_progress(1, save_steps, 'Checking landmark changes', filename)
 
         if edit is not None:
-            guidepoints_path = os.path.join(directory, root_path, edit + "_landmarks.json")
-            distances_path = os.path.join(directory, root_path, edit + "_landmark_distances.json")
+            guidepoints_path = os.path.join(directory, root_path, landmarks_filename(edit, scheme_id))
+            distances_path = os.path.join(directory, root_path, distances_filename(edit, scheme_id))
         else:
-            guidepoints_path = os.path.join(directory, root_path, filename + "_landmarks.json")
-            distances_path = os.path.join(directory, root_path, filename + "_landmark_distances.json")
+            guidepoints_path = os.path.join(directory, root_path, landmarks_filename(filename, scheme_id))
+            distances_path = os.path.join(directory, root_path, distances_filename(filename, scheme_id))
 
         existing_landmarks = None
         if os.path.exists(guidepoints_path):
@@ -21199,6 +23879,7 @@ class SaveLandmarkGuidepointsView(APIView):
                         set(),
                         is_partial_save=False,
                         use_outer_shell=use_outer_shell,
+                        scheme_id=scheme_id,
                     )
                 except Exception as e:
                     print(f"Error during distance analysis: {str(e)}")
@@ -21287,6 +23968,7 @@ class SaveLandmarkGuidepointsView(APIView):
                 mesh_context=mesh_context,
                 is_partial_save=is_partial_save,
                 use_outer_shell=use_outer_shell,
+                scheme_id=scheme_id,
             )
             print(f"Distance analysis completed for {filename} with edit {edit}")
         except Exception as e:
@@ -21305,19 +23987,25 @@ class LoadLandmarkGuidepointsView(APIView):
         else:
             root_path = "extracted/" + filename
         edit = resolve_landmark_edit_stem(directory, root_path, filename, edit)
+        # Landmark schemes: the editor shows the ACTIVE scheme's set (empty when that
+        # scheme has no landmarks on this edit yet; main is never shown as a fallback).
+        try:
+            scheme_id = resolve_request_scheme(request, directory)
+        except LandmarkSchemeError as exc:
+            return scheme_error_response(exc)
 
-        print(f"Loading landmark guidepoints for {filename} with edit {edit}")   
+        print(f"Loading landmark guidepoints for {filename} with edit {edit} (scheme {scheme_id})")
 
         # Load the guidepoints from the json file        
         if edit is not None:
-            guidepoints_path = os.path.join(directory, root_path, edit + "_landmarks.json")
+            guidepoints_path = os.path.join(directory, root_path, landmarks_filename(edit, scheme_id))
             if os.path.exists(guidepoints_path):
                 with open(guidepoints_path, 'r') as jf:
                     guidepoints = json.load(jf)
             else:
                 guidepoints = []
-        elif os.path.exists(os.path.join(directory, root_path, filename + "_landmarks.json")):
-            guidepoints_path = os.path.join(directory, root_path, filename + "_landmarks.json")
+        elif os.path.exists(os.path.join(directory, root_path, landmarks_filename(filename, scheme_id))):
+            guidepoints_path = os.path.join(directory, root_path, landmarks_filename(filename, scheme_id))
             with open(guidepoints_path, 'r') as jf:
                 guidepoints = json.load(jf)
         elif filename == "atlas":
@@ -21326,7 +24014,7 @@ class LoadLandmarkGuidepointsView(APIView):
             atlas_dir = os.path.join(directory, root_path)
             if os.path.isdir(atlas_dir):
                 candidates = [
-                    p for p in glob.glob(os.path.join(atlas_dir, "*_landmarks.json"))
+                    p for p in glob.glob(os.path.join(atlas_dir, landmarks_filename("*", scheme_id)))
                     if "landmark_distances" not in os.path.basename(p)
                 ]
                 for cand in sorted(candidates, key=os.path.getmtime, reverse=True):
@@ -21469,9 +24157,13 @@ class GetSemiLandmarksView(APIView):
 
         print(f"Loading NIfTI file: {nifti_file}")
 
-        volume = nifti_voxels(nib.load(nifti_file), np.int16)
+        _shell_img = nib.load(nifti_file)
+        volume = nifti_voxels(_shell_img, _shell_img.get_data_dtype())  # stored dtype: an int16 cast wrapped uint16 values > 32767 negative (2026-11-24)
 
-        threshold_orig = json_metadata['threshold']
+        # Threshold of this edit (per-edit thresholds; rigidAlignment.resolve_edit_threshold).
+        threshold_orig = resolve_edit_threshold(
+            json_metadata, os.path.dirname(json_path), filename, edit
+        )
         spacing_per_voxel = voxel_size_for_edit_stem(
             json_metadata, edit, filename, scan_dir=os.path.join(directory, sub_path)
         )
@@ -22920,6 +25612,15 @@ def _elastic_redo_settings(stored):
         if not isinstance(custom, dict):
             return None, []
         settings['elastic_custom_options'] = custom
+    # Beta GPU engines: their options are part of "the same parameters". Missing
+    # options (none were stored) fall back to the engine defaults, reported as defaulted.
+    for method, key in (('fireants', 'gpu_elastic_options'), ('dinov3-elastic', 'dino_elastic_options')):
+        if settings['registration_method'] == method:
+            if isinstance(stored.get(key), dict):
+                settings[key] = stored[key]
+            else:
+                settings[key] = {}
+                defaulted.append(key)
     return settings, defaulted
 
 
@@ -22934,8 +25635,25 @@ def elastic_redo_plan(directory):
         pre-promotion name, so it is current, not stale.
       * pending: a redo already deleted the stale elastic but did not re-run it yet
         (ELASTIC_REDO_PENDING_KEY set, no complete elastic).
+      * first: the reference the atlas replaced (ReferenceAtlas.json `previous_reference`).
+        It was the target of everyone's registration, so it never had one itself; it
+        gets its first registration to the atlas, with the settings of the largest
+        settings group of the cohort (`notes` says so when there are several groups).
     Faulty subjects, linked children (never elastic-registered themselves) and
     preserved meshes (mesh elastic, NR-ICP, is a separate tool) are left out.
+
+    Linked groups: every subject entry lists `linked_children`, the children that get
+    the subject's new deformation after the run (ElasticRegistrationView ->
+    apply_linked_elastic_to_children). The delete of a stale main also deletes its
+    children's linked elastic (DeleteEditView._linked_delete_partners); a child whose
+    linked elastic that delete cannot reach (edited after it, or applied from another
+    main edit) would keep its old elastic, and apply_linked_elastic_to_children skips
+    children that still have one, so it is listed in `blocked_children` with the reason
+    instead of being left stale silently.
+
+    `source_edit` is the edit each subject is registered from: its newest non-elastic
+    edit (below the elastic it loses), e.g. a histogram-matched edit made against the
+    previous reference.
     """
     reference = read_selected_reference(directory)
     plan = {
@@ -22946,6 +25664,8 @@ def elastic_redo_plan(directory):
         'groups': [],
         'skipped_faulty': [],
         'without_settings': [],
+        'blocked_children': [],
+        'notes': [],
     }
     if not plan['promoted'] or reference != REFERENCE_ATLAS_SUBJECT:
         return plan
@@ -23008,6 +25728,7 @@ def elastic_redo_plan(directory):
                 elastic_slot is not None and os.path.isfile(os.path.join(
                     scan_dir, f"{scan_name}_edit_{elastic_slot}_elastic.nii.backup.gz"))
             ),
+            'source_edit': _elastic_redo_source_edit(directory, scan_name, elastic_slot),
         })
 
     # One elastic run per distinct settings set: ElasticRegistrationView applies one set
@@ -23019,9 +25740,114 @@ def elastic_redo_plan(directory):
         key = json.dumps(subject['settings'], sort_keys=True)
         groups.setdefault(key, {'settings': subject['settings'], 'subjects': []})
         groups[key]['subjects'].append(subject['name'])
+
+    # The former reference: its first registration, with the settings of the largest
+    # group (the way most of the cohort was registered).
+    first = _elastic_redo_former_reference(directory, {s['name'] for s in plan['subjects']})
+    if first:
+        largest = max(groups.values(), key=lambda g: len(g['subjects'])) if groups else None
+        plan['subjects'].append({
+            'name': first,
+            'state': 'first',
+            'elastic_to': None,
+            'elastic_edit': None,
+            'edits_above_elastic': 0,
+            'settings': largest['settings'] if largest else None,
+            'defaulted_settings': [],
+            'inserted_mask_before_elastic': False,
+            'source_edit': _elastic_redo_source_edit(directory, first, None),
+        })
+        if largest:
+            largest['subjects'].append(first)
+            if len(groups) > 1:
+                plan['notes'].append(
+                    f"{first} (former reference) is registered with the settings of the largest "
+                    f"group ({len(largest['subjects']) - 1} of the stale subjects); the cohort used "
+                    f"{len(groups)} different settings."
+                )
+        else:
+            plan['notes'].append(
+                f"{first} (former reference) has no cohort settings to copy: run the elastic tool for it."
+            )
+
+    # Linked children: who receives each subject's new deformation, and who cannot.
+    for subject in plan['subjects']:
+        receiving, blocked = _elastic_redo_linked_children(directory, subject)
+        subject['linked_children'] = receiving
+        plan['blocked_children'].extend(blocked)
+
     plan['groups'] = list(groups.values())
     plan['without_settings'] = [s['name'] for s in plan['subjects'] if s['settings'] is None]
     return plan
+
+
+def _elastic_redo_source_edit(directory, scan_name, elastic_slot):
+    """The edit a redo registers `scan_name` from: its newest non-elastic edit below `elastic_slot`."""
+    for stem in reversed(list_edit_stems(directory, scan_name)):
+        number, kind = edit_number_and_kind(scan_name, stem)
+        if kind == 'elastic' or (elastic_slot is not None and number >= elastic_slot):
+            continue
+        return stem
+    return scan_name
+
+
+def _elastic_redo_former_reference(directory, already_listed):
+    """
+    The reference the promoted atlas replaced (ReferenceAtlas.json `previous_reference`)
+    when it still needs its first registration to the atlas, else None: it must still be
+    a voxel subject of the project, not faulty, not a linked child, and have neither a
+    complete elastic registration nor a redo already listed for it.
+    """
+    atlas_metadata = load_scan_metadata(directory, REFERENCE_ATLAS_SUBJECT) or {}
+    former = atlas_metadata.get('previous_reference')
+    if not isinstance(former, str) or not former or former == REFERENCE_ATLAS_SUBJECT or former in already_listed:
+        return None
+    metadata = load_scan_metadata(directory, former)
+    if not metadata or metadata.get('faulty', False) or is_preserved_mesh_metadata(metadata):
+        return None
+    if is_linked_child(directory, former):
+        return None
+    if _has_complete_voxel_elastic_registration(directory, former):
+        return None
+    return former
+
+
+def _elastic_redo_linked_children(directory, subject):
+    """
+    (receiving, blocked) linked children of a redo subject. receiving: the children that
+    get its new deformation. blocked: [{'name', 'main', 'reason'}] for children that keep
+    an elastic the redo's delete does not remove, so the new deformation would skip them.
+    """
+    main = subject['name']
+    group = get_link_group(directory, main)
+    if not group or group['main'] != main:
+        return [], []
+    main_elastic_stem = (f"{main}_edit_{subject['elastic_edit']}_elastic"
+                         if subject.get('state') == 'stale' and subject.get('elastic_edit') is not None else None)
+    receiving, blocked = [], []
+    for child in group['children']:
+        child_meta = load_scan_metadata(directory, child) or {}
+        if child_meta.get('faulty', False) or is_preserved_mesh_metadata(child_meta):
+            continue
+        if not _has_complete_voxel_elastic_registration(directory, child):
+            receiving.append(child)
+            continue
+        # Same test as DeleteEditView._linked_delete_partners: the main's delete reaches it.
+        link = child_meta.get(LINKED_ELASTIC_SOURCE_KEY) or {}
+        child_top = latest_edit_stem_any(directory, child)
+        if (main_elastic_stem and link.get('main') == main and link.get('main_elastic_edit') == main_elastic_stem
+                and edit_number_and_kind(child, child_top)[1] == 'elastic'):
+            receiving.append(child)
+            continue
+        if edit_number_and_kind(child, child_top)[1] != 'elastic':
+            reason = f'edited after its elastic ({child_top}); delete back to its elastic and below, then redo'
+        elif link.get('main') != main or link.get('main_elastic_edit') != main_elastic_stem:
+            reason = (f"its elastic came from {link.get('main_elastic_edit') or 'its own registration'}, "
+                      f"not from {main}'s current elastic; delete it, then redo")
+        else:
+            reason = 'its elastic is not removed by the redo; delete it, then redo'
+        blocked.append({'name': child, 'main': main, 'reason': reason})
+    return receiving, blocked
 
 
 class RedoElasticToReferenceAtlasView(APIView):
@@ -23138,6 +25964,9 @@ class RedoElasticToReferenceAtlasView(APIView):
             }
             if settings['registration_method'] == 'custom':
                 data['elastic_custom_options'] = settings['elastic_custom_options']
+            for key in ('gpu_elastic_options', 'dino_elastic_options'):
+                if key in settings:
+                    data[key] = settings[key]
             print(f"  re-running elastic for {names} with {settings}")
             response = ElasticRegistrationView().post(SimpleNamespace(data=data))
             if getattr(response, 'status_code', 200) >= 400:
@@ -24043,6 +26872,11 @@ class ExportLandmarksView(APIView):
             
             # Extract directory from request
             directory = request.data.get('directory')
+            # Landmark schemes: export the active scheme's landmarks only (main = legacy files).
+            try:
+                scheme_id = resolve_request_scheme(request, directory)
+            except LandmarkSchemeError as exc:
+                return scheme_error_response(exc)
             
             print(f"Exporting landmarks from directory: {directory}")
             
@@ -24096,7 +26930,7 @@ class ExportLandmarksView(APIView):
                     continue
                 
                 # Find the latest landmarks file for this scan
-                landmarks_files = glob.glob(os.path.join(sub_path, f"{scan_name}*_landmarks.json"))
+                landmarks_files = glob.glob(os.path.join(sub_path, landmarks_filename(f"{scan_name}*", scheme_id)))
                 
                 if not landmarks_files:
                     print(f"No landmarks found for scan {scan_name}")
@@ -24125,6 +26959,10 @@ class ExportLandmarksView(APIView):
                         # Dict format (legacy?)
                         landmarks_dict = landmarks
                     
+                    # Export frame (X, Y, Z): voxel subjects swap axes 0 and 2 so the
+                    # coordinates sit on Download Mesh (coordinateFrames landmark export frame).
+                    landmarks_dict = landmark_positions_to_export_frame(landmarks_dict, metadata)
+
                     if landmarks_dict:
                         # Create a row for this scan
                         row = {'Subject': scan_name}
@@ -24164,7 +27002,9 @@ class ExportLandmarksView(APIView):
             temp_dir = os.path.join(directory, '.temp')
             os.makedirs(temp_dir, exist_ok=True)
             
-            csv_filename = f"landmarks_export_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+            # Custom schemes tag the name (landmarkSchemes.export_name_tag) so exports of
+            # different schemes never overwrite each other; main keeps the legacy name.
+            csv_filename = f"landmarks_export{export_name_tag(directory, scheme_id)}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
             csv_path = os.path.join(temp_dir, csv_filename)
             
             print(f"Writing CSV to temporary file: {csv_path}")
@@ -24203,6 +27043,11 @@ class ExportLandmarkDistancesView(APIView):
     def post(self, request, *args, **kwargs):
         try:
             directory = request.data.get('directory')
+            # Landmark schemes: export the active scheme's landmarks only (main = legacy files).
+            try:
+                scheme_id = resolve_request_scheme(request, directory)
+            except LandmarkSchemeError as exc:
+                return scheme_error_response(exc)
             print(f"Exporting landmark distances from directory: {directory}")
 
             if not directory:
@@ -24249,12 +27094,12 @@ class ExportLandmarkDistancesView(APIView):
                     print(f"Skipping {scan_name}: could not read metadata")
                     continue
 
-                landmarks_files = glob.glob(os.path.join(sub_path, f"{scan_name}*_landmarks.json"))
+                landmarks_files = glob.glob(os.path.join(sub_path, landmarks_filename(f"{scan_name}*", scheme_id)))
                 if not landmarks_files:
                     continue
 
                 latest_landmarks_file = sorted(landmarks_files, key=os.path.getmtime)[-1]
-                distances_path = latest_landmarks_file.replace("_landmarks.json", "_landmark_distances.json")
+                distances_path = landmarks_to_distances_name(latest_landmarks_file, scheme_id)
                 if not os.path.exists(distances_path):
                     print(f"No distances file for {scan_name}")
                     continue
@@ -24342,7 +27187,7 @@ class ExportLandmarkDistancesView(APIView):
             surface_path = os.path.join(temp_dir, surface_filename)
             surface_df.to_csv(surface_path, index=False)
 
-            zip_filename = f"landmark_distances_{ts}.zip"
+            zip_filename = f"landmark_distances{export_name_tag(directory, scheme_id)}_{ts}.zip"
             zip_path = os.path.join(temp_dir, zip_filename)
 
             with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
@@ -24457,6 +27302,11 @@ class LandmarkExportScaleInfoView(APIView):
     """
     def post(self, request, *args, **kwargs):
         directory = request.data.get('directory')
+        # Landmark schemes: export the active scheme's landmarks only (main = legacy files).
+        try:
+            scheme_id = resolve_request_scheme(request, directory)
+        except LandmarkSchemeError as exc:
+            return scheme_error_response(exc)
         extracted_dir = os.path.join(directory or '', "extracted")
         if not directory or not os.path.isdir(extracted_dir):
             return Response({'scaled': 0, 'total': 0, 'scales': {}})
@@ -24474,7 +27324,7 @@ class LandmarkExportScaleInfoView(APIView):
                 continue
             if metadata.get('faulty', False):
                 continue
-            landmarks_files = glob.glob(os.path.join(sub_path, f"{scan_name}*_landmarks.json"))
+            landmarks_files = glob.glob(os.path.join(sub_path, landmarks_filename(f"{scan_name}*", scheme_id)))
             if not landmarks_files:
                 continue
             total += 1
@@ -24497,6 +27347,11 @@ class ExportLandmarksBundleView(APIView):
     def post(self, request, *args, **kwargs):
         try:
             directory = request.data.get('directory')
+            # Landmark schemes: export the active scheme's landmarks only (main = legacy files).
+            try:
+                scheme_id = resolve_request_scheme(request, directory)
+            except LandmarkSchemeError as exc:
+                return scheme_error_response(exc)
             rescale = bool(request.data.get('rescale', False))
             print(f"Exporting landmarks bundle from directory: {directory} (rescale={rescale})")
 
@@ -24545,7 +27400,7 @@ class ExportLandmarksBundleView(APIView):
                     print(f"Skipping {scan_name}: could not read metadata")
                     continue
 
-                landmarks_files = glob.glob(os.path.join(sub_path, f"{scan_name}*_landmarks.json"))
+                landmarks_files = glob.glob(os.path.join(sub_path, landmarks_filename(f"{scan_name}*", scheme_id)))
                 if not landmarks_files:
                     continue
 
@@ -24575,6 +27430,11 @@ class ExportLandmarksBundleView(APIView):
                             landmarks_dict = rescale_landmarks_to_real_size(landmarks_dict, export_scale)
                             print(f"Rescaled {scan_name} landmarks to real size (/ {export_scale:.6f})")
 
+                    # Export frame (X, Y, Z): voxel subjects swap axes 0 and 2 so the
+                    # coordinates sit on Download Mesh (coordinateFrames landmark export frame).
+                    # A permutation: distances below are unaffected.
+                    landmarks_dict = landmark_positions_to_export_frame(landmarks_dict, metadata)
+
                     if landmarks_dict:
                         row = {'Subject': scan_name}
                         for lm_name, coord in landmarks_dict.items():
@@ -24588,7 +27448,7 @@ class ExportLandmarksBundleView(APIView):
                     continue
 
                 # --- Distances (same logic as ExportLandmarkDistancesView, with semi_ for semilandmarks) ---
-                distances_path = latest_landmarks_file.replace("_landmarks.json", "_landmark_distances.json")
+                distances_path = landmarks_to_distances_name(latest_landmarks_file, scheme_id)
                 if not os.path.exists(distances_path):
                     continue
 
@@ -24663,7 +27523,7 @@ class ExportLandmarksBundleView(APIView):
             os.makedirs(temp_dir, exist_ok=True)
             ts = datetime.now().strftime('%Y%m%d_%H%M%S')
             dir_basename = os.path.basename(directory.rstrip(os.sep)) or 'export'
-            zip_filename = f"landmarks_export_{ts}.zip"
+            zip_filename = f"landmarks_export{export_name_tag(directory, scheme_id)}_{ts}.zip"
             zip_path = os.path.join(temp_dir, zip_filename)
 
             with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
@@ -24752,6 +27612,11 @@ class ExportLandmarksJsonView(APIView):
     def post(self, request, *args, **kwargs):
         try:
             directory = request.data.get('directory')
+            # Landmark schemes: export the active scheme's landmarks only (main = legacy files).
+            try:
+                scheme_id = resolve_request_scheme(request, directory)
+            except LandmarkSchemeError as exc:
+                return scheme_error_response(exc)
             rescale = bool(request.data.get('rescale', False))
             print(f"Exporting landmarks as JSON from directory: {directory} (rescale={rescale})")
 
@@ -24799,7 +27664,7 @@ class ExportLandmarksJsonView(APIView):
                     print(f"Skipping {scan_name}: could not read metadata")
                     continue
 
-                landmarks_files = glob.glob(os.path.join(sub_path, f"{scan_name}*_landmarks.json"))
+                landmarks_files = glob.glob(os.path.join(sub_path, landmarks_filename(f"{scan_name}*", scheme_id)))
                 if not landmarks_files:
                     continue
 
@@ -24832,6 +27697,10 @@ class ExportLandmarksJsonView(APIView):
                             scan_landmarks = rescale_landmarks_to_real_size(scan_landmarks, scale)
                             print(f"Rescaled {scan_name} landmarks to real size (/ {scale:.6f})")
 
+                    # Export frame (X, Y, Z): voxel subjects swap axes 0 and 2 so the
+                    # coordinates sit on Download Mesh (coordinateFrames landmark export frame).
+                    scan_landmarks = landmark_positions_to_export_frame(scan_landmarks, metadata)
+
                     if scan_landmarks:
                         export_data[scan_name] = scan_landmarks
                         print(f"Loaded {len(scan_landmarks)} landmarks from {scan_name}")
@@ -24851,7 +27720,7 @@ class ExportLandmarksJsonView(APIView):
 
             ts = datetime.now().strftime('%Y%m%d_%H%M%S')
             dir_basename = os.path.basename(directory.rstrip(os.sep)) or 'export'
-            json_filename = f"{dir_basename}_landmarks_{ts}.json"
+            json_filename = f"{dir_basename}_landmarks{export_name_tag(directory, scheme_id)}_{ts}.json"
             json_path = os.path.join(temp_dir, json_filename)
 
             atomic_write_json(json_path, export_data, indent=2)

@@ -76,6 +76,9 @@ _READ_ONLY_PREFIXES = (
     "/elastic-slice-ncc-heatmap/", "/edge-detection-preview/", "/registration-heatmap/",
     "/registration-subject-data/", "/memory-monitor/", "/ai-models/foundation/status/",
     "/ai-finetune/discover/", "/ai-finetune/validate/", "/ai-finetune/gpu/",
+    # Background quality backfill: one subject at a time, only while no job runs
+    # (rigidAlignmentQuality.backfill_subject checks running() itself).
+    "/rigid-alignment-quality/",
 )
 
 # Finished jobs reported to the lab's Activity list with the next check-in (networkMode):

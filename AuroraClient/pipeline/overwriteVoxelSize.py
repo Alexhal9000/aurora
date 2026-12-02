@@ -23,6 +23,7 @@ from rest_framework.views import APIView
 
 from .atlas_paths import resolve_atlas_dir
 from .coordinateFrames import is_preserved_mesh_metadata
+from .landmarkSchemes import MAIN_SCHEME_ID, is_custom_scheme_id, landmarks_metadata_key
 # Crash-safe protocol (atomic writes, read-only mask loads, subject transactions): see crashSafety.py.
 from .crashSafety import (
     crash_safe_view,
@@ -161,8 +162,50 @@ def _refresh_distance_outliers(path, new_voxel_size):
     }
 
 
-def _refresh_landmarks_metadata(json_metadata, distance_summaries):
-    landmarks_meta = json_metadata.get('landmarks')
+def _landmark_file_scheme(basename, kind):
+    """Scheme id of a landmark sidecar, or None when ``basename`` is not one.
+
+    kind 'landmarks' matches ``*_landmarks.json`` (main) / ``*_landmarks_<id>.json``;
+    kind 'distances' matches ``*_landmark_distances.json`` / ``*_landmark_distances_<id>.json``
+    (landmark schemes, see landmarkSchemes.py). The voxel-size tools scale or refresh
+    every scheme's files, since all of them sit in the same mm frame.
+    """
+    word = '_landmarks' if kind == 'landmarks' else '_landmark_distances'
+    if basename.endswith(f'{word}.json'):
+        return MAIN_SCHEME_ID
+    stem, _, tail = basename[:-len('.json')].rpartition('_') if basename.endswith('.json') else ('', '', '')
+    if is_custom_scheme_id(tail) and stem.endswith(word):
+        return tail
+    return None
+
+
+def _landmark_metadata_keys(json_metadata):
+    """Per-scan landmark summary keys present: 'landmarks' plus 'landmarks_<id>' per scheme."""
+    return [
+        key for key in list(json_metadata.keys())
+        if key == 'landmarks' or (key.startswith('landmarks_') and is_custom_scheme_id(key[len('landmarks_'):]))
+    ]
+
+
+def _distance_summaries_by_scheme(scan_dir, voxel_size, updated_files=None):
+    """Refresh outliers of every scheme's distance files; returns {scheme_id: [summaries]}."""
+    by_scheme = {}
+    for path in sorted(glob.glob(os.path.join(scan_dir, '*_landmark_distances*.json'))):
+        scheme_id = _landmark_file_scheme(os.path.basename(path), 'distances')
+        if scheme_id is None:
+            continue
+        summary = _refresh_distance_outliers(path, voxel_size)
+        if summary:
+            by_scheme.setdefault(scheme_id, []).append(summary)
+            if updated_files is not None:
+                updated_files.append(summary['file'])
+    return by_scheme
+
+
+def _refresh_landmarks_metadata(json_metadata, distance_summaries, scheme_id=MAIN_SCHEME_ID):
+    # Landmark schemes: each scheme keeps its own summary key (main: 'landmarks').
+    meta_key = landmarks_metadata_key(scheme_id)
+    landmarks_meta = json_metadata.get(meta_key)
     if not isinstance(landmarks_meta, dict):
         return False
 
@@ -190,7 +233,7 @@ def _refresh_landmarks_metadata(json_metadata, distance_summaries):
             changed = True
 
     if changed:
-        json_metadata['landmarks'] = landmarks_meta
+        json_metadata[meta_key] = landmarks_meta
     return changed
 
 
@@ -363,22 +406,25 @@ def _scale_mm_assets(scan_dir, json_path, json_metadata, scale):
     if _scale_quick_mesh_properties(json_metadata, scale):
         updated['metadata_fields'].append('quick_mesh_properties')
 
-    landmarks_meta = json_metadata.get('landmarks')
-    if isinstance(landmarks_meta, dict):
+    # Landmark schemes: scale every scheme's summary ('landmarks', 'landmarks_<id>').
+    for meta_key in _landmark_metadata_keys(json_metadata):
+        landmarks_meta = json_metadata.get(meta_key)
+        if not isinstance(landmarks_meta, dict):
+            continue
         meta_changed = False
         for key in ('mean_distance', 'std_distance', 'snapped_mean_distance', 'snapped_std_distance'):
             if key in landmarks_meta and isinstance(landmarks_meta[key], (int, float)):
                 landmarks_meta[key] = float(landmarks_meta[key]) * scale
                 meta_changed = True
         if meta_changed:
-            json_metadata['landmarks'] = landmarks_meta
-            updated['metadata_fields'].append('landmarks')
+            json_metadata[meta_key] = landmarks_meta
+            updated['metadata_fields'].append(meta_key)
 
     for path in sorted(glob.glob(os.path.join(scan_dir, '*.json'))):
         basename = os.path.basename(path)
         if basename == os.path.basename(json_path):
             continue
-        if basename.endswith('_landmarks.json'):
+        if _landmark_file_scheme(basename, 'landmarks') is not None:
             with open(path, 'r') as jf:
                 payload = json.load(jf)
             scaled, count = _scale_landmarks_payload(payload, scale)
@@ -390,7 +436,7 @@ def _scale_mm_assets(scan_dir, json_path, json_metadata, scale):
             scaled, count = _scale_guidepoints_payload(payload, scale)
             atomic_write_json(path, scaled, indent=4)
             updated['guidepoint_files'].append({'file': basename, 'count': count})
-        elif basename.endswith('_landmark_distances.json'):
+        elif _landmark_file_scheme(basename, 'distances') is not None:
             if _scale_distance_file_arrays(path, scale):
                 updated['distance_files'].append(basename)
 
@@ -502,12 +548,9 @@ def apply_voxel_size_override(directory, filename, new_voxel_size):
     if abs(new_voxel_size - old_voxel_size) < 1e-15:
         if repaired:
             # Refresh outlier thresholds against the (unchanged) voxel size.
-            distance_summaries = []
-            for path in sorted(glob.glob(os.path.join(scan_dir, '*_landmark_distances.json'))):
-                summary = _refresh_distance_outliers(path, old_voxel_size)
-                if summary:
-                    distance_summaries.append(summary)
-            _refresh_landmarks_metadata(json_metadata, distance_summaries)
+            # Landmark schemes: every scheme's distance files and summary key.
+            for scheme_id, summaries in _distance_summaries_by_scheme(scan_dir, old_voxel_size).items():
+                _refresh_landmarks_metadata(json_metadata, summaries, scheme_id)
             atomic_write_json(json_path, json_metadata, indent=4)
         return {
             'voxel_size': old_voxel_size,
@@ -558,14 +601,11 @@ def apply_voxel_size_override(directory, filename, new_voxel_size):
 
     # Landmarks / guidepoints / meshes stay in their existing mm coordinates.
     # Only refresh outlier counts that depend on the voxel_size threshold.
-    distance_summaries = []
-    for path in sorted(glob.glob(os.path.join(scan_dir, '*_landmark_distances.json'))):
-        summary = _refresh_distance_outliers(path, new_voxel_size)
-        if summary:
-            distance_summaries.append(summary)
-            updated['distance_outlier_files'].append(summary['file'])
-    if _refresh_landmarks_metadata(json_metadata, distance_summaries):
-        updated['metadata_fields'].append('landmarks')
+    # Landmark schemes: every scheme's distance files and summary key.
+    by_scheme = _distance_summaries_by_scheme(scan_dir, new_voxel_size, updated['distance_outlier_files'])
+    for scheme_id, summaries in by_scheme.items():
+        if _refresh_landmarks_metadata(json_metadata, summaries, scheme_id):
+            updated['metadata_fields'].append(landmarks_metadata_key(scheme_id))
 
     atomic_write_json(json_path, json_metadata, indent=4)
 

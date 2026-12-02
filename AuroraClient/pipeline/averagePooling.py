@@ -3,12 +3,16 @@
 Factor 1 leaves the array and voxel size unchanged. Factors 2, 3, and 4
 mean-pool with the same edge-pad used by the lossy writer, then multiply
 voxel size by that factor. Integer volumes are rounded back to their dtype.
+
+The mean pool itself is parallelVolumeOps.block_mean_padded: the same float64 array as
+np.pad(mode='edge') + skimage block_reduce(np.mean) (bit-identical for the integer
+volumes extraction produces, in threaded slabs without the padded copy; other dtypes
+run exactly those two calls).
 """
 
-import math
 
 import numpy as np
-from skimage.measure import block_reduce
+from .parallelVolumeOps import block_mean_padded
 
 
 VALID_SCALING_FACTORS = (1, 2, 3, 4)
@@ -32,10 +36,9 @@ def average_pool_volume(image_data, factor):
     if factor <= 1 or image_data.ndim != 3 or any(size == 0 for size in image_data.shape):
         return image_data
 
-    padded_shape = tuple(math.ceil(size / factor) * factor for size in image_data.shape)
-    pad_widths = [(0, padded - size) for size, padded in zip(image_data.shape, padded_shape)]
-    padded = np.pad(image_data, pad_widths, mode='edge')
-    pooled = block_reduce(padded, block_size=(factor, factor, factor), func=np.mean)
+    # Was: np.pad(image_data, to ceil(size/factor)*factor, mode='edge') followed by
+    # block_reduce(padded, (factor,)*3, np.mean); block_mean_padded returns the same array.
+    pooled = block_mean_padded(image_data, factor)
 
     if np.issubdtype(image_data.dtype, np.integer):
         info = np.iinfo(image_data.dtype)

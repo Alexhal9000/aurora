@@ -325,7 +325,16 @@ def create_preview_image(scan_name, directory, ignoreElastic=False, step_times=N
 
     step_times['metadata'] = time.time() - metadata_start_time
 
-    threshold_orig = metadata_data.get('threshold')
+    # Threshold of the edit this preview shows (per-edit thresholds): with
+    # ignoreElastic the latest non-elastic edit is shown while an elastic edit after
+    # it owns the global value. GetGridView.preview_up_to_date compares the same value.
+    from .editThresholds import resolve_edit_threshold
+    threshold_orig = resolve_edit_threshold(
+        metadata_data,
+        os.path.dirname(latest_lossy_edit_file_path),
+        scan_name,
+        os.path.basename(latest_lossy_edit_file_path),
+    )
 
     # Get lossy parameters
     lossy_params = metadata_data.get('lossy_compression', [])

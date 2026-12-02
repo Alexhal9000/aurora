@@ -39,11 +39,29 @@ import matplotlib.pyplot as plt
 from skimage.filters import threshold_otsu, butterworth, median, threshold_li
 import skimage.morphology
 from scipy.signal import convolve
+from .referenceCalibratedThreshold import (  # Align Thresholds: Calibrated to Reference (edge position), offset-aware Li / Otsu
+    reference_calibration, calibrated_threshold, offset_shift_from_metadata, scan_profile,
+    li_above_background_peaks, li_on_all, otsu_above_background_peaks, otsu_on_all,
+)  # Align Thresholds "Calibrated to Reference" (air + soft-tissue anchors)
 from .niftiVoxels import nifti_voxels  # stored-dtype voxel loads without get_fdata()'s float64 copy (same values)
+from .landmarkSchemes import copy_landmark_files_all_schemes  # Landmark schemes: every edit carries every scheme forward
+from .percentileNormalization import percentiles_like_numpy, percentile_normalize_voxels  # exact, threaded (tests: test_percentile_normalization)
+from .parallelVolumeOps import gaussian_filter as parallel_gaussian_filter  # same array as scipy's gaussian_filter, threaded slabs (tests: test_parallel_gaussian)
+from .parallelGzip import atomic_nib_save_parallel  # same voxels/header as nib.save, gzip on several cores
 from .lowMemoryVolumeOps import first_true_indices, homogenize_unsigned_background, label_sizes  # identical lower-memory volume steps (tests: test_low_memory_volume_ops)
+from .cleanMeshNecks import (  # Clean mesh neck splitting + manual blob removal (beta)
+    MAX_NECK_AREA, depth_map, island_hierarchy, build_basin_hierarchy, build_grey_hierarchy,
+    hierarchy_signature, removed_basins,
+)
+
+
+def _neck_split_mode(value):
+    """'grey' (split where a rising threshold separates objects) or 'area' (thin bridges)."""
+    return 'grey' if str(value or '').lower() == 'grey' else 'area'
 from .ALPACA import ALPACA
 from .batch_flag_filter import load_flagged_subject_names, apply_flag_filter, normalize_flag_filter_value
 from .linkedScans import filter_out_linked_children, get_same_shape_siblings, full_res_nifti_path, has_link_partners
+from .linkedScans import linked_replay_view, check_linked_edit_in_sync, new_linked_op, record_linked_edit_op, resolve_edit_stem, latest_edit_stem_any, linked_op_for_edit
 # Crash-safe protocol (atomic writes, read-only mask loads, subject transactions): see crashSafety.py.
 from .crashSafety import (
     crash_safe_view,
@@ -234,12 +252,48 @@ def has_bias_correction_output(directory, scan_name):
     return False
 
 
+def label_threshold_islands(nifti_data, threshold, gaussian_blur):
+    """
+    Island labelling used by Clean mesh (CleanupMeshView.clean_mesh) and its preview
+    (CleanupMeshPreviewView). Kept in one place so the preview colours exactly the
+    islands that Clean mesh would count and remove.
+
+    Steps (unchanged from the original inline code in clean_mesh):
+      1. Gaussian blur with sigma=gaussian_blur (skipped when None or 0). Note that
+         gaussian_filter keeps the input dtype (a uint8 scan is blurred into uint8).
+      2. islands = blurred > threshold (boolean, no .astype(bool) copy).
+      3. ndimage.label with its default 6-connectivity (face neighbours only).
+      4. Voxel count per label with the chunked bincount (lowMemoryVolumeOps.label_sizes:
+         same counts without an int64 copy of the label volume).
+
+    Returns (nifti_data_gaussian, islands, labeled_islands, sizes) where
+    sizes[k] is the voxel count of label k + 1 (the background bin is dropped).
+    """
+    # Apply Gaussian smoothing to the nifti data
+    nifti_data_gaussian = nifti_data if gaussian_blur is None or gaussian_blur == 0 else gaussian_filter(nifti_data, sigma=gaussian_blur)
+
+    # To identify small disconnected components, use threshold to identify the islands
+    # (the comparison is already boolean; the former .astype(bool) only made a second copy)
+    islands = nifti_data_gaussian > threshold
+
+    # Label connected components
+    labeled_islands, num_features = ndimage.label(islands)
+
+    # Find the sizes of each component (chunked bincount: same counts without an int64
+    # copy of the whole label volume, see lowMemoryVolumeOps.label_sizes)
+    sizes = label_sizes(labeled_islands, num_features)
+
+    # Exclude the background (size of 0)
+    sizes = sizes[1:]  # Skip the first element which corresponds to the background
+    return nifti_data_gaussian, islands, labeled_islands, sizes
+
+
 def _clamp_island_volume_percent(value, default=1.0):
     try:
         v = float(value)
     except (TypeError, ValueError):
         v = default
-    return max(0.1, min(30.0, v))
+    return max(0.01, min(30.0, v))  # 0.01 % minimum and precision, as the Clean mesh slider
 
 
 def build_mesh_cleanup_settings(
@@ -252,9 +306,25 @@ def build_mesh_cleanup_settings(
     reason=None,
     source_edit=None,
     components_found=None,
+    neck_area_voxels=None,
+    neck_min_piece_percent=None,
+    voxel_size=None,
+    manual_pieces=None,
+    split_mode=None,
+    split_level=None,
+    threshold=None,
 ):
     """
     Compact forensic provenance for mesh/island cleanup on subject JSON.
+
+    Beta (cleanMeshNecks.py): neck_area_voxels > 0 records thin-connection splitting, the
+    cross-section (voxel faces) below which a bridge was cut (in mm^2 too when voxel_size
+    is known), with neck_min_piece_percent, the smallest object (% of the foreground) a
+    cut could separate; manual_pieces records a manual selection (number of clicked pieces), in
+    which case the automatic keep rule was not used. split_mode 'grey' with split_level
+    above the threshold records grey-level splitting instead: objects were separated
+    where a threshold raised to split_level separates them (neck_split_level, and
+    neck_split_above_threshold = split_level - threshold), with the same min piece size.
 
     geometry: ``voxel`` (NIfTI island cleanup) or ``mesh`` (preserved PLY faces).
 
@@ -292,6 +362,43 @@ def build_mesh_cleanup_settings(
             settings['components_found'] = int(components_found)
         except (TypeError, ValueError):
             pass
+    try:
+        neck_area = float(neck_area_voxels or 0)
+    except (TypeError, ValueError):
+        neck_area = 0.0
+    if geometry == 'voxel' and neck_area > 0:
+        settings['neck_area_voxels'] = round(neck_area, 3)
+        try:
+            vs = float(voxel_size)
+            if vs > 0:
+                # One voxel face is vs * vs mm^2.
+                settings['neck_area_mm2'] = float(f"{neck_area * vs * vs:.6g}")
+        except (TypeError, ValueError):
+            pass
+        try:
+            settings['neck_min_piece_percent'] = round(max(0.0, float(neck_min_piece_percent or 0)), 4)
+        except (TypeError, ValueError):
+            settings['neck_min_piece_percent'] = 0.0
+    try:
+        grey_level = float(split_level) if split_level is not None else None
+        grey_above = grey_level - float(threshold) if grey_level is not None and threshold is not None else None
+    except (TypeError, ValueError):
+        grey_level = grey_above = None
+    if (geometry == 'voxel' and _neck_split_mode(split_mode) == 'grey'
+            and grey_level is not None and grey_above is not None and grey_above > 0):
+        settings['neck_split_mode'] = 'grey'
+        settings['neck_split_level'] = float(f"{grey_level:.6g}")
+        settings['neck_split_above_threshold'] = float(f"{grey_above:.6g}")
+        try:
+            settings['neck_min_piece_percent'] = round(max(0.0, float(neck_min_piece_percent or 0)), 4)
+        except (TypeError, ValueError):
+            settings['neck_min_piece_percent'] = 0.0
+    if geometry == 'voxel' and manual_pieces is not None:
+        # Manual selection replaces the automatic keep rule, so no % threshold applies.
+        settings['mode'] = 'manual_selection'
+        settings['use_island_volume_threshold'] = False
+        settings['min_island_volume_percent'] = None
+        settings['manual_pieces'] = int(manual_pieces)
     return settings
 
 
@@ -443,36 +550,56 @@ class CleanupMeshView(APIView):
         gaussian_blur,
         use_island_volume_threshold=False,
         min_island_volume_percent=1.0,
+        neck_area=0,
+        manual_basins=None,
+        expected_signature=None,
+        with_necks=False,
+        neck_min_piece_percent=0.0,
+        split_mode='area',
+        split_level=None,
     ):
         """
         Clean up the mesh by removing small disconnected components.
+
+        Beta (cleanMeshNecks.py): neck_area > 0 first cuts islands where every bridge
+        between two thicker parts (a narrowing) has a cross-section below neck_area voxel
+        faces; only objects of at least neck_min_piece_percent of the foreground are cut
+        apart (smaller fragments stay glued on); manual_basins (list of basin ids clicked
+        in the preview) removes exactly the pieces containing them instead of the keep rule. expected_signature (from the preview) must match
+        the recomputed hierarchy when manual_basins is given, else ValueError.
+        With neck_area 0 and no manual_basins the original code path runs unchanged.
+        split_mode 'grey' replaces the area by split_level, a grey value: objects are
+        separated where a threshold raised to that level separates them
+        (build_grey_hierarchy); split_level <= threshold is off, like area 0.
 
         Returns: (cleaned_data, cleanup_performed, removal_mask, outcome)
         where removal_mask is boolean/uint8 True where voxels were set to background
         (or None if no cleanup), and outcome describes components found / skip reason.
         """
-        # Apply Gaussian smoothing to the nifti data
-        nifti_data_gaussian = nifti_data if gaussian_blur is None or gaussian_blur == 0 else gaussian_filter(nifti_data, sigma=gaussian_blur)
-
         # Calculate the background value as the mode of values below the threshold
         background_value = np.array(self._get_background_value_for_cleanup(nifti_data, threshold), dtype=original_dtype)
         print("background_value: ", background_value)
 
-        # To identify and remove small disconnected components, use threshold to identify the islands, keep the largest island
-        # (the comparison is already boolean; the former .astype(bool) only made a second copy)
-        islands = nifti_data_gaussian > threshold
-        
-        # Label connected components
-        labeled_islands, num_features = ndimage.label(islands)
-        
-        # Find the sizes of each component (chunked bincount: same counts without an int64
-        # copy of the whole label volume, see lowMemoryVolumeOps.label_sizes)
-        sizes = label_sizes(labeled_islands, num_features)
-               
-        # Exclude the background (size of 0)
-        sizes = sizes[1:]  # Skip the first element which corresponds to the background
+        # Blur, threshold and label the islands (shared with the Clean mesh preview,
+        # CleanupMeshPreviewView, so the preview always sees the same islands and sizes).
+        # sizes[k] is the voxel count of label k + 1 (background already excluded).
+        nifti_data_gaussian, islands, labeled_islands, sizes = label_threshold_islands(
+            nifti_data, threshold, gaussian_blur
+        )
         
         cleanup_performed = False
+        grey_mode = _neck_split_mode(split_mode) == 'grey'
+        if grey_mode:
+            # The cut value is the split level; at or below the threshold nothing splits.
+            try:
+                cut = float(split_level) if split_level is not None else float(threshold)
+            except (TypeError, ValueError):
+                cut = float(threshold)
+            splitting = cut > float(threshold)
+        else:
+            cut = max(0.0, min(float(neck_area or 0), float(MAX_NECK_AREA)))
+            splitting = cut > 0
+        use_neck_pieces = splitting or manual_basins is not None
         sample_inds = np.array([], dtype=np.intp).reshape(0, 3)  # empty, for debug use when cleanup_performed
         islands_mask = None
         n_to_remove = 0
@@ -481,7 +608,45 @@ class CleanupMeshView(APIView):
         reason = 'no_disconnected_components'
         components_found = int(sizes.size)
 
-        if sizes.size == 0:
+        if use_neck_pieces and sizes.size > 0:
+            # Pieces instead of islands (cleanMeshNecks.py). labeled_islands becomes the
+            # basin label volume; the same functions build the preview, so Apply matches it.
+            # with_necks: the preview the user clicked in had neck basins, so rebuild the
+            # same hierarchy even when nothing is split (area 0 / level at threshold).
+            if grey_mode and (splitting or with_necks):
+                hier = build_grey_hierarchy(labeled_islands, sizes, nifti_data_gaussian, threshold)
+            elif splitting or with_necks:
+                hier = build_basin_hierarchy(labeled_islands, sizes, depth_map(islands))
+            else:
+                hier = island_hierarchy(sizes)
+            if manual_basins is not None and expected_signature and expected_signature != hierarchy_signature(hier):
+                raise ValueError(
+                    'The clicked blobs no longer match this scan (settings or scan changed). '
+                    'Reopen the Clean mesh panel and select them again.'
+                )
+            removed, piece_count = removed_basins(
+                hier, cut, use_island_volume_threshold, min_island_volume_percent,
+                manual_basins=manual_basins, min_piece_percent=neck_min_piece_percent,
+            )
+            components_found = piece_count
+            islands_mask = removed[labeled_islands]
+            n_to_remove = int(islands_mask.sum())
+            print(
+                f"[clean_mesh] neck pieces: {'grey level' if grey_mode else 'area'} {cut:g}"
+                f"{'' if grey_mode else ' faces'}, min piece {neck_min_piece_percent:g}%, "
+                f"{hier['basin_count']} basins, "
+                f"{piece_count} pieces, manual={manual_basins is not None}, removing {n_to_remove} voxels"
+            )
+            if n_to_remove > 0:
+                cleanup_performed = True
+                reason = 'components_removed'
+                nifti_data[islands_mask] = background_value
+                cleaned_data = nifti_data
+                removal_mask = islands_mask.copy()
+            else:
+                reason = 'all_components_kept' if piece_count > 1 else 'no_disconnected_components'
+                islands_mask = None
+        elif sizes.size == 0:
             print("No islands found.")
             cleaned_data = np.zeros_like(nifti_data, dtype=original_dtype)  # No islands, return empty data
             reason = 'no_foreground'
@@ -585,6 +750,7 @@ class CleanupMeshView(APIView):
     # with an atomic_* helper; if it lands in another subject, add that subject to
     # the list the decorator resolves.
     @crash_safe_view('cleanup_mesh', lambda request: request_subjects(request, 'filename'))
+    @linked_replay_view  # linked sync check + provenance (linkedScans.py)
     def post(self, request):
         print("Cleaning up mesh")
         directory = request.data['directory']
@@ -595,6 +761,33 @@ class CleanupMeshView(APIView):
         min_island_volume_percent = _clamp_island_volume_percent(
             request.data.get('min_island_volume_percent', 1.0)
         )
+        # Beta (cleanMeshNecks.py): neck splitting area (voxel faces) and manual selection
+        # (basin ids clicked in the preview + the hierarchy they came from).
+        try:
+            neck_area = max(0.0, min(float(request.data.get('neck_area', 0) or 0), float(MAX_NECK_AREA)))
+        except (TypeError, ValueError):
+            neck_area = 0.0
+        try:
+            neck_min_piece_percent = min(100.0, max(0.0, float(request.data.get('neck_min_piece_percent', 0) or 0)))
+        except (TypeError, ValueError):
+            neck_min_piece_percent = 0.0
+        manual_basins = request.data.get('manual_basins', None)
+        if manual_basins is not None:
+            try:
+                manual_basins = [int(b) for b in manual_basins]
+            except (TypeError, ValueError):
+                return Response({'error': 'Invalid manual selection.'}, status=status.HTTP_400_BAD_REQUEST)
+        expected_signature = request.data.get('hierarchy_signature') or None
+        hierarchy_with_necks = bool(request.data.get('hierarchy_with_necks', False))
+        # Grey-level splitting (beta): split_mode 'grey' and split_level (grey value).
+        split_mode = _neck_split_mode(request.data.get('split_mode'))
+        try:
+            split_level = request.data.get('split_level', None)
+            split_level = float(split_level) if split_level is not None else None
+            if split_level is not None and not np.isfinite(split_level):
+                split_level = None
+        except (TypeError, ValueError):
+            split_level = None
 
         # Check if the latest edit is elastic - skip if it is
         if edit and 'elastic' in edit.lower():
@@ -612,7 +805,9 @@ class CleanupMeshView(APIView):
             json_metadata = json.load(jf)
 
         # Get threshold from json metadata
-        threshold = json_metadata['threshold']
+        # Threshold of this edit (per-edit thresholds; editThresholds.resolve_edit_threshold).
+        from .editThresholds import resolve_edit_threshold
+        threshold = resolve_edit_threshold(json_metadata, os.path.dirname(json_path), filename, edit)
 
         print("directory: ", directory)
         print("filename: ", filename)
@@ -639,14 +834,37 @@ class CleanupMeshView(APIView):
 
         # Clean the resulting mesh using the class CleanMesh and save it in the variable cleaned_data
         steps(2, 'Removing disconnected islands')
-        cleaned_data, cleanup_performed, removal_mask, cleanup_outcome = self.clean_mesh(
-            nifti_data,
-            threshold,
-            original_dtype,
-            gaussian_blur,
-            use_island_volume_threshold=use_island_volume_threshold,
-            min_island_volume_percent=min_island_volume_percent,
-        )
+        try:
+            cleaned_data, cleanup_performed, removal_mask, cleanup_outcome = self.clean_mesh(
+                nifti_data,
+                threshold,
+                original_dtype,
+                gaussian_blur,
+                use_island_volume_threshold=use_island_volume_threshold,
+                min_island_volume_percent=min_island_volume_percent,
+                neck_area=neck_area,
+                neck_min_piece_percent=neck_min_piece_percent,
+                manual_basins=manual_basins,
+                expected_signature=expected_signature,
+                with_necks=hierarchy_with_necks,
+                split_mode=split_mode,
+                split_level=split_level,
+            )
+        except ValueError as exc:
+            # Manual selection made on a different hierarchy (scan or settings changed).
+            return Response({'error': str(exc)}, status=status.HTTP_409_CONFLICT)
+        # Beta provenance (neck splitting / manual selection) for mesh_cleanup_settings.
+        beta_cleanup_settings = {
+            'neck_area_voxels': neck_area if split_mode == 'area' else 0.0,
+            'neck_min_piece_percent': neck_min_piece_percent,
+            'split_mode': split_mode,
+            'split_level': split_level,
+            'threshold': threshold,
+            'voxel_size': json_metadata.get('voxel_size'),
+            'manual_pieces': (
+                len(set(manual_basins)) if manual_basins is not None else None
+            ),
+        }
 
         above = int((cleaned_data > threshold).sum())
         print(f"[post] cleaned_data: voxels above threshold = {above}")
@@ -670,6 +888,7 @@ class CleanupMeshView(APIView):
                     reason=(cleanup_outcome or {}).get('reason') or 'no_disconnected_components',
                     source_edit=source_edit_name,
                     components_found=(cleanup_outcome or {}).get('components_found'),
+                    **beta_cleanup_settings,
                 )
                 write_subject_json_settings(json_path, 'mesh_cleanup_settings', cleanup_settings, metadata=json_metadata)
             except Exception as meta_err:
@@ -730,6 +949,7 @@ class CleanupMeshView(APIView):
                 reason=(cleanup_outcome or {}).get('reason') or 'components_removed',
                 source_edit=source_edit_name,
                 components_found=(cleanup_outcome or {}).get('components_found'),
+                **beta_cleanup_settings,
             )
             write_subject_json_settings(json_path, 'mesh_cleanup_settings', cleanup_settings, metadata=json_metadata)
         except Exception as meta_err:
@@ -794,20 +1014,11 @@ class CleanupMeshView(APIView):
             else:
                 source_landmark_base = edit.replace("_lossy", "").replace(".nii.gz", "")
             
-            source_landmarks_path = os.path.join(directory, sub_path, f"{source_landmark_base}_landmarks.json")
-            source_distances_path = os.path.join(directory, sub_path, f"{source_landmark_base}_landmark_distances.json")
-            
             dest_landmark_base = f"{filename}_edit_{edit_number}_cleaned"
-            dest_landmarks_path = os.path.join(directory, sub_path, f"{dest_landmark_base}_landmarks.json")
-            dest_distances_path = os.path.join(directory, sub_path, f"{dest_landmark_base}_landmark_distances.json")
-            
-            if os.path.isfile(source_landmarks_path):
-                atomic_copy(source_landmarks_path, dest_landmarks_path)
-                print(f"Copied landmarks to: {dest_landmarks_path}")
-            
-            if os.path.isfile(source_distances_path):
-                atomic_copy(source_distances_path, dest_distances_path)
-                print(f"Copied landmark distances to: {dest_distances_path}")
+            # Landmark schemes: copy every scheme's landmarks + distances (main keeps the
+            # legacy names), else a custom scheme would lose its points on this edit.
+            landmark_dir = os.path.join(directory, sub_path)
+            copy_landmark_files_all_schemes(directory, landmark_dir, source_landmark_base, landmark_dir, dest_landmark_base)
         except Exception as le:
             print(f"Error handling paired landmark files (cleaned): {le}")
         
@@ -817,6 +1028,274 @@ class CleanupMeshView(APIView):
             'edit': f"{filename}_lossy_edit_{edit_number}_cleaned.nii.gz",
             'edit_number': edit_number,
             'removal_mask': os.path.basename(removal_mask_path) if removal_mask_path else None,
+        }, status=status.HTTP_200_OK)
+
+
+class CleanupMeshPreviewView(APIView):
+    """
+    Clean mesh preview: which parts of the displayed quick mesh Clean mesh would remove.
+
+    Read-only (writes nothing, so no crash-safe transaction). Called by the Clean mesh
+    panel in QuickMeshCanvas.js only while the panel is open, never on a normal mesh load.
+
+    Why vertex positions and not a lookup table built with the mesh: the displayed mesh
+    can be half or full resolution, high detail or decimated, blurred, shell-only, so its
+    vertices have no fixed link to the voxels. Clean mesh itself always works on the
+    full-resolution edit. The browser therefore sends the positions of the mesh it is
+    showing (normalised GLB space, plus the center / scale_factor the mesh load returned),
+    and each vertex is mapped back to a full-resolution voxel and given the island under it.
+
+    Islands come from label_threshold_islands, the same helper clean_mesh uses (same blur,
+    threshold, 6-connectivity and voxel counts), so the percentages are exact. Islands are
+    returned ranked by size (rank 0 = largest; ties keep the lower label first, which is
+    the island clean_mesh's sizes.argmax() keeps). The browser then applies the keep rule
+    for any slider value without another request:
+        % mode:        min_voxels = max(1, int(total_foreground * pct / 100)),
+                       keep ranks with size >= min_voxels (none -> keep rank 0)
+        largest mode:  keep rank 0 only
+
+    Matching vertex -> island is approximate only where the displayed mesh differs from
+    the full-res threshold surface (blur, half res, decimation):
+      1. A marching-cubes vertex lies on an edge between an inside and an outside voxel,
+         so the 2x2x2 cell of voxels around it holds the island it belongs to.
+      2. Vertices whose cell holds no island voxel (blurred or half-res meshes drift a
+         little) search cubes of radius 1, 2, 3 voxels around their nearest voxel.
+      3. Still nothing -> rank -1 (unmatched): the browser keeps the normal colour.
+    When several islands touch a vertex, the largest one wins: a vertex of the main
+    surface that also grazes a noise island next to it stays with the main island
+    (otherwise half-res / blurred meshes, which swallow that noise, show red speckles on
+    the main body). The browser then votes per connected mesh piece (median rank), so a
+    piece is red only when most of its vertices sit on removed islands.
+
+    Since the neck-splitting beta (cleanMeshNecks.py) the answer is in "basin" form: a
+    basin is an island, or with with_necks=true a part of an island between narrowings, and
+    the browser regroups basins into pieces for any neck area and applies the keep rule
+    (above) to the pieces. With area 0 the pieces are exactly the islands.
+
+    Request:  directory, filename, edit, gaussian_blur, center[3], scale_factor,
+              positions (base64 little-endian float32 xyz, the mesh's PositionKind buffer),
+              with_necks (bool, optional), split_mode ('area' default, or 'grey')
+    Response: vertex_basin (base64 int32 per vertex, -1 = unmatched),
+              basin_size (f64) / basin_peak (i32), index = basin id,
+              contact_a / contact_b (i32) / contact_area (f64, voxel faces) / contact_saddle
+              (i32, erosions): the part graph; the browser builds the merge order for the
+              chosen min piece size and replays it for the neck area (cleanMeshNecks.py),
+              basin_count, island_count, total_foreground, with_necks,
+              voxel_size, hierarchy_signature, unmatched_vertices,
+              split_mode, threshold; grey mode also grey_levels (f64, the sampled split
+              levels) and basin_level_size (i32, basin_count + 1 rows x levels: voxels of
+              each basin above each level), with grey values in basin_peak, contact_area
+              and contact_saddle (build_grey_hierarchy).
+    """
+
+    # Cube radii (full-res voxels) searched in turn for vertices whose 2x2x2 cell
+    # holds no island voxel. 3 voxels covers half-res meshes and moderate blur.
+    SEARCH_RADII = (1, 2, 3)
+    # Rank used for "no island here" while taking the minimum (largest island) over a
+    # neighbourhood; turned into -1 (unmatched) in the response.
+    NO_ISLAND = np.iinfo(np.int32).max
+
+    @staticmethod
+    def _ranks_at(labeled_islands, rank_of_label, ix, iy, iz):
+        """Island rank at integer voxel indices (NO_ISLAND for background or outside the volume)."""
+        shape = labeled_islands.shape
+        inside = (
+            (ix >= 0) & (ix < shape[0])
+            & (iy >= 0) & (iy < shape[1])
+            & (iz >= 0) & (iz < shape[2])
+        )
+        ranks = np.full(ix.shape, CleanupMeshPreviewView.NO_ISLAND, dtype=np.int32)
+        if np.any(inside):
+            labels = labeled_islands[ix[inside], iy[inside], iz[inside]]
+            ranks[inside] = rank_of_label[labels]
+        return ranks
+
+    def post(self, request):
+        t0 = time.perf_counter()
+        directory = request.data['directory']
+        filename = request.data['filename']
+        edit = request.data.get('edit')
+        gaussian_blur = request.data.get('gaussian_blur')
+        try:
+            gaussian_blur = float(gaussian_blur) if gaussian_blur is not None else None
+        except (TypeError, ValueError):
+            gaussian_blur = None
+
+        # Same rule as CleanupMeshView: no cleanup (so no preview) after elastic registration.
+        if edit and 'elastic' in edit.lower():
+            return Response({
+                'error': 'Cannot cleanup mesh after elastic registration.',
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            center = [float(c) for c in request.data['center']]
+            scale_factor = float(request.data['scale_factor'])
+            if len(center) != 3 or not np.isfinite(scale_factor) or scale_factor <= 0:
+                raise ValueError('center must have 3 values and scale_factor must be > 0')
+            positions = np.frombuffer(
+                base64.b64decode(request.data['positions']), dtype='<f4'
+            )
+            if positions.size == 0 or positions.size % 3 != 0:
+                raise ValueError('positions must hold xyz float32 triplets')
+            positions = positions.reshape(-1, 3).astype(np.float64)
+        except (KeyError, TypeError, ValueError) as exc:
+            return Response({'error': f'Invalid preview request: {exc}'}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Paths and threshold exactly as CleanupMeshView.post resolves them.
+        if "atlas" in filename:
+            json_path = os.path.join(directory, "atlas", filename + ".json")
+        else:
+            json_path = os.path.join(directory, "extracted", filename, filename + ".json")
+        with open(json_path, 'r') as jf:
+            json_metadata = json.load(jf)
+        # Threshold of this edit (per-edit thresholds; editThresholds.resolve_edit_threshold).
+        from .editThresholds import resolve_edit_threshold
+        threshold = resolve_edit_threshold(json_metadata, os.path.dirname(json_path), filename, edit)
+
+        sub_path = "atlas" if "atlas" in filename else "extracted/" + filename
+        if edit is None:
+            nifti_path = os.path.join(directory, sub_path, filename + ".nii.gz")
+        else:
+            nifti_path = os.path.join(directory, sub_path, edit.replace("_lossy", ""))
+        if not os.path.isfile(nifti_path):
+            return Response({'error': f'Scan not found: {os.path.basename(nifti_path)}'}, status=status.HTTP_404_NOT_FOUND)
+
+        # Full-res voxel size of this edit, as the quick-mesh load uses for its spacing
+        # (lazy import: rigidAlignment imports this module).
+        from .rigidAlignment import voxel_size_for_edit_stem
+        voxel_size = float(voxel_size_for_edit_stem(
+            json_metadata, edit, filename, scan_dir=os.path.join(directory, sub_path)
+        ))
+
+        nifti_img = nib.load(nifti_path)
+        original_dtype = nifti_img.get_data_dtype()
+        nifti_data = nifti_voxels(nifti_img, original_dtype)
+        t_load = time.perf_counter()
+
+        nifti_data_gaussian, islands, labeled_islands, sizes = label_threshold_islands(
+            nifti_data, threshold, gaussian_blur
+        )
+        island_count = int(sizes.size)
+        # Beta (cleanMeshNecks.py): with_necks also splits islands into basins at their
+        # narrowest points and returns their merge order, so the panel's neck-area slider
+        # regroups pieces in real time. Without it, basins are simply the islands.
+        with_necks = bool(request.data.get('with_necks', False))
+        split_mode = _neck_split_mode(request.data.get('split_mode'))
+        if with_necks and island_count and split_mode == 'grey':
+            del islands
+            hier = build_grey_hierarchy(labeled_islands, sizes, nifti_data_gaussian, threshold)  # relabels in place
+            del nifti_data_gaussian, nifti_data
+        elif with_necks and island_count:
+            depth = depth_map(islands)
+            del nifti_data_gaussian, islands, nifti_data
+            hier = build_basin_hierarchy(labeled_islands, sizes, depth)  # relabels in place
+            del depth
+        else:
+            del nifti_data_gaussian, islands, nifti_data
+            hier = island_hierarchy(sizes)
+        t_label = time.perf_counter()
+
+        basin_count = hier['basin_count']
+        total_foreground = hier['total_foreground']
+        # Which basin a vertex takes when several touch it: the one in the largest island
+        # (a main-surface vertex grazing a noise island stays on the main surface), then
+        # the thickest basin, then the lowest id. rank_of_label holds that priority.
+        island_sizes_padded = np.concatenate([[0], np.asarray(sizes, dtype=np.int64)])
+        island_size_of_basin = island_sizes_padded[hier['basin_island']]
+        basin_ids = np.arange(1, basin_count + 1, dtype=np.int64)
+        basin_of_priority = (np.lexsort((
+            basin_ids,
+            -hier['basin_peak'][1:].astype(np.float64),
+            -island_size_of_basin[1:].astype(np.int64),
+        )) + 1).astype(np.int32)
+        rank_of_label = np.full(basin_count + 1, self.NO_ISLAND, dtype=np.int32)  # 0 = background
+        rank_of_label[basin_of_priority] = np.arange(basin_count, dtype=np.int32)
+
+        # Displayed (normalised, axis-swapped) GLB position -> full-res voxel coordinates.
+        # The quick-mesh load swapped axes 0 and 2 before marching cubes and normalised
+        # with (mm - center) / scale_factor, so mesh x/y/z are original axes 2/1/0.
+        swapped_mm = positions * scale_factor + np.asarray(center, dtype=np.float64)
+        voxel_coords = (swapped_mm / voxel_size)[:, ::-1]
+        del swapped_mm
+
+        # 1. The 2x2x2 cell of voxels around each vertex.
+        base = np.floor(voxel_coords).astype(np.int64)
+        vertex_rank = np.full(len(voxel_coords), self.NO_ISLAND, dtype=np.int32)
+        for dx in (0, 1):
+            for dy in (0, 1):
+                for dz in (0, 1):
+                    np.minimum(
+                        vertex_rank,
+                        self._ranks_at(labeled_islands, rank_of_label,
+                                       base[:, 0] + dx, base[:, 1] + dy, base[:, 2] + dz),
+                        out=vertex_rank,
+                    )
+
+        # 2. Widening cubes around the nearest voxel for vertices still unmatched.
+        nearest = np.rint(voxel_coords).astype(np.int64)
+        for radius in self.SEARCH_RADII:
+            unmatched = np.flatnonzero(vertex_rank == self.NO_ISLAND)
+            if unmatched.size == 0:
+                break
+            near = nearest[unmatched]
+            found = np.full(unmatched.size, self.NO_ISLAND, dtype=np.int32)
+            for dx in range(-radius, radius + 1):
+                for dy in range(-radius, radius + 1):
+                    for dz in range(-radius, radius + 1):
+                        np.minimum(
+                            found,
+                            self._ranks_at(labeled_islands, rank_of_label,
+                                           near[:, 0] + dx, near[:, 1] + dy, near[:, 2] + dz),
+                            out=found,
+                        )
+            vertex_rank[unmatched] = found
+        del labeled_islands
+
+        # Priority -> basin id; -1 = unmatched.
+        matched = vertex_rank != self.NO_ISLAND
+        vertex_basin = np.full(vertex_rank.shape, -1, dtype=np.int32)
+        vertex_basin[matched] = basin_of_priority[vertex_rank[matched]]
+        del vertex_rank
+
+        unmatched_vertices = int(np.count_nonzero(~matched))
+        t_end = time.perf_counter()
+        print(
+            f"[cleanup_mesh_preview] {filename}: {split_mode if with_necks else 'islands'}, "
+            f"{island_count} islands, {basin_count} basins, "
+            f"{int(hier['contact_a'].size)} contacts, {len(vertex_basin)} vertices, "
+            f"{unmatched_vertices} unmatched; load {t_load - t0:.2f}s, "
+            f"label{' + necks' if with_necks else ''} {t_label - t_load:.2f}s, lookup {t_end - t_label:.2f}s"
+        )
+
+        def b64(array, dtype):
+            return base64.b64encode(np.ascontiguousarray(array, dtype=dtype).tobytes()).decode('ascii')
+
+
+        grey = hier.get('split_mode') == 'grey'
+        return Response({
+            'vertex_basin': b64(vertex_basin, '<i4'),
+            # Basin tables, index = basin id (0 = background).
+            'basin_size': b64(hier['basin_size'], '<f8'),
+            # Erosion count (area mode) or brightest grey value (grey mode).
+            'basin_peak': b64(hier['basin_peak'], '<f8'),
+            # Part graph: basin a, basin b, strength (area mode: largest bridge
+            # cross-section, voxel faces; grey mode: saddle grey value) and saddle
+            # (thickest point as an erosion count, or the saddle grey value).
+            'contact_a': b64(hier['contact_a'], '<i4'),
+            'contact_b': b64(hier['contact_b'], '<i4'),
+            'contact_area': b64(hier['contact_area'], '<f8'),
+            'contact_saddle': b64(hier['contact_saddle'], '<f8'),
+            'split_mode': 'grey' if grey else 'area',
+            'threshold': float(threshold),
+            'grey_levels': b64(hier['grey_levels'], '<f8') if grey else '',
+            'basin_level_size': b64(hier['basin_level_size'], '<i4') if grey else '',
+            'basin_count': int(basin_count),
+            'island_count': island_count,
+            'total_foreground': int(total_foreground),
+            'with_necks': bool(with_necks),
+            'voxel_size': voxel_size,
+            'hierarchy_signature': hierarchy_signature(hier),
+            'unmatched_vertices': unmatched_vertices,
         }, status=status.HTTP_200_OK)
 
 
@@ -921,11 +1400,48 @@ class ApplyCleanupRemovalMaskView(APIView):
             except Exception:
                 pass
         
+        # Linked sync + provenance (linkedScans.py). The removal mask was computed on the
+        # source's edit *before* the one it just wrote, so that input edit is what each
+        # target's newest edit must match; the new source edit's linked op (recorded by
+        # the cleanup / slice view when the UI sent one) is shared with every target edit,
+        # so deleting any of them can delete the rest.
+        source_input_stem = None
+        linked_op = request.data.get('linked_op') if isinstance(request.data.get('linked_op'), dict) else None
+        if source_filename:
+            mask_match = re.search(r'_edit_(\d+)_', os.path.basename(removal_mask_path))
+            if mask_match:
+                source_new_number = int(mask_match.group(1))
+                source_new_stem = resolve_edit_stem(directory, source_filename, source_new_number)
+                source_input_stem = (
+                    resolve_edit_stem(directory, source_filename, source_new_number - 1)
+                    if source_new_number > 0 else source_filename
+                )
+                if source_new_stem:
+                    try:
+                        from .linkedScans import load_linked_edit_ops
+                        recorded = load_linked_edit_ops(
+                            load_extracted_scan_metadata(directory, source_filename)
+                        ).get(source_new_stem)
+                    except Exception:
+                        recorded = None
+                    if recorded and recorded.get('op_id'):
+                        linked_op = recorded
+                    else:
+                        linked_op = linked_op or new_linked_op(source_filename, source_new_stem, edit_suffix)
+                        record_linked_edit_op(directory, source_filename, source_new_stem, linked_op)
+
         # Apply to each target
         successful = []
         failed = []
         for target_name in targets:
             try:
+                if source_input_stem:
+                    sync_reason = check_linked_edit_in_sync(
+                        directory, source_filename, source_input_stem, target_name, None
+                    )
+                    if sync_reason:
+                        failed.append({'name': target_name, 'status': 'skipped', 'reason': sync_reason})
+                        continue
                 result = self._apply_to_target(
                     directory,
                     target_name,
@@ -935,6 +1451,12 @@ class ApplyCleanupRemovalMaskView(APIView):
                     cleanup_settings=source_cleanup_settings,
                 )
                 if result['status'] == 'success':
+                    if linked_op:
+                        record_linked_edit_op(
+                            directory, target_name,
+                            resolve_edit_stem(directory, target_name, result.get('edit')),
+                            linked_op,
+                        )
                     successful.append(result)
                 else:
                     failed.append(result)
@@ -1107,10 +1629,11 @@ class ApplyCleanupRemovalMaskView(APIView):
                 source_landmark_base = os.path.basename(nifti_path).replace('.nii.gz', '')
             else:
                 source_landmark_base = target_name
-            source_landmarks_path = os.path.join(directory, "extracted", target_name, f"{source_landmark_base}_landmarks.json")
-            if os.path.isfile(source_landmarks_path):
-                dest_landmarks_path = os.path.join(directory, "extracted", target_name, f"{target_name}_edit_{new_edit_number}_{edit_suffix}_landmarks.json")
-                atomic_copy(source_landmarks_path, dest_landmarks_path)
+            # Landmark schemes: copy every scheme's landmarks (landmarks only, as before),
+            # else a custom scheme would lose its points on this edit.
+            landmark_dir = os.path.join(directory, "extracted", target_name)
+            copy_landmark_files_all_schemes(directory, landmark_dir, source_landmark_base, landmark_dir, f"{target_name}_edit_{new_edit_number}_{edit_suffix}",
+                                            include_distances=False, log=False)
         except Exception as le:
             print(f"  Error copying landmarks for {target_name}: {le}")
         
@@ -1119,6 +1642,215 @@ class ApplyCleanupRemovalMaskView(APIView):
             'status': 'success',
             'edit': f"{target_name}_lossy_edit_{new_edit_number}_{edit_suffix}.nii.gz"
         }
+
+
+# Most scans Background Offset Correction processes at once (each needs one core for
+# its gzip load/save and estimator; more mainly adds disk contention). Free RAM can
+# lower it (HomogenizeBackgroundView._plan_background_workers).
+BACKGROUND_MAX_WORKERS = 4
+
+# Most scans Percentile Normalization processes at once (same reasoning as above).
+PERCENTILE_MAX_WORKERS = 4
+
+
+def _plan_percentile_workers(directory, scan_names):
+    """How many scans Percentile Normalization maps at once, and its resource tier.
+
+    One per logical core, capped by PERCENTILE_MAX_WORKERS, by the number of scans and by
+    free RAM: each running scan holds its loaded volume, the mapped volume and the lossy
+    preview's working copies (max(4 volume copies, 6 bytes per voxel), from the latest
+    edit's NIfTI header), so the largest sets how many fit in 70% of the available memory.
+    AURORA_PERCENTILE_WORKERS=N forces N (1 = one scan at a time, as before).
+    Returns ``(workers, tier)`` with the generous / standard / limited levels of the
+    "Optimized" capsule. The normalized scans are the same at every level.
+    """
+    gb = float(1024 ** 3)
+    n_scans = len(scan_names)
+    forced = os.environ.get("AURORA_PERCENTILE_WORKERS", "").strip()
+    if forced:
+        try:
+            workers = max(1, min(int(forced), n_scans))
+        except ValueError:
+            workers = 1
+        level = 'generous' if workers > 1 or n_scans <= 1 else 'limited'
+        return workers, {'level': level,
+                         'reason': f"{workers} scan(s) at a time (forced by AURORA_PERCENTILE_WORKERS)"}
+    cores = os.cpu_count() or 1
+    wanted = max(1, min(PERCENTILE_MAX_WORKERS, cores, n_scans))
+    if wanted == 1:
+        level, why = ('limited', "1 CPU core") if cores == 1 else ('generous', "1 scan to normalize")
+        return 1, {'level': level, 'reason': f"1 scan at a time ({why})"}
+    peak = 0
+    for scan_name in scan_names:
+        scan_dir = os.path.join(directory, "extracted", scan_name)
+        latest = sorted(
+            glob.glob(os.path.join(scan_dir, f"{scan_name}_edit_*_*.nii.gz")),
+            key=lambda p: _edit_number_of(p, scan_name),
+        )
+        path = latest[-1] if latest else os.path.join(scan_dir, f"{scan_name}.nii.gz")
+        try:
+            header = nib.load(path).header
+            voxels = int(np.prod([int(n) for n in header.get_data_shape()[:3]]))
+            itemsize = int(header.get_data_dtype().itemsize)
+        except Exception:
+            return 1, {'level': 'limited', 'reason': "one scan at a time (scan size unknown)"}
+        peak = max(peak, max(4 * voxels * itemsize, 6 * voxels))
+    try:
+        available = psutil.virtual_memory().available
+    except Exception:
+        available = None
+    if available is None or peak <= 0:
+        return 1, {'level': 'limited', 'reason': "one scan at a time (free RAM or scan size unknown)"}
+    fit = int(available * 0.7 // peak)
+    workers = max(1, min(wanted, fit))
+    memory = f"~{peak / gb:.1f} GB per scan, {fit} fit in 70% of {available / gb:.1f} GB free RAM"
+    if workers >= wanted:
+        level, why = 'generous', f"{cores} cores, at most {PERCENTILE_MAX_WORKERS} at once"
+    elif workers > 1:
+        level, why = 'standard', f"RAM-limited below {wanted}"
+    else:
+        level, why = 'limited', "RAM allows only one"
+    return workers, {'level': level, 'reason': f"{workers} scan(s) at a time ({why}; {memory})"}
+
+
+# Most scans Align Thresholds analyses at once (each needs one core for its gzip load and
+# most of its analysis; more mainly adds disk contention). Free RAM can lower it
+# (_plan_threshold_workers).
+THRESHOLD_MAX_WORKERS = 4
+# Working arrays of Calibrated to Reference's edge profile per sampled voxel (float32
+# sample, blur, local minimum and maximum; masks of one phi evaluation), on at most
+# referenceCalibratedThreshold.MAX_SAMPLED_VOXELS samples.
+_THRESHOLD_EDGE_BYTES_PER_SAMPLE = 24
+_THRESHOLD_EDGE_MAX_SAMPLES = 12_000_000
+
+
+def _plan_threshold_workers(directory, scan_names, method):
+    """How many scans Align Thresholds analyses at once, and its resource tier.
+
+    One per logical core, capped by THRESHOLD_MAX_WORKERS, by the number of scans and by
+    free RAM: each running scan holds its loaded volume, the blurred copy and the
+    method's working arrays (max(4 volume copies, 6 bytes per voxel), plus the edge
+    profile for Calibrated to Reference; from the latest edit's NIfTI header), so the
+    largest sets how many fit in 70% of the available memory (the reference, already
+    loaded, is no longer part of it). Same Threshold for All loads no volume, so only
+    the cores limit it. AURORA_THRESHOLD_WORKERS=N forces N (1 = one scan at a time,
+    as before). Returns ``(workers, tier)`` with the generous / standard / limited
+    levels of the "Optimized" capsule. Every scan gets the same threshold at every level.
+    """
+    gb = float(1024 ** 3)
+    n_scans = len(scan_names)
+    forced = os.environ.get("AURORA_THRESHOLD_WORKERS", "").strip()
+    if forced:
+        try:
+            workers = max(1, min(int(forced), n_scans))
+        except ValueError:
+            workers = 1
+        level = 'generous' if workers > 1 or n_scans <= 1 else 'limited'
+        return workers, {'level': level,
+                         'reason': f"{workers} scan(s) at a time (forced by AURORA_THRESHOLD_WORKERS)"}
+    cores = os.cpu_count() or 1
+    wanted = max(1, min(THRESHOLD_MAX_WORKERS, cores, n_scans))
+    if wanted == 1:
+        level, why = ('limited', "1 CPU core") if cores == 1 else ('generous', "1 scan to threshold")
+        return 1, {'level': level, 'reason': f"1 scan at a time ({why})"}
+    if method == 'same-threshold':
+        return wanted, {'level': 'generous',
+                        'reason': f"{wanted} scan(s) at a time (no volume to load; {cores} cores, "
+                                  f"at most {THRESHOLD_MAX_WORKERS} at once)"}
+    peak = 0
+    for scan_name in scan_names:
+        scan_dir = os.path.join(directory, "extracted", scan_name)
+        latest = sorted(
+            glob.glob(os.path.join(scan_dir, f"{scan_name}_edit_*_*.nii.gz")),
+            key=lambda p: _edit_number_of(p, scan_name),
+        )
+        path = latest[-1] if latest else os.path.join(scan_dir, f"{scan_name}.nii.gz")
+        try:
+            header = nib.load(path).header
+            voxels = int(np.prod([int(n) for n in header.get_data_shape()[:3]]))
+            itemsize = int(header.get_data_dtype().itemsize)
+        except Exception:
+            return 1, {'level': 'limited', 'reason': "one scan at a time (scan size unknown)"}
+        scan_peak = max(4 * voxels * itemsize, 6 * voxels)
+        if method == 'reference-calibrated':
+            scan_peak += min(voxels, _THRESHOLD_EDGE_MAX_SAMPLES) * _THRESHOLD_EDGE_BYTES_PER_SAMPLE
+        peak = max(peak, scan_peak)
+    try:
+        available = psutil.virtual_memory().available
+    except Exception:
+        available = None
+    if available is None or peak <= 0:
+        return 1, {'level': 'limited', 'reason': "one scan at a time (free RAM or scan size unknown)"}
+    fit = int(available * 0.7 // peak)
+    workers = max(1, min(wanted, fit))
+    memory = f"~{peak / gb:.1f} GB per scan, {fit} fit in 70% of {available / gb:.1f} GB free RAM"
+    if workers >= wanted:
+        level, why = 'generous', f"{cores} cores, at most {THRESHOLD_MAX_WORKERS} at once"
+    elif workers > 1:
+        level, why = 'standard', f"RAM-limited below {wanted}"
+    else:
+        level, why = 'limited', "RAM allows only one"
+    return workers, {'level': level, 'reason': f"{workers} scan(s) at a time ({why}; {memory})"}
+
+
+def _edit_number_of(path, scan_name):
+    """Edit number N of '<scan>_edit_N_<tool>.nii.gz' (-1 if the name does not match)."""
+    match = re.match(re.escape(scan_name) + r"_edit_(\d+)_", os.path.basename(path))
+    return int(match.group(1)) if match else -1
+
+
+def _release_scan_memory():
+    """Free one scan's arrays between steps without cleanup_memory()'s 3 s sleep and os.sync().
+
+    Garbage collection plus glibc malloc_trim on Linux (returns freed heap to the OS).
+    The atomic_* writers already fsync every file they write, so no global sync is needed.
+    """
+    gc.collect()
+    if sys.platform.startswith('linux'):
+        try:
+            import ctypes
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+
+
+class _BackgroundBatchProgress:
+    """Progress messages of a batch whose scans may run on several threads at once."""
+
+    def __init__(self, total, resource_tier=None):
+        self.total = total
+        # {level, reason}: the "Optimized" capsule on the progress bar (consumers.py
+        # forwards it; same tiers as DINO-Reg: generous / standard / limited).
+        self.resource_tier = resource_tier
+        self.started_count = 0
+        self.finished_count = 0
+        self._lock = threading.Lock()
+
+    def started(self, scan_name, message):
+        with self._lock:
+            self.started_count += 1
+            current = self.started_count
+            progress = self.finished_count / self.total if self.total else 0
+        channel_layer = get_channel_layer()
+        if channel_layer is not None:
+            event = {
+                'type': 'send_progress',
+                'progress': progress,
+                'scan_name': scan_name,
+                'custom_message': message,
+                'total': self.total,
+                'current': current,
+            }
+            if self.resource_tier:
+                event['resource_tier'] = {
+                    'level': self.resource_tier.get('level'),
+                    'reason': self.resource_tier.get('reason'),
+                }
+            async_to_sync(channel_layer.group_send)('progress_group', event)
+
+    def finished(self):
+        with self._lock:
+            self.finished_count += 1
 
 
 class HomogenizeBackgroundView(APIView):
@@ -1131,7 +1863,9 @@ class HomogenizeBackgroundView(APIView):
         return metadata.get("is_mesh") is True and metadata.get("voxelized") is False
 
     def post(self, request):
-        print("Homogenizing background for all scans")
+        # Background offset correction: subtract one background level per scan (the custom value,
+        # or each scan's own estimate) so every corrected scan ends with background at 0.
+        print("Background offset correction: subtracting the background level from all eligible scans")
         directory = request.data['directory']
         background_value = request.data['background_value']
         # Region used by the automatic estimator: 'outside' (Surrounding air,
@@ -1270,226 +2004,44 @@ class HomogenizeBackgroundView(APIView):
         # One pass: each scan is loaded once, its background estimated (auto mode) and
         # shifted right away. No estimate depends on another scan, so nothing is gained
         # by estimating all scans first (that only loaded every volume twice).
-        for idx, scan_name in enumerate(scan_names):
+        # Scans are independent, so several run at once when the machine has the cores
+        # and free RAM for them (_plan_background_workers); each scan's result is the
+        # same as in a serial run. AURORA_BACKGROUND_WORKERS=1 restores one at a time.
+        workers, resource_tier = self._plan_background_workers(directory, scan_names)
+        print(f"Background offset correction: {workers} scan(s) at a time "
+              f"({resource_tier['level']}: {resource_tier['reason']})")
+        batch_progress = _BackgroundBatchProgress(scan_count, resource_tier)
+
+        def run_one(scan_name):
             try:
-                # Send progress update
                 # CRASH-SAFE PROTOCOL (see pipeline/crashSafety.py): everything written for this
                 # subject is one transaction. A crash or an exception rolls back only this subject;
                 # the subjects already finished stay done. New derivative files go inside this
                 # block, written with the atomic_* helpers.
                 with subject_transaction(directory, scan_name, 'homogenize_background'):
-                    channel_layer = get_channel_layer()
-                    if channel_layer is not None:
-                        progress = idx / scan_count
-                        if optimal_background is not None:
-                            progress_message = f'Setting background of {scan_name} to value {optimal_background}...'
-                        else:
-                            progress_message = f'Finding and applying the background value of {scan_name}...'
-                        async_to_sync(channel_layer.group_send)(
-                            'progress_group',
-                            {
-                                'type': 'send_progress',
-                                'progress': progress,
-                                'scan_name': scan_name,
-                                'custom_message': progress_message,
-                                'total': scan_count,
-                                'current': idx + 1,
-                            }
-                        )
-
-                    # find the latest edit number
-                    latest_edit = 0
-                    while glob.glob(os.path.join(directory, "extracted", scan_name, f"{scan_name}_edit_{latest_edit}_*.nii.gz")):
-                        latest_edit += 1
-                    latest_edit -= 1
-
-                    # Load the scan data path
-                    if latest_edit >= 0:
-                        scan_path = glob.glob(os.path.join(directory, "extracted", scan_name, f"{scan_name}_edit_{latest_edit}_*.nii.gz"))[0]
-                    else:
-                        scan_path = os.path.join(directory, "extracted", scan_name, f"{scan_name}.nii.gz")
-
-                    # Load the scan data
-                    time_start = time.time()
-                    nifti_img = nib.load(scan_path)
-                    original_dtype = nifti_img.get_data_dtype()  # Get the original data type
-                    scan_data = nifti_voxels(nifti_img, original_dtype)  # keep original dtype
-                    time_end = time.time()
-                    print(f"Time taken to load {scan_name} scan data: {time_end - time_start} seconds")
-                    print(f"Original data type: {original_dtype}")
-
-                    # Auto mode: estimate this scan's background from the volume just loaded
-                    scan_background = optimal_background
-                    estimate_info = None
-                    if optimal_background is None:
-                        with open(os.path.join(directory, "extracted", scan_name, f"{scan_name}.json"), 'r') as jf:
-                            estimate_threshold = json.load(jf)['threshold']
-                        time_start = time.time()
-                        scan_background, estimate_info = self._get_background_value(
-                            scan_data,
-                            estimate_threshold,
-                            region=background_region,
-                        )
-                        print(f"Time taken to analyze background: {time.time() - time_start} seconds")
-                        print(f"Analyzed {scan_name}, background value: {scan_background} ({estimate_info})")
-                        if scan_background is None:
-                            print(f"Skipping {scan_name}: no background value was estimated")
-                            continue
-
-                    if int(scan_background) == 0:
-                        # Subtracting 0 is the identity: write no edit and leave the
-                        # metadata untouched, so the scan is not marked as corrected.
-                        print(f"{scan_name}: background offset is 0, scan left unchanged (no backfixed edit written)")
-                        unchanged_zero_shift.append(scan_name)
-                        continue
-
-                    # Apply homogenization
-                    time_start = time.time()
-                    scan_data = self._homogenize_background(scan_data, scan_background)
-                    time_end = time.time()
-                    print(f"Time taken to homogenize {scan_name} background: {time_end - time_start} seconds")
-
-                    cleanup_memory()
-                
-                    # Save the homogenized data
-                    new_edit_number = latest_edit + 1
-                    output_path = os.path.join(directory, "extracted", scan_name, 
-                                              f"{scan_name}_edit_{new_edit_number}_backfixed.nii.gz")
-                    output_path_lossy = os.path.join(directory, "extracted", scan_name, 
-                                              f"{scan_name}_lossy_edit_{new_edit_number}_backfixed.nii.gz")
-                
-                                    # Save the homogenized data with the original data type
-                    new_img = nib.Nifti1Image(scan_data.astype(original_dtype), nifti_img.affine, nifti_img.header)
-                    atomic_nib_save(new_img, output_path)
-                
-                    print(f"Saved homogenized version of {scan_name} with original dtype: {original_dtype}")
-
-                    # Update threshold in metadata 
-                    with open(os.path.join(directory, "extracted", scan_name, f"{scan_name}.json"), 'r') as jf:
-                        scan_metadata = json.load(jf)
-                    from .rigidAlignment import (
-                        normalize_threshold_edit_stem,
-                        snapshot_previous_edit_threshold,
-                        append_background_offset_history,
-                    )
-                    previous_stem = (
-                        normalize_threshold_edit_stem(os.path.basename(scan_path), scan_name)
-                        if latest_edit >= 0
-                        else scan_name
-                    )
-                    snapshot_previous_edit_threshold(scan_metadata, previous_stem)
-                    if optimal_background is not None:
-                        applied_shift = int(optimal_background)
-                        offset_mode = 'fixed'
-                    else:
-                        applied_shift = int(scan_background)
-                        offset_mode = 'auto_per_scan'
-                    scan_metadata['threshold'] = scan_metadata['threshold'] - applied_shift
-                    scan_metadata['backfixed_shift'] = applied_shift
-                    scan_metadata['background_offset_settings'] = {
-                        'mode': offset_mode,
-                        'shift': applied_shift,
-                    }
-                    if optimal_background is None and estimate_info:
-                        # Provenance of the automatic estimate (method, region,
-                        # derived constants, sample counts, any fallback).
-                        scan_metadata['background_offset_settings']['estimator'] = estimate_info
-                    append_background_offset_history(
-                        scan_metadata,
-                        f"{scan_name}_edit_{new_edit_number}_backfixed",
-                        offset_mode,
-                        applied_shift,
-                    )
-
-                    atomic_write_json(os.path.join(directory, "extracted", scan_name, f"{scan_name}.json"), scan_metadata, indent=4)
-
-
-                    # Save compressed version
-                    RegistrationTools().save_as_lossy_nifti(
-                        scan_data,
-                        scan_metadata['voxel_size'],
-                        os.path.join(directory, "extracted", scan_name, f"{scan_name}.json"),
-                        output_path_lossy,
-                        stored_offset=-float(applied_shift),
-                    )
-                    print(f"Saved compressed version of {scan_name}")
-
-                    # Copy paired mask (non-geometry change) and generate lossy by downsampling from copied full-res
-                    try:
-                        source_base = os.path.basename(scan_path).replace('.nii.gz', '') if latest_edit >= 0 else scan_name
-                        src_mask_full = os.path.join(directory, "extracted", scan_name, f"{source_base}.nii.mask.gz")
-
-                        dst_mask_full = os.path.join(directory, "extracted", scan_name, f"{scan_name}_edit_{new_edit_number}_backfixed.nii.mask.gz")
-                        dst_mask_lossy = os.path.join(directory, "extracted", scan_name, f"{scan_name}_lossy_edit_{new_edit_number}_backfixed.nii.mask.gz")
-
-                        if os.path.isfile(src_mask_full):
-                            atomic_copy(src_mask_full, dst_mask_full)
-                            print(f"Copied full-res mask to: {dst_mask_full}")
-
-                            # Downsample copied full-res mask to create lossy mask
-                            resolution_factor = 2
-                            lc = scan_metadata.get('lossy_compression', None)
-                            if isinstance(lc, list) and len(lc) > 0:
-                                try:
-                                    resolution_factor = int(lc[-1].get('resolution_factor', resolution_factor))
-                                except Exception:
-                                    pass
-                            elif isinstance(lc, dict) and lc:
-                                try:
-                                    resolution_factor = int(lc.get('resolution_factor', resolution_factor))
-                                except Exception:
-                                    pass
-
-                            # load the lossy destination nifti image to get the affine
-                            lossy_nifti_img = nib.load(output_path_lossy)
-                            lossy_affine = lossy_nifti_img.affine
-
-                            mask_temp = dst_mask_full.replace('.nii.mask.gz', '_mask.nii.gz')
-                            lossy_temp = dst_mask_lossy.replace('.nii.mask.gz', '_mask.nii.gz')
-                            mask_img = load_nifti_readonly(dst_mask_full)
-                            mask_dtype = mask_img.get_data_dtype()
-                            # Round before astype to avoid truncating floats
-                            mask_arr = nifti_voxels(mask_img, mask_dtype, round_values=True)
-                            slices = [slice(None, None, resolution_factor) for _ in range(3)]
-                            lossy_mask = mask_arr[slices[0], slices[1], slices[2]].astype(mask_dtype, copy=False)
-                            atomic_nib_save(nib.Nifti1Image(lossy_mask, lossy_affine), dst_mask_lossy)
-                            print(f"Generated lossy mask: {dst_mask_lossy}")
-                        else:
-                            print("No source full-res mask found; skipping.")
-                    except Exception as me:
-                        print(f"Error handling paired mask (backfixed): {me}")
-
-                    # Copy paired landmark files (non-geometry change) if they exist
-                    try:
-                        if latest_edit >= 0:
-                            source_landmark_base = os.path.basename(scan_path).replace('.nii.gz', '')
-                        else:
-                            source_landmark_base = scan_name
-                    
-                        source_landmarks_path = os.path.join(directory, "extracted", scan_name, f"{source_landmark_base}_landmarks.json")
-                        source_distances_path = os.path.join(directory, "extracted", scan_name, f"{source_landmark_base}_landmark_distances.json")
-                    
-                        dest_landmark_base = f"{scan_name}_edit_{new_edit_number}_backfixed"
-                        dest_landmarks_path = os.path.join(directory, "extracted", scan_name, f"{dest_landmark_base}_landmarks.json")
-                        dest_distances_path = os.path.join(directory, "extracted", scan_name, f"{dest_landmark_base}_landmark_distances.json")
-                    
-                        if os.path.isfile(source_landmarks_path):
-                            atomic_copy(source_landmarks_path, dest_landmarks_path)
-                            print(f"  Copied landmarks to: {dest_landmarks_path}")
-                    
-                        if os.path.isfile(source_distances_path):
-                            atomic_copy(source_distances_path, dest_distances_path)
-                            print(f"  Copied landmark distances to: {dest_distances_path}")
-                    except Exception as le:
-                        print(f"  Error handling paired landmark files (backfixed): {le}")
-
-                    cleanup_memory()
-                    corrected_scans.append(scan_name)
-
-                
+                    return self._correct_one_scan(
+                        directory, scan_name, optimal_background, background_region, batch_progress)
             except Exception as e:
-                failed_scans.append(scan_name)
                 print(f"Error homogenizing {scan_name}: {str(e)}")
+                import traceback
+                traceback.print_exc()
+                return 'failed'
+            finally:
+                batch_progress.finished()
+
+        if workers <= 1:
+            outcomes = [run_one(name) for name in scan_names]
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                outcomes = list(executor.map(run_one, scan_names))
+        # Lists in the same (alphabetical) order as a serial run.
+        for scan_name, outcome in zip(scan_names, outcomes):
+            if outcome == 'corrected':
+                corrected_scans.append(scan_name)
+            elif outcome == 'unchanged':
+                unchanged_zero_shift.append(scan_name)
+            elif outcome == 'failed':
+                failed_scans.append(scan_name)
 
         # Send progress update
         channel_layer = get_channel_layer()
@@ -1501,7 +2053,7 @@ class HomogenizeBackgroundView(APIView):
                     'type': 'send_progress',
                     'progress': progress,
                     'scan_name': "All scans",
-                    'custom_message': f'Finished background homogenization...',
+                    'custom_message': f'Finished background offset correction...',
                     'total': scan_count,
                     'current': scan_count,
                 }
@@ -1531,6 +2083,293 @@ class HomogenizeBackgroundView(APIView):
                 "preserved_meshes": skipped_preserved_meshes,
             },
         })
+
+    def _correct_one_scan(self, directory, scan_name, optimal_background, background_region, progress):
+        """Estimate (auto mode) and subtract the background offset of one scan.
+
+        Runs inside the scan's subject transaction (see ``post``), possibly on a
+        worker thread next to other scans. Returns 'corrected', 'unchanged'
+        (offset 0, no edit written) or 'no_estimate'; raises on failure.
+        """
+        if optimal_background is not None:
+            progress_message = f'Subtracting background offset {optimal_background} from {scan_name}...'
+        else:
+            progress_message = f'Estimating and subtracting the background offset of {scan_name}...'
+        progress.started(scan_name, progress_message)
+
+        # find the latest edit number
+        latest_edit = 0
+        while glob.glob(os.path.join(directory, "extracted", scan_name, f"{scan_name}_edit_{latest_edit}_*.nii.gz")):
+            latest_edit += 1
+        latest_edit -= 1
+
+        # Load the scan data path
+        if latest_edit >= 0:
+            scan_path = glob.glob(os.path.join(directory, "extracted", scan_name, f"{scan_name}_edit_{latest_edit}_*.nii.gz"))[0]
+        else:
+            scan_path = os.path.join(directory, "extracted", scan_name, f"{scan_name}.nii.gz")
+
+        # Load the scan data
+        time_start = time.time()
+        nifti_img = nib.load(scan_path)
+        original_dtype = nifti_img.get_data_dtype()  # Get the original data type
+        scan_data = nifti_voxels(nifti_img, original_dtype)  # keep original dtype
+        time_end = time.time()
+        print(f"Time taken to load {scan_name} scan data: {time_end - time_start} seconds")
+        print(f"Original data type: {original_dtype}")
+
+        # Auto mode: estimate this scan's background from the volume just loaded
+        scan_background = optimal_background
+        estimate_info = None
+        if optimal_background is None:
+            with open(os.path.join(directory, "extracted", scan_name, f"{scan_name}.json"), 'r') as jf:
+                estimate_threshold = json.load(jf)['threshold']
+            time_start = time.time()
+            scan_background, estimate_info = self._get_background_value(
+                scan_data,
+                estimate_threshold,
+                region=background_region,
+            )
+            print(f"Time taken to analyze background: {time.time() - time_start} seconds")
+            print(f"Analyzed {scan_name}, background value: {scan_background} ({estimate_info})")
+            if scan_background is None:
+                print(f"Skipping {scan_name}: no background value was estimated")
+                return 'no_estimate'
+
+        if int(scan_background) == 0:
+            # Subtracting 0 is the identity: write no edit and leave the
+            # metadata untouched, so the scan is not marked as corrected.
+            print(f"{scan_name}: background offset is 0, scan left unchanged (no backfixed edit written)")
+            return 'unchanged'
+
+        # Apply homogenization
+        time_start = time.time()
+        scan_data = self._homogenize_background(scan_data, scan_background)
+        time_end = time.time()
+        print(f"Time taken to homogenize {scan_name} background: {time_end - time_start} seconds")
+
+        _release_scan_memory()
+
+        # Save the homogenized data
+        new_edit_number = latest_edit + 1
+        output_path = os.path.join(directory, "extracted", scan_name, 
+                                  f"{scan_name}_edit_{new_edit_number}_backfixed.nii.gz")
+        output_path_lossy = os.path.join(directory, "extracted", scan_name, 
+                                  f"{scan_name}_lossy_edit_{new_edit_number}_backfixed.nii.gz")
+
+                        # Save the homogenized data with the original data type
+        new_img = nib.Nifti1Image(scan_data.astype(original_dtype, copy=False), nifti_img.affine, nifti_img.header)
+        atomic_nib_save(new_img, output_path)
+
+        print(f"Saved homogenized version of {scan_name} with original dtype: {original_dtype}")
+
+        # Update threshold in metadata 
+        with open(os.path.join(directory, "extracted", scan_name, f"{scan_name}.json"), 'r') as jf:
+            scan_metadata = json.load(jf)
+        from .rigidAlignment import (
+            normalize_threshold_edit_stem,
+            snapshot_previous_edit_threshold,
+            append_background_offset_history,
+        )
+        previous_stem = (
+            normalize_threshold_edit_stem(os.path.basename(scan_path), scan_name)
+            if latest_edit >= 0
+            else scan_name
+        )
+        # scan_dir given: pin every older edit so the shifted threshold
+        # below reaches only the new backfixed edit (per-edit thresholds).
+        snapshot_previous_edit_threshold(
+            scan_metadata,
+            previous_stem,
+            scan_dir=os.path.join(directory, "extracted", scan_name),
+            scan_name=scan_name,
+        )
+        if optimal_background is not None:
+            applied_shift = int(optimal_background)
+            offset_mode = 'fixed'
+        else:
+            applied_shift = int(scan_background)
+            offset_mode = 'auto_per_scan'
+        scan_metadata['threshold'] = scan_metadata['threshold'] - applied_shift
+        scan_metadata['backfixed_shift'] = applied_shift
+        scan_metadata['background_offset_settings'] = {
+            'mode': offset_mode,
+            'shift': applied_shift,
+        }
+        if optimal_background is None and estimate_info:
+            # Provenance of the automatic estimate (method, region,
+            # derived constants, sample counts, any fallback).
+            scan_metadata['background_offset_settings']['estimator'] = estimate_info
+        append_background_offset_history(
+            scan_metadata,
+            f"{scan_name}_edit_{new_edit_number}_backfixed",
+            offset_mode,
+            applied_shift,
+        )
+
+        atomic_write_json(os.path.join(directory, "extracted", scan_name, f"{scan_name}.json"), scan_metadata, indent=4)
+
+
+        # Save compressed version. Some imported scans carry no 'voxel_size' in their
+        # metadata (null); the lossy affine then uses the full-res NIfTI's own spacing,
+        # which is the spacing of the data being written.
+        lossy_voxel_size = scan_metadata.get('voxel_size')
+        if not isinstance(lossy_voxel_size, (int, float)) or not lossy_voxel_size > 0:
+            lossy_voxel_size = float(nifti_img.header.get_zooms()[0])
+            print(f"{scan_name}: no voxel_size in metadata; lossy preview uses the NIfTI spacing {lossy_voxel_size}")
+        RegistrationTools().save_as_lossy_nifti(
+            scan_data,
+            lossy_voxel_size,
+            os.path.join(directory, "extracted", scan_name, f"{scan_name}.json"),
+            output_path_lossy,
+            stored_offset=-float(applied_shift),
+        )
+        print(f"Saved compressed version of {scan_name}")
+
+        # Copy paired mask (non-geometry change) and generate lossy by downsampling from copied full-res
+        try:
+            source_base = os.path.basename(scan_path).replace('.nii.gz', '') if latest_edit >= 0 else scan_name
+            src_mask_full = os.path.join(directory, "extracted", scan_name, f"{source_base}.nii.mask.gz")
+
+            dst_mask_full = os.path.join(directory, "extracted", scan_name, f"{scan_name}_edit_{new_edit_number}_backfixed.nii.mask.gz")
+            dst_mask_lossy = os.path.join(directory, "extracted", scan_name, f"{scan_name}_lossy_edit_{new_edit_number}_backfixed.nii.mask.gz")
+
+            if os.path.isfile(src_mask_full):
+                atomic_copy(src_mask_full, dst_mask_full)
+                print(f"Copied full-res mask to: {dst_mask_full}")
+
+                # Downsample copied full-res mask to create lossy mask
+                resolution_factor = 2
+                lc = scan_metadata.get('lossy_compression', None)
+                if isinstance(lc, list) and len(lc) > 0:
+                    try:
+                        resolution_factor = int(lc[-1].get('resolution_factor', resolution_factor))
+                    except Exception:
+                        pass
+                elif isinstance(lc, dict) and lc:
+                    try:
+                        resolution_factor = int(lc.get('resolution_factor', resolution_factor))
+                    except Exception:
+                        pass
+
+                # load the lossy destination nifti image to get the affine
+                lossy_nifti_img = nib.load(output_path_lossy)
+                lossy_affine = lossy_nifti_img.affine
+
+                mask_temp = dst_mask_full.replace('.nii.mask.gz', '_mask.nii.gz')
+                lossy_temp = dst_mask_lossy.replace('.nii.mask.gz', '_mask.nii.gz')
+                mask_img = load_nifti_readonly(dst_mask_full)
+                mask_dtype = mask_img.get_data_dtype()
+                # Round before astype to avoid truncating floats
+                mask_arr = nifti_voxels(mask_img, mask_dtype, round_values=True)
+                slices = [slice(None, None, resolution_factor) for _ in range(3)]
+                lossy_mask = mask_arr[slices[0], slices[1], slices[2]].astype(mask_dtype, copy=False)
+                atomic_nib_save(nib.Nifti1Image(lossy_mask, lossy_affine), dst_mask_lossy)
+                print(f"Generated lossy mask: {dst_mask_lossy}")
+            else:
+                print("No source full-res mask found; skipping.")
+        except Exception as me:
+            print(f"Error handling paired mask (backfixed): {me}")
+
+        # Copy paired landmark files (non-geometry change) if they exist
+        try:
+            if latest_edit >= 0:
+                source_landmark_base = os.path.basename(scan_path).replace('.nii.gz', '')
+            else:
+                source_landmark_base = scan_name
+
+            dest_landmark_base = f"{scan_name}_edit_{new_edit_number}_backfixed"
+            # Landmark schemes: copy every scheme's landmarks + distances (main keeps the
+            # legacy names), else a custom scheme would lose its points on this edit.
+            landmark_dir = os.path.join(directory, "extracted", scan_name)
+            copy_landmark_files_all_schemes(directory, landmark_dir, source_landmark_base, landmark_dir, dest_landmark_base)
+        except Exception as le:
+            print(f"  Error handling paired landmark files (backfixed): {le}")
+
+        _release_scan_memory()
+        return 'corrected'
+
+    def _plan_background_workers(self, directory, scan_names):
+        """How many scans to correct at once on this machine, and its resource tier.
+
+        One per logical core, capped by BACKGROUND_MAX_WORKERS, by the number of
+        scans and by free RAM: each running scan holds its volume a few times over
+        (loaded, shifted, int32 copies for signed scans, the lossy preview) plus the
+        estimator's sampled working arrays, so the largest scan's estimate
+        (_background_scan_peak_bytes) sets how many fit in 70% of the available
+        memory. AURORA_BACKGROUND_WORKERS=N forces N (1 = one scan at a time).
+
+        Returns ``(workers, tier)``; tier ``{level, reason}`` uses the DINO-Reg levels
+        (torchCompute.RESOURCE_TIER_*) for the "Optimized" progress capsule:
+        generous = RAM allows every scan the cores and the cap allow, standard = RAM
+        lowers it but still more than one at a time, limited = one at a time because
+        of RAM or a single core. The offsets are the same at every level.
+        """
+        gb = float(1024 ** 3)
+        forced = os.environ.get("AURORA_BACKGROUND_WORKERS", "").strip()
+        if forced:
+            try:
+                workers = max(1, min(int(forced), len(scan_names)))
+            except ValueError:
+                workers = 1
+            level = 'generous' if workers > 1 or len(scan_names) <= 1 else 'limited'
+            return workers, {
+                'level': level,
+                'reason': f"{workers} scan(s) at a time (forced by AURORA_BACKGROUND_WORKERS)",
+            }
+        cores = os.cpu_count() or 1
+        wanted = max(1, min(BACKGROUND_MAX_WORKERS, cores, len(scan_names)))
+        peak = 0
+        for scan_name in scan_names:
+            peak = max(peak, self._background_scan_peak_bytes(directory, scan_name))
+        try:
+            available = psutil.virtual_memory().available
+        except Exception:
+            available = None
+        if available is None or peak <= 0:
+            return 1, {'level': 'limited', 'reason': "one scan at a time (free RAM or scan size unknown)"}
+        fit = int(available * 0.7 // peak)
+        workers = max(1, min(wanted, fit))
+        memory = (f"~{peak / gb:.1f} GB per scan, {fit} fit in 70% of "
+                  f"{available / gb:.1f} GB free RAM")
+        if workers >= wanted:
+            if wanted == 1 and cores == 1:
+                level, why = 'limited', "1 CPU core"
+            elif wanted == 1:
+                level, why = 'generous', "1 scan to correct"
+            else:
+                level, why = 'generous', f"{cores} cores, at most {BACKGROUND_MAX_WORKERS} at once"
+        elif workers > 1:
+            level, why = 'standard', f"RAM-limited below {wanted}"
+        else:
+            level, why = 'limited', "RAM allows only one"
+        return workers, {
+            'level': level,
+            'reason': f"{workers} scan(s) at a time ({why}; {memory})",
+        }
+
+    @staticmethod
+    def _background_scan_peak_bytes(directory, scan_name):
+        """Rough peak memory of correcting one scan, from its NIfTI header only."""
+        scan_dir = os.path.join(directory, "extracted", scan_name)
+        latest = sorted(
+            glob.glob(os.path.join(scan_dir, f"{scan_name}_edit_*_*.nii.gz")),
+            key=lambda path: _edit_number_of(path, scan_name),
+        )
+        path = latest[-1] if latest else os.path.join(scan_dir, f"{scan_name}.nii.gz")
+        try:
+            header = nib.load(path).header
+            shape = tuple(int(n) for n in header.get_data_shape()[:3])
+            itemsize = int(header.get_data_dtype().itemsize)
+        except Exception:
+            return 0
+        voxels = int(np.prod(shape))
+        volume_bytes = voxels * itemsize
+        # Loaded + shifted volume, int32 path of signed scans (2 x 4 bytes/voxel), lossy
+        # preview: bounded by 6 volume copies; estimator: <= MAX_SAMPLED_VOXELS samples
+        # (stride >= 2) at ~48 bytes each (blur, masks, two EDTs).
+        estimator_voxels = min(voxels // 8 + 1, 16_000_000)
+        return max(6 * volume_bytes, voxels * 10) + estimator_voxels * 48
 
     @staticmethod
     def _skip_summary(backfixed=0, elastic=0, faulty=0, flag_filter=0, linked=0, meshes=0):
@@ -1684,7 +2523,7 @@ class ApplyThresholdView(APIView):
         
         print(f"Using threshold method: {method}")
 
-        ref_required_methods = {"histogram-matching", "same-threshold", "percentile-matching"}
+        ref_required_methods = {"reference-calibrated", "histogram-matching", "same-threshold", "percentile-matching"}
         ref_required = method in ref_required_methods
 
         extracted_dir = os.path.join(directory, "extracted")
@@ -1823,7 +2662,14 @@ class ApplyThresholdView(APIView):
         # First, analyze the reference scan to determine threshold parameters
         try:
             reference_data = None
-            if ref_required:
+            reference_calib = None
+            # Same Threshold for All only copies the reference's stored threshold, so the
+            # reference volume is loaded only when that threshold is missing (Otsu fallback
+            # below). Every other reference method reads the reference voxels.
+            needs_reference_voxels = ref_required and (
+                method != 'same-threshold' or not (reference_metadata and 'threshold' in reference_metadata)
+            )
+            if needs_reference_voxels:
                 # Find the latest edit of the reference scan
                 reference_edit_number = 0
                 while glob.glob(os.path.join(directory, "extracted", reference, f"{reference}_edit_{reference_edit_number}_*.nii.gz")):
@@ -1839,7 +2685,11 @@ class ApplyThresholdView(APIView):
                 reference_img = nib.load(reference_path)
                 reference_original_dtype = reference_img.get_data_dtype()
                 reference_data = nifti_voxels(reference_img, reference_original_dtype)
-                reference_data = gaussian_filter(reference_data, sigma=1.0)
+                # Calibrated to Reference measures edge positions on unblurred voxels
+                # (it subsamples and blurs on its own, referenceCalibratedThreshold).
+                reference_raw = reference_data if method == 'reference-calibrated' else None
+                # Same array as scipy's gaussian_filter, in threaded slabs (parallelVolumeOps).
+                reference_data = parallel_gaussian_filter(reference_data, 1.0)
                 
                 # Get reference threshold from metadata, falling back to Otsu if absent.
                 if reference_metadata and 'threshold' in reference_metadata:
@@ -1852,92 +2702,64 @@ class ApplyThresholdView(APIView):
                 reference_binary = reference_data > reference_threshold
                 reference_volume = np.sum(reference_binary)
                 reference_variance = np.var(reference_data[reference_binary])
+                del reference_binary
                 
+                if method == 'reference-calibrated':
+                    reference_calib = reference_calibration(
+                        reference_raw, reference_threshold,
+                        self._scan_state(directory, reference, reference_metadata, reference_raw),
+                    )
+                    reference_raw = None
+                    print(f"Reference calibration: {reference_calib}")
+
                 print(f"Reference threshold: {reference_threshold}")
                 print(f"Reference volume: {reference_volume}")
                 print(f"Reference variance: {reference_variance}")
-            
-            # Process each scan
-            for idx, scan_name in enumerate(scan_names):
+            elif ref_required:
+                reference_threshold = reference_metadata['threshold']
+                print(f"Using existing threshold from reference metadata: {reference_threshold}")
+
+            # What every target scan compares against, computed once from the reference
+            # instead of once per scan (same values; only the reference enters them).
+            reference_stats = {'threshold': reference_threshold, 'calibration': reference_calib}
+            if method == 'percentile-matching':
+                reference_stats['percentile_rank'] = (
+                    np.sum(reference_data <= reference_threshold) / reference_data.size) * 100
+            elif method == 'histogram-matching':
+                reference_stats['histogram_peak'] = self._histogram_matching_peak(reference_data)
+                reference_stats['data'] = reference_data
+            if method != 'histogram-matching':
+                # Only Histogram Matching reads the reference voxels per scan.
+                reference_data = None
+                _release_scan_memory()
+
+            # Scans are independent (each writes only its own metadata), so several run at
+            # once when the machine has the cores and free RAM for them
+            # (_plan_threshold_workers); every scan gets the same threshold as in a serial
+            # run. AURORA_THRESHOLD_WORKERS=1 restores one at a time.
+            workers, resource_tier = _plan_threshold_workers(directory, scan_names, method)
+            print(f"Align thresholds: {resource_tier['reason']} [{resource_tier['level']}]")
+            batch_progress = _BackgroundBatchProgress(total_scans, resource_tier)
+
+            def run_one(scan_name):
                 try:
-                    # Find the latest edit for this scan
                     # CRASH-SAFE PROTOCOL (see pipeline/crashSafety.py): everything written for this
                     # subject is one transaction. A crash or an exception rolls back only this subject;
                     # the subjects already finished stay done. New derivative files go inside this
                     # block, written with the atomic_* helpers.
                     with subject_transaction(directory, scan_name, 'apply_threshold'):
-                        latest_edit = 0
-                        while glob.glob(os.path.join(directory, "extracted", scan_name, f"{scan_name}_edit_{latest_edit}_*.nii.gz")):
-                            latest_edit += 1
-                        latest_edit -= 1
-                    
-                        # Send progress update
-                        if channel_layer is not None:
-                            progress = ((idx) / total_scans)
-                            async_to_sync(channel_layer.group_send)(
-                                'progress_group',
-                                {
-                                    'type': 'send_progress',
-                                    'progress': progress,
-                                    'scan_name': scan_name,
-                                    'custom_message': f'Applying threshold to {scan_name}...',
-                                    'total': total_scans,
-                                    'current': idx + 1,
-                                }
-                            )
-                    
-                        # Load the scan data
-                        if latest_edit >= 0:
-                            scan_path = glob.glob(os.path.join(directory, "extracted", scan_name, f"{scan_name}_edit_{latest_edit}_*.nii.gz"))[0]
-                        else:
-                            scan_path = os.path.join(directory, "extracted", scan_name, f"{scan_name}.nii.gz")
-                    
-                        # Load the scan's metadata
-                        with open(os.path.join(directory, "extracted", scan_name, f"{scan_name}.json"), 'r') as jf:
-                            scan_metadata = json.load(jf)
-                    
-                        if method != 'same-threshold':
-                            # Load the scan data
-                            nifti_img = nib.load(scan_path)
-                            scan_original_dtype = nifti_img.get_data_dtype()
-                            scan_data = nifti_voxels(nifti_img, scan_original_dtype)
-                            scan_data = gaussian_filter(scan_data, sigma=1.0)
-                    
-
-                    
-                        # Apply preprocessing based on method
-                        if method == 'histogram-matching':
-                            # Calculate memory requirements and available memory
-                            threshold_value = self._find_histogram_matching_threshold(scan_data, reference_data, reference_threshold)
-                        elif method == 'otsus-method':
-                            # Calculate threshold using Otsu's method for each scan individually
-                            threshold_value = threshold_otsu(scan_data)
-                        elif method == 'li-method':
-                            # Calculate threshold using Li's method for each scan individually
-                            threshold_value = self._find_li_threshold(scan_data)
-                        elif method == 'kapur-entropy':
-                            # Calculate threshold using Kapur's entropy method for each scan individually
-                            threshold_value = self._find_kapur_threshold(scan_data)
-                        elif method == 'same-threshold':
-                            threshold_value = reference_threshold    
-                        elif method == 'percentile-matching':
-                            # Find the percentile matching threshold
-                            threshold_value = self._find_percentile_matching_threshold(scan_data, reference_data, reference_threshold)
-                        else:
-                            raise ValueError(f"Invalid threshold method: {method}")
-                                        
-                        # Update metadata with the new threshold
-                        if method != "same-threshold":
-                            if threshold_value < np.min(scan_data):
-                                threshold_value = np.min(scan_data)
-                        scan_metadata['threshold'] = float(threshold_value)
-                        print(f"New threshold for {scan_name}: {threshold_value}")
-                        atomic_write_json(os.path.join(directory, "extracted", scan_name, f"{scan_name}.json"), scan_metadata, indent=4)
-                    
-                        print(f"Applied threshold of {threshold_value} to {scan_name}")
-                    
+                        self._threshold_one_scan(directory, scan_name, method, reference, reference_stats, batch_progress)
                 except Exception as e:
                     print(f"Error processing {scan_name}: {str(e)}")
+                finally:
+                    batch_progress.finished()
+
+            if workers <= 1:
+                for scan_name in scan_names:
+                    run_one(scan_name)
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                    list(executor.map(run_one, scan_names))
             
             return Response({"status": "success", "message": "Threshold application completed"})
             
@@ -1946,57 +2768,197 @@ class ApplyThresholdView(APIView):
             return Response({"status": "error", "message": f"Error analyzing reference scan: {str(e)}"}, 
                           status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
+    def _threshold_one_scan(self, directory, scan_name, method, reference, reference_stats, progress):
+        """New threshold of one target scan, written to its metadata (the per-scan body of ``post``).
 
-    def _find_li_threshold(self, data):
-        try:            
-            # The objective function of Li's method is not always convex.
-            # Using a 95th percentile initial guess ensures the algorithm 
-            # doesn't get stuck in a local minimum.
-            initial_guess = np.percentile(data, 95)
-            return int(threshold_li(data, initial_guess=initial_guess))
+        Runs inside the scan's subject transaction (see ``post``), possibly on a worker
+        thread next to other scans. ``reference_stats`` holds what the method needs
+        from the reference (threshold, calibration, percentile rank or histogram peak),
+        computed once in ``post``.
+        """
+        reference_threshold = reference_stats['threshold']
+        # Find the latest edit for this scan
+        latest_edit = 0
+        while glob.glob(os.path.join(directory, "extracted", scan_name, f"{scan_name}_edit_{latest_edit}_*.nii.gz")):
+            latest_edit += 1
+        latest_edit -= 1
+
+        # Send progress update
+        progress.started(scan_name, f'Applying threshold to {scan_name}...')
+
+        # Load the scan data
+        if latest_edit >= 0:
+            scan_path = glob.glob(os.path.join(directory, "extracted", scan_name, f"{scan_name}_edit_{latest_edit}_*.nii.gz"))[0]
+        else:
+            scan_path = os.path.join(directory, "extracted", scan_name, f"{scan_name}.nii.gz")
+
+        # Load the scan's metadata
+        with open(os.path.join(directory, "extracted", scan_name, f"{scan_name}.json"), 'r') as jf:
+            scan_metadata = json.load(jf)
+
+        scan_data = None
+        if method != 'same-threshold':
+            # Load the scan data
+            nifti_img = nib.load(scan_path)
+            scan_original_dtype = nifti_img.get_data_dtype()
+            scan_data = nifti_voxels(nifti_img, scan_original_dtype)
+            calibration_info = None
+            scan_offset = None
+            if method in ('reference-calibrated', 'otsus-method', 'li-method'):
+                # What this scan holds below the specimen (air + tissue, clipped
+                # air, clipped background / bone only, single background), read
+                # from its stored voxels; Li / Otsu depend on it (Calibrated only
+                # records it in its provenance). The other methods never read it.
+                scan_offset = self._scan_state(directory, scan_name, scan_metadata, scan_data)
+            if method == 'reference-calibrated':
+                # Edge position on unblurred voxels, like the reference.
+                threshold_value, calibration_info = calibrated_threshold(
+                    scan_data, reference_stats['calibration'], scan_offset)
+            # Same array as scipy's gaussian_filter, in threaded slabs (parallelVolumeOps).
+            scan_data = parallel_gaussian_filter(scan_data, 1.0)
+
+        # Apply preprocessing based on method
+        if method == 'reference-calibrated':
+            pass  # computed above from the reference's edge position
+        elif method == 'histogram-matching':
+            threshold_value = self._find_histogram_matching_threshold(
+                scan_data, reference_stats['data'], reference_threshold, reference_stats['histogram_peak'])
+        elif method == 'otsus-method':
+            # Calculate threshold using Otsu's method for each scan individually
+            threshold_value = self._find_otsu_threshold(scan_data, scan_offset)
+        elif method == 'li-method':
+            # Calculate threshold using Li's method for each scan individually
+            threshold_value = self._find_li_threshold(scan_data, scan_offset)
+        elif method == 'kapur-entropy':
+            # Calculate threshold using Kapur's entropy method for each scan individually
+            threshold_value = self._find_kapur_threshold(scan_data)
+        elif method == 'same-threshold':
+            threshold_value = reference_threshold
+        elif method == 'percentile-matching':
+            # Find the percentile matching threshold
+            threshold_value = self._find_percentile_matching_threshold(
+                scan_data, reference_stats['percentile_rank'], reference_threshold)
+        else:
+            raise ValueError(f"Invalid threshold method: {method}")
+
+        # Update metadata with the new threshold
+        if method != "same-threshold":
+            if threshold_value < np.min(scan_data):
+                threshold_value = np.min(scan_data)
+        scan_data = None
+        # Per-edit thresholds: only the newest edit takes the new value;
+        # older edits are pinned at the threshold they show now.
+        from .rigidAlignment import set_current_edit_threshold
+        set_current_edit_threshold(
+            scan_metadata,
+            os.path.join(directory, "extracted", scan_name),
+            scan_name,
+            float(threshold_value),
+        )
+        if method == 'reference-calibrated':
+            # Provenance: rule (edge_position / percentile), reference and scan edge positions, seed, phi slope.
+            calibration_info['reference'] = reference
+            scan_metadata['threshold_calibration'] = calibration_info
+        else:
+            scan_metadata.pop('threshold_calibration', None)  # set by another method now
+        print(f"New threshold for {scan_name}: {threshold_value}")
+        atomic_write_json(os.path.join(directory, "extracted", scan_name, f"{scan_name}.json"), scan_metadata, indent=4)
+
+        print(f"Applied threshold of {threshold_value} to {scan_name}")
+
+
+    def _scan_state(self, directory, scan_name, metadata, stored_data):
+        """Scan profile from the stored (unblurred) voxels (referenceCalibratedThreshold.ScanState).
+
+        The scenario is read from the voxels; metadata only supplies the
+        Background Offset shift that converts stored to original grey values.
+        """
+        from .rigidAlignment import list_subject_threshold_edit_stems
+        scan_dir = os.path.join(directory, "extracted", scan_name)
+        shift = offset_shift_from_metadata(metadata or {}, list_subject_threshold_edit_stems(scan_dir, scan_name))
+        return scan_profile(stored_data, shift)
+
+    def _find_otsu_threshold(self, data, offset):
+        """Otsu's method above the background peaks (same rule as ``_find_li_threshold``).
+
+        Otsu on the whole volume splits the two largest classes, air and soft
+        tissue, instead of tissue and specimen; falls back to all values when
+        the histogram has too few peaks.
+        """
+        threshold = otsu_above_background_peaks(data, offset)
+        return threshold if threshold is not None else otsu_on_all(data)
+
+    def _find_li_threshold(self, data, offset):
+        """Li's method with the same rule as the automatic threshold after extraction.
+
+        Li's method on the whole volume splits air from soft tissue whenever
+        both are large (Bmp6 P15 skulls: ~32,300 between air 31,780 and
+        tissue 32,870, instead of bone ~33,300), so it is run on the values
+        above the background histogram peaks (air and tissue being the two
+        highest; after a tissue offset both sit in the pile at 0, see
+        referenceCalibratedThreshold.OffsetState), falling back to all values.
+        The 95th-percentile initial guess keeps Li's non-convex objective out
+        of a local minimum.
+        """
+        try:
+            threshold = li_above_background_peaks(data, offset)
+            if threshold is None:
+                threshold = li_on_all(data)
+            return int(threshold)
         except Exception as e:
-            print(f"Li thresholding failed: {e}.")    
-            return "Li thresholding failed" + str(e)        
+            # Previously returned an error string, which then failed in float().
+            print(f"Li thresholding failed: {e}.")
+            raise
 
-    def _find_percentile_matching_threshold(self, scan_data, reference_data, reference_threshold):
-        # Find the percentile rank of the reference threshold in the reference data
-        # This gives us what percentile the threshold represents in the reference scan
-        percentile_rank = (np.sum(reference_data <= reference_threshold) / reference_data.size) * 100
+    def _find_percentile_matching_threshold(self, scan_data, percentile_rank, reference_threshold):
+        # percentile_rank: the percentile rank of the reference threshold in the (blurred)
+        # reference data, i.e. what percentile the threshold represents in the reference
+        # scan; computed once in post() (np.sum(reference_data <= threshold) / size * 100).
         
-        # Now find the threshold value that corresponds to the same percentile in the scan data
-        matching_threshold = np.percentile(scan_data, percentile_rank)
+        # Now find the threshold value that corresponds to the same percentile in the scan data.
+        # percentiles_like_numpy = np.percentile(scan_data, rank), from a threaded value
+        # histogram for 8/16-bit scans instead of a full partition (exact, see
+        # percentileNormalization; other dtypes call np.percentile).
+        matching_threshold = percentiles_like_numpy(scan_data, [percentile_rank])[0]
         print(f"Reference threshold {reference_threshold} is at {percentile_rank:.2f} percentile")
         print(f"Matching threshold: {matching_threshold}")
         return matching_threshold
     
     
 
-    def _find_histogram_matching_threshold(self, scan_data, reference_data, reference_threshold):
+    @staticmethod
+    def _histogram_matching_peak(data):
+        """Grey value of the highest histogram peak above Otsu's threshold (Histogram Matching).
+
+        64-bin histogram of a stride-2 sample; the bins below Otsu's threshold are set to
+        the volume's minimum so the peak is taken above it. Used for the reference (once
+        per run, in post) and for each target scan.
+        """
+        hist, bins = np.histogram(data[::2, ::2, ::2], bins=64)
+
+        # Ignore all idxs below otsu threshold
+        otsu_threshold = threshold_otsu(data)
+        hist[0:np.argmin(np.abs(bins - otsu_threshold))] = np.min(data)
+
+        # Find highest frequency peak in the histogram
+        peak_idx = np.argmax(hist)
+
+        # Calculate bin centers
+        bin_centers = (bins[:-1] + bins[1:]) / 2
+
+        # Calculate intensity value at the peak location
+        return bin_centers[peak_idx]
+
+    def _find_histogram_matching_threshold(self, scan_data, reference_data, reference_threshold, ref_peak_value=None):
         # Histogram matching only needs memory for the arrays themselves plus small histogram buffers
         required_memory = (scan_data.size + reference_data.size) * 8 / (1024**3)  # Memory in GB
         available_memory = psutil.virtual_memory().available / (1024**3)  # Available memory in GB
         print(f"Required memory: {required_memory:.2f} GB, Available: {available_memory:.2f} GB")
-        
-        scan_hist, scan_bins = np.histogram(scan_data[::2, ::2, ::2], bins=64)
-        ref_hist, ref_bins = np.histogram(reference_data[::2, ::2, ::2], bins=64)
 
-        # Ignore all idxs below otsu threshold
-        ref_otsu_threshold = threshold_otsu(reference_data)
-        ref_hist[0:np.argmin(np.abs(ref_bins - ref_otsu_threshold))] = np.min(reference_data)
-        scan_otsu_threshold = threshold_otsu(scan_data)
-        scan_hist[0:np.argmin(np.abs(scan_bins - scan_otsu_threshold))] = np.min(scan_data)
-
-        # Find highest frequency peak in each histogram
-        scan_peak_idx = np.argmax(scan_hist)
-        ref_peak_idx = np.argmax(ref_hist)
-
-        # Calculate bin centers
-        scan_bin_centers = (scan_bins[:-1] + scan_bins[1:]) / 2
-        ref_bin_centers = (ref_bins[:-1] + ref_bins[1:]) / 2
-        
-        # Calculate intensity values at peak locations
-        scan_peak_value = scan_bin_centers[scan_peak_idx]
-        ref_peak_value = ref_bin_centers[ref_peak_idx]            
+        # The reference's peak is the same for every scan; post() computes it once.
+        if ref_peak_value is None:
+            ref_peak_value = self._histogram_matching_peak(reference_data)
+        scan_peak_value = self._histogram_matching_peak(scan_data)
         
         # Calculate shift between peaks
         intensity_shift = ref_peak_value - scan_peak_value
@@ -2050,11 +3012,9 @@ class ApplyThresholdView(APIView):
             print(f"Adjusted threshold: {threshold_value} (original: {reference_threshold})")
         """
         
-        # Clean up large arrays
-        del scan_hist, ref_hist
-        
-        # Force garbage collection
-        cleanup_memory()
+        # Free memory (gc + malloc_trim; cleanup_memory() also slept 3 s and ran
+        # os.sync() per scan, which only delayed the run: nothing is written here).
+        _release_scan_memory()
 
         return int(threshold_value)
 
@@ -2194,10 +3154,11 @@ class RemoveBackgroundView(APIView):
                 source_landmark_base = os.path.basename(nifti_path).replace('.nii.gz', '')
             else:
                 source_landmark_base = sibling_name
-            source_landmarks_path = os.path.join(directory, "extracted", sibling_name, f"{source_landmark_base}_landmarks.json")
-            if os.path.isfile(source_landmarks_path):
-                dest_landmarks_path = os.path.join(directory, "extracted", sibling_name, f"{sibling_name}_edit_{new_edit_number}_backremoved_landmarks.json")
-                atomic_copy(source_landmarks_path, dest_landmarks_path)
+            # Landmark schemes: copy every scheme's landmarks (landmarks only, as before),
+            # else a custom scheme would lose its points on this edit.
+            landmark_dir = os.path.join(directory, "extracted", sibling_name)
+            copy_landmark_files_all_schemes(directory, landmark_dir, source_landmark_base, landmark_dir, f"{sibling_name}_edit_{new_edit_number}_backremoved",
+                                            include_distances=False, log=False)
         except Exception as le:
             print(f"      Error copying landmarks for {sibling_name}: {le}")
 
@@ -2432,20 +3393,11 @@ class RemoveBackgroundView(APIView):
                         else:
                             source_landmark_base = scan_name
                     
-                        source_landmarks_path = os.path.join(directory, "extracted", scan_name, f"{source_landmark_base}_landmarks.json")
-                        source_distances_path = os.path.join(directory, "extracted", scan_name, f"{source_landmark_base}_landmark_distances.json")
-                    
                         dest_landmark_base = f"{scan_name}_edit_{new_edit}_backremoved"
-                        dest_landmarks_path = os.path.join(directory, "extracted", scan_name, f"{dest_landmark_base}_landmarks.json")
-                        dest_distances_path = os.path.join(directory, "extracted", scan_name, f"{dest_landmark_base}_landmark_distances.json")
-                    
-                        if os.path.isfile(source_landmarks_path):
-                            atomic_copy(source_landmarks_path, dest_landmarks_path)
-                            print(f"  Copied landmarks to: {dest_landmarks_path}")
-                    
-                        if os.path.isfile(source_distances_path):
-                            atomic_copy(source_distances_path, dest_distances_path)
-                            print(f"  Copied landmark distances to: {dest_distances_path}")
+                        # Landmark schemes: copy every scheme's landmarks + distances (main keeps the
+                        # legacy names), else a custom scheme would lose its points on this edit.
+                        landmark_dir = os.path.join(directory, "extracted", scan_name)
+                        copy_landmark_files_all_schemes(directory, landmark_dir, source_landmark_base, landmark_dir, dest_landmark_base)
                     except Exception as le:
                         print(f"  Error handling paired landmark files (backremoved): {le}")
                 
@@ -2457,11 +3409,30 @@ class RemoveBackgroundView(APIView):
                                 print(f"  Could not get same-shape siblings for {scan_name}: {err}")
                             elif siblings:
                                 print(f"  Propagating background removal from {scan_name} to {len(siblings)} same-shape linked children")
+                                # Linked sync + provenance (linkedScans.py): each sibling's newest
+                                # edit must match the edit this removal read; the copies share
+                                # the main edit's op so a delete can take them together.
+                                backremove_op, backremove_source = linked_op_for_edit(
+                                    directory, scan_name, f"{scan_name}_edit_{new_edit}_backremoved", 'backremoved'
+                                )
                                 for sibling_name in siblings:
                                     try:
+                                        sync_reason = check_linked_edit_in_sync(
+                                            directory, scan_name, backremove_source, sibling_name, None
+                                        )
+                                        if sync_reason:
+                                            linked_propagation_results.append({
+                                                'scan_name': sibling_name, 'status': 'skipped', 'reason': sync_reason,
+                                            })
+                                            print(f"    Skipped {sibling_name}: {sync_reason}")
+                                            continue
+                                        sib_top_before = latest_edit_stem_any(directory, sibling_name)
                                         sib_result = self._apply_backremove_mask_to_sibling(
                                             directory, sibling_name, removal_mask_path, nifti_img.affine, threshold, min_value
                                         )
+                                        sib_top_after = latest_edit_stem_any(directory, sibling_name)
+                                        if backremove_op and sib_top_after != sib_top_before:
+                                            record_linked_edit_op(directory, sibling_name, sib_top_after, backremove_op)
                                         if isinstance(sib_result, dict):
                                             linked_propagation_results.append(sib_result)
                                         else:
@@ -2809,27 +3780,27 @@ class MatchHistogramView(APIView):
                 print(f"Error processing {scan_name}: {str(e)}")
     
     def match_histogram_percentile_normalize(self, directory, reference, scan_names, reference_data, reference_threshold, reference_metadata, total_scans, channel_layer, percentile_low=2, percentile_high=99.5):
-        """Clip to [percentile_low, percentile_high] (foreground) and linearly map to the full data type range."""
-        for idx, scan_name in enumerate(scan_names):
+        """Clip to [percentile_low, percentile_high] (foreground) and linearly map to the full data type range.
+
+        Scans are independent, so several are normalized at once when the machine has the
+        cores and free RAM for them (_plan_percentile_workers); every scan's result is the
+        same as in a serial run. AURORA_PERCENTILE_WORKERS=1 restores one at a time.
+        """
+        workers, resource_tier = _plan_percentile_workers(directory, scan_names)
+        print(f"Percentile normalization: {resource_tier['reason']} [{resource_tier['level']}]")
+        batch_progress = _BackgroundBatchProgress(total_scans, resource_tier)
+
+        def _normalize_one(scan_name):
+            idx = scan_names.index(scan_name)
             try:
                 # CRASH-SAFE PROTOCOL (see pipeline/crashSafety.py): everything written for this
                 # subject is one transaction. A crash or an exception rolls back only this subject;
                 # the subjects already finished stay done. New derivative files go inside this
                 # block, written with the atomic_* helpers.
                 with subject_transaction(directory, scan_name, 'match_histogram'):
-                    if channel_layer is not None:
-                        progress = idx / total_scans
-                        async_to_sync(channel_layer.group_send)(
-                            'progress_group',
-                            {
-                                'type': 'send_progress',
-                                'progress': progress,
-                                'scan_name': scan_name,
-                                'custom_message': f'Percentile normalizing {scan_name} ({percentile_low}–{percentile_high}%)...',
-                                'total': total_scans,
-                                'current': idx + 1,
-                            }
-                        )
+                    batch_progress.started(
+                        scan_name,
+                        f'Percentile normalizing {scan_name} ({percentile_low}–{percentile_high}%)...')
 
                     # Find the latest edit file or use raw file
                     latest_edit = 0
@@ -2856,17 +3827,16 @@ class MatchHistogramView(APIView):
 
                     # FIXED: Calculate percentiles on ENTIRE image data, not just foreground
                     # This matches what the frontend shows
-                    all_voxels = scan_data.reshape(-1)
-                    p_low = np.percentile(all_voxels, percentile_low)
-                    p_high = np.percentile(all_voxels, percentile_high)
+                    # Same np.float64 values as np.percentile(scan_data.reshape(-1), q) for each q
+                    # (from a value histogram for 8/16-bit scans, see percentileNormalization).
+                    p_low, p_high = percentiles_like_numpy(scan_data, [percentile_low, percentile_high])
 
                     print(f"  Percentiles for {scan_name}: {percentile_low}% = {p_low:.1f}, {percentile_high}% = {p_high:.1f}")
 
                     if not np.isfinite(p_low) or not np.isfinite(p_high) or p_high <= p_low:
                         print(f"Invalid percentiles in {scan_name} (p{percentile_low}={p_low}, p{percentile_high}={p_high}); skipping")
-                        continue
+                        return
 
-                    clipped = np.clip(scan_data.astype(np.float32), p_low, p_high)
                     # Determine output range based on dtype
                     if np.issubdtype(scan_original_dtype, np.integer):
                         out_min = 0
@@ -2875,15 +3845,12 @@ class MatchHistogramView(APIView):
                         out_min = 0.0
                         out_max = 1.0
 
-                    scaled = (clipped - p_low) / (p_high - p_low)
-                    normalized_data = (scaled * (out_max - out_min) + out_min)
-
-                    # Safety clip and cast back
-                    if np.issubdtype(scan_original_dtype, np.integer):
-                        normalized_data = np.clip(normalized_data, out_min, out_max)
-                    else:
-                        normalized_data = np.clip(normalized_data, out_min, out_max)
-                    normalized_data = normalized_data.astype(scan_original_dtype)
+                    # Was: clip(float32 copy, p_low, p_high) -> (x - p_low) / (p_high - p_low)
+                    # -> * (out_max - out_min) + out_min -> clip(out_min, out_max) -> astype.
+                    # percentile_normalize_voxels evaluates that same expression on slabs in
+                    # threads (identical voxels, no full-size float64 temporaries).
+                    normalized_data = percentile_normalize_voxels(
+                        scan_data, p_low, p_high, scan_original_dtype)
 
                     # Calculate the new threshold using the linear mapping
                     # Map the original threshold through the same transformation
@@ -2915,10 +3882,21 @@ class MatchHistogramView(APIView):
                     )
 
                     del scan_data, scan_img, normalized_data
-                    cleanup_memory()
+                    # gc + malloc_trim; cleanup_memory() also slept 3 s and ran os.sync() per scan,
+                    # which the fsyncing atomic_* writers make unnecessary.
+                    _release_scan_memory()
 
             except Exception as e:
                 print(f"Error processing {scan_name}: {str(e)}")
+            finally:
+                batch_progress.finished()
+
+        if workers <= 1:
+            for scan_name in scan_names:
+                _normalize_one(scan_name)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                list(executor.map(_normalize_one, scan_names))
     
     # CRASH-SAFE PROTOCOL (see pipeline/crashSafety.py): every file this writes goes through
     # an atomic_* helper, so a crash never leaves a half-written file. Subject data written
@@ -2943,7 +3921,8 @@ class MatchHistogramView(APIView):
         # Save the processed data
         output_path = os.path.join(directory, "extracted", scan_name, f"{scan_name}_edit_{edit_number}_{method_suffix}.nii.gz")
         scan_img = nib.Nifti1Image(processed_data, affine)
-        atomic_nib_save(scan_img, output_path)
+        # Same header and voxel bytes as nib.save; gzip compressed on several cores.
+        atomic_nib_save_parallel(scan_img, output_path)
         print(f"  Saved processed data to: {output_path}")
         
         # Update metadata
@@ -2955,7 +3934,15 @@ class MatchHistogramView(APIView):
         )
         previous_stem = normalize_threshold_edit_stem(source_base_for_mask, scan_name)
         previous_threshold = scan_metadata.get('threshold')
-        snapshot_previous_edit_threshold(scan_metadata, previous_stem, previous_threshold)
+        # scan_dir given: pin every older edit so the reference threshold below
+        # reaches only the new histogram-matched edit (per-edit thresholds).
+        snapshot_previous_edit_threshold(
+            scan_metadata,
+            previous_stem,
+            previous_threshold,
+            scan_dir=os.path.join(directory, "extracted", scan_name),
+            scan_name=scan_name,
+        )
         scan_metadata['histogram_matched_to'] = reference_file
         scan_metadata['histogram_matched_old_threshold'] = scan_metadata['threshold']
         scan_metadata['threshold'] = float(reference_metadata['threshold'])
@@ -3024,20 +4011,11 @@ class MatchHistogramView(APIView):
         
         # Copy paired landmark files (non-geometry change) if they exist
         try:
-            source_landmarks_path = os.path.join(directory, "extracted", scan_name, f"{source_base_for_mask}_landmarks.json")
-            source_distances_path = os.path.join(directory, "extracted", scan_name, f"{source_base_for_mask}_landmark_distances.json")
-            
             dest_landmark_base = f"{scan_name}_edit_{edit_number}_{method_suffix}"
-            dest_landmarks_path = os.path.join(directory, "extracted", scan_name, f"{dest_landmark_base}_landmarks.json")
-            dest_distances_path = os.path.join(directory, "extracted", scan_name, f"{dest_landmark_base}_landmark_distances.json")
-            
-            if os.path.isfile(source_landmarks_path):
-                atomic_copy(source_landmarks_path, dest_landmarks_path)
-                print(f"  Copied landmarks to: {dest_landmarks_path}")
-            
-            if os.path.isfile(source_distances_path):
-                atomic_copy(source_distances_path, dest_distances_path)
-                print(f"  Copied landmark distances to: {dest_distances_path}")
+            # Landmark schemes: copy every scheme's landmarks + distances (main keeps the
+            # legacy names), else a custom scheme would lose its points on this edit.
+            landmark_dir = os.path.join(directory, "extracted", scan_name)
+            copy_landmark_files_all_schemes(directory, landmark_dir, source_base_for_mask, landmark_dir, dest_landmark_base)
         except Exception as le:
             print(f"  Error handling paired landmark files (histmatched): {le}")
 
@@ -3399,10 +4377,11 @@ class BatchCleanupMeshView(APIView):
                 source_landmark_base = os.path.basename(nifti_path).replace('.nii.gz', '')
             else:
                 source_landmark_base = sibling_name
-            source_landmarks_path = os.path.join(directory, "extracted", sibling_name, f"{source_landmark_base}_landmarks.json")
-            if os.path.isfile(source_landmarks_path):
-                dest_landmarks_path = os.path.join(directory, "extracted", sibling_name, f"{sibling_name}_edit_{new_edit_number}_cleaned_landmarks.json")
-                atomic_copy(source_landmarks_path, dest_landmarks_path)
+            # Landmark schemes: copy every scheme's landmarks (landmarks only, as before),
+            # else a custom scheme would lose its points on this edit.
+            landmark_dir = os.path.join(directory, "extracted", sibling_name)
+            copy_landmark_files_all_schemes(directory, landmark_dir, source_landmark_base, landmark_dir, f"{sibling_name}_edit_{new_edit_number}_cleaned",
+                                            include_distances=False, log=False)
         except Exception as le:
             print(f"  Error copying landmarks for {sibling_name}: {le}")
         
@@ -3425,6 +4404,16 @@ class BatchCleanupMeshView(APIView):
         )
         # Linking is the opt-in: children skipped by the batch inherit the main's result.
         propagate_linked = bool(request.data.get('propagate_linked', True))
+        # Beta (cleanMeshNecks.py): bridge cross-section in mm^2, turned into voxel faces per
+        # scan from its voxel size (faces = area / voxel_size^2). 0 = off.
+        try:
+            neck_area_mm2 = max(0.0, float(request.data.get('neck_area_mm2', 0) or 0))
+        except (TypeError, ValueError):
+            neck_area_mm2 = 0.0
+        try:
+            neck_min_piece_percent = min(100.0, max(0.0, float(request.data.get('neck_min_piece_percent', 0) or 0)))
+        except (TypeError, ValueError):
+            neck_min_piece_percent = 0.0
 
         # Make a list of faulty files
         faulty_files = []
@@ -3593,6 +4582,28 @@ class BatchCleanupMeshView(APIView):
                     original_dtype = nifti_img.get_data_dtype()
                     nifti_data = nifti_voxels(nifti_img, original_dtype)
                 
+                    # Neck area in voxel faces for this scan's voxel size (beta, 0 = off).
+                    scan_neck_area = 0.0
+                    if neck_area_mm2 > 0:
+                        try:
+                            scan_voxel_size = float(json_metadata.get('voxel_size') or 0)
+                            if scan_voxel_size > 0:
+                                scan_neck_area = min(
+                                    neck_area_mm2 / (scan_voxel_size * scan_voxel_size), float(MAX_NECK_AREA)
+                                )
+                        except (TypeError, ValueError):
+                            scan_neck_area = 0.0
+                    scan_neck_settings = build_mesh_cleanup_settings(
+                        geometry='voxel',
+                        neck_area_voxels=scan_neck_area,
+                        neck_min_piece_percent=neck_min_piece_percent,
+                        voxel_size=json_metadata.get('voxel_size'),
+                    )
+                    scan_neck_settings = {
+                        k: v for k, v in scan_neck_settings.items()
+                        if k in ('neck_area_voxels', 'neck_area_mm2', 'neck_min_piece_percent')
+                    }
+
                     # Clean the mesh and check if cleanup was actually performed
                     cleaned_data, cleanup_performed, removal_mask, cleanup_outcome = cleanup_mesh_view.clean_mesh(
                         nifti_data,
@@ -3601,6 +4612,8 @@ class BatchCleanupMeshView(APIView):
                         gaussian_blur,
                         use_island_volume_threshold=use_island_volume_threshold,
                         min_island_volume_percent=min_island_volume_percent,
+                        neck_area=scan_neck_area,
+                        neck_min_piece_percent=neck_min_piece_percent,
                     )
 
                     source_edit_name = edit_file if edit_file else f"{scan_name}.nii.gz"
@@ -3618,6 +4631,7 @@ class BatchCleanupMeshView(APIView):
                                 source_edit=source_edit_name,
                                 components_found=(cleanup_outcome or {}).get('components_found'),
                             )
+                            noop_settings.update(scan_neck_settings)
                             write_subject_json_settings(
                                 json_path, 'mesh_cleanup_settings', noop_settings, metadata=json_metadata
                             )
@@ -3676,6 +4690,7 @@ class BatchCleanupMeshView(APIView):
                     try:
                         performed_settings = {
                             **voxel_cleanup_settings,
+                            **scan_neck_settings,
                             'cleanup_performed': True,
                             'reason': (cleanup_outcome or {}).get('reason') or 'components_removed',
                             'source_edit': os.path.basename(str(source_edit_name)),
@@ -3752,20 +4767,11 @@ class BatchCleanupMeshView(APIView):
                         else:
                             source_landmark_base = scan_name
                     
-                        source_landmarks_path = os.path.join(directory, "extracted", scan_name, f"{source_landmark_base}_landmarks.json")
-                        source_distances_path = os.path.join(directory, "extracted", scan_name, f"{source_landmark_base}_landmark_distances.json")
-                    
                         dest_landmark_base = f"{scan_name}_edit_{edit_number}_cleaned"
-                        dest_landmarks_path = os.path.join(directory, "extracted", scan_name, f"{dest_landmark_base}_landmarks.json")
-                        dest_distances_path = os.path.join(directory, "extracted", scan_name, f"{dest_landmark_base}_landmark_distances.json")
-                    
-                        if os.path.isfile(source_landmarks_path):
-                            atomic_copy(source_landmarks_path, dest_landmarks_path)
-                            print(f"Copied landmarks to: {dest_landmarks_path}")
-                    
-                        if os.path.isfile(source_distances_path):
-                            atomic_copy(source_distances_path, dest_distances_path)
-                            print(f"Copied landmark distances to: {dest_distances_path}")
+                        # Landmark schemes: copy every scheme's landmarks + distances (main keeps the
+                        # legacy names), else a custom scheme would lose its points on this edit.
+                        landmark_dir = os.path.join(directory, "extracted", scan_name)
+                        copy_landmark_files_all_schemes(directory, landmark_dir, source_landmark_base, landmark_dir, dest_landmark_base)
                     except Exception as le:
                         print(f"Error handling paired landmark files (batch cleaned): {le}")
                 
@@ -3778,16 +4784,31 @@ class BatchCleanupMeshView(APIView):
                                 print(f"Could not get same-shape siblings for {scan_name}: {err}")
                             elif siblings:
                                 print(f"Propagating cleanup removal mask from {scan_name} to {len(siblings)} same-shape linked children")
+                                # Linked sync + provenance (linkedScans.py), as for remove background.
+                                cleanup_op, cleanup_source = linked_op_for_edit(
+                                    directory, scan_name, f"{scan_name}_edit_{edit_number}_cleaned", 'cleaned'
+                                )
                                 for sibling_name in siblings:
                                     try:
+                                        sync_reason = check_linked_edit_in_sync(
+                                            directory, scan_name, cleanup_source, sibling_name, None
+                                        )
+                                        if sync_reason:
+                                            linked_propagation.append({'scan_name': sibling_name, 'status': 'skipped', 'reason': sync_reason})
+                                            print(f"  Skipped cleanup for {sibling_name}: {sync_reason}")
+                                            continue
+                                        sib_top_before = latest_edit_stem_any(directory, sibling_name)
                                         sibling_result = self._apply_removal_mask_to_sibling(
                                             directory,
                                             sibling_name,
                                             removal_mask_path,
                                             nifti_img.affine,
                                             threshold,
-                                            cleanup_settings=voxel_cleanup_settings,
+                                            cleanup_settings={**voxel_cleanup_settings, **scan_neck_settings},
                                         )
+                                        sib_top_after = latest_edit_stem_any(directory, sibling_name)
+                                        if cleanup_op and sib_top_after != sib_top_before:
+                                            record_linked_edit_op(directory, sibling_name, sib_top_after, cleanup_op)
                                         linked_propagation.append(sibling_result)
                                         print(f"  Propagated cleanup to {sibling_name}: {sibling_result['status']}")
                                     except Exception as sib_err:
@@ -4081,20 +5102,11 @@ class N4BiasCorrectionView(APIView):
                         else:
                             source_landmark_base = scan_name
                     
-                        source_landmarks_path = os.path.join(directory, "extracted", scan_name, f"{source_landmark_base}_landmarks.json")
-                        source_distances_path = os.path.join(directory, "extracted", scan_name, f"{source_landmark_base}_landmark_distances.json")
-                    
                         dest_landmark_base = f"{scan_name}_edit_{edit_number}_n4corrected"
-                        dest_landmarks_path = os.path.join(directory, "extracted", scan_name, f"{dest_landmark_base}_landmarks.json")
-                        dest_distances_path = os.path.join(directory, "extracted", scan_name, f"{dest_landmark_base}_landmark_distances.json")
-                    
-                        if os.path.isfile(source_landmarks_path):
-                            atomic_copy(source_landmarks_path, dest_landmarks_path)
-                            print(f"Copied landmarks to: {dest_landmarks_path}")
-                    
-                        if os.path.isfile(source_distances_path):
-                            atomic_copy(source_distances_path, dest_distances_path)
-                            print(f"Copied landmark distances to: {dest_distances_path}")
+                        # Landmark schemes: copy every scheme's landmarks + distances (main keeps the
+                        # legacy names), else a custom scheme would lose its points on this edit.
+                        landmark_dir = os.path.join(directory, "extracted", scan_name)
+                        copy_landmark_files_all_schemes(directory, landmark_dir, source_landmark_base, landmark_dir, dest_landmark_base)
                     except Exception as le:
                         print(f"Error handling paired landmark files (N4): {le}")
 
@@ -4229,7 +5241,14 @@ class SaveBackgroundValuesView(APIView):
                         if latest_edit >= 0
                         else scan_name
                     )
-                    snapshot_previous_edit_threshold(scan_metadata, previous_stem)
+                    # scan_dir given: pin every older edit so the shifted threshold
+                    # below reaches only the new backfixed edit (per-edit thresholds).
+                    snapshot_previous_edit_threshold(
+                        scan_metadata,
+                        previous_stem,
+                        scan_dir=os.path.join(directory, "extracted", scan_name),
+                        scan_name=scan_name,
+                    )
                     applied_shift = int(background_value)
                     scan_metadata['threshold'] = scan_metadata['threshold'] - applied_shift
                     scan_metadata['backfixed_shift'] = applied_shift
@@ -4307,20 +5326,11 @@ class SaveBackgroundValuesView(APIView):
                         else:
                             source_landmark_base = scan_name
                     
-                        source_landmarks_path = os.path.join(directory, "extracted", scan_name, f"{source_landmark_base}_landmarks.json")
-                        source_distances_path = os.path.join(directory, "extracted", scan_name, f"{source_landmark_base}_landmark_distances.json")
-                    
                         dest_landmark_base = f"{scan_name}_edit_{new_edit_number}_backfixed"
-                        dest_landmarks_path = os.path.join(directory, "extracted", scan_name, f"{dest_landmark_base}_landmarks.json")
-                        dest_distances_path = os.path.join(directory, "extracted", scan_name, f"{dest_landmark_base}_landmark_distances.json")
-                    
-                        if os.path.isfile(source_landmarks_path):
-                            atomic_copy(source_landmarks_path, dest_landmarks_path)
-                            print(f"Copied landmarks to: {dest_landmarks_path}")
-                    
-                        if os.path.isfile(source_distances_path):
-                            atomic_copy(source_distances_path, dest_distances_path)
-                            print(f"Copied landmark distances to: {dest_distances_path}")
+                        # Landmark schemes: copy every scheme's landmarks + distances (main keeps the
+                        # legacy names), else a custom scheme would lose its points on this edit.
+                        landmark_dir = os.path.join(directory, "extracted", scan_name)
+                        copy_landmark_files_all_schemes(directory, landmark_dir, source_landmark_base, landmark_dir, dest_landmark_base)
                     except Exception as le:
                         print(f"Error handling paired landmark files (backfixed values): {le}")
                 
@@ -4384,7 +5394,15 @@ class SaveThresholdValuesView(APIView):
                 
                     # Update threshold value if provided
                     if 'threshold' in scan_values:
-                        metadata['threshold'] = float(scan_values['threshold'])
+                        # Per-edit thresholds: only the newest edit takes the new value;
+                        # older edits are pinned at the threshold they show now.
+                        from .rigidAlignment import set_current_edit_threshold
+                        set_current_edit_threshold(
+                            metadata,
+                            os.path.join(directory, "extracted", scan_name),
+                            scan_name,
+                            float(scan_values['threshold']),
+                        )
                         print(f"Updated threshold value for {scan_name}: {scan_values['threshold']}")
                 
                     # Save updated metadata

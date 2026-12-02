@@ -97,6 +97,11 @@ def _compute_ncc_for_subject(json_path, json_data):
     moving_path = _latest_voxel_elastic_edit(subject_dir, subject_name)
     if moving_path is None or not os.path.isfile(moving_path):
         return None
+    # Threshold of this edit (per-edit thresholds; editThresholds.resolve_edit_threshold).
+    from .editThresholds import resolve_edit_threshold
+    moving_threshold = resolve_edit_threshold(
+        json_data, subject_dir, subject_name, os.path.basename(moving_path), default=moving_threshold
+    )
 
     if elastic_to == "atlas":
         ref_dir = resolve_atlas_dir(project_dir)

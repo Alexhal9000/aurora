@@ -116,6 +116,28 @@ class BackgroundOffsetEstimationTests(unittest.TestCase):
             info['split_distance_sampled_voxels'],
         )
 
+    def test_tissue_found_when_bone_threshold_is_close_to_tissue(self):
+        # Weakly mineralised bone (P15 mouse skulls, Bmp6 cohort): the bone
+        # threshold sits only ~2 noise standard deviations above the soft
+        # tissue, so on raw voxels tissue crosses it in scattered specks.
+        # With the specimen mask taken on raw voxels the specks hid all
+        # tissue behind the edge guard and the estimate landed on the air
+        # shoulder (~31,880 instead of ~32,850). The mask on blurred voxels
+        # has no specks.
+        rng = np.random.default_rng(5)
+        shape = (96, 96, 96)
+        zz, yy, xx = np.indices(shape, dtype=np.float32)
+        r = np.sqrt((zz - 48) ** 2 + (yy - 48) ** 2 + (xx - 48) ** 2)
+        volume = np.full(shape, 1000.0, dtype=np.float32)
+        volume[r <= 36] = 2000.0
+        volume[r <= 12] = 5000.0
+        volume += rng.normal(0.0, 160.0, size=shape).astype(np.float32)
+        volume = np.clip(volume, 0, 65535).astype(np.uint16)
+        tissue, info = estimate_background_peak(volume, 2300, region=REGION_SURROUNDING_TISSUE)
+        self.assertLess(abs(tissue - 2000), 60, info)
+        air, _ = estimate_background_peak(volume, 2300, region=REGION_OUTSIDE)
+        self.assertLess(abs(air - 1000), 40)
+
     def test_air_spread_on_clipped_range(self):
         # 8-bit air clipped at 0: the side of the air peak facing 0 is cut
         # off and looks narrow, so the narrower-side rule underestimates the

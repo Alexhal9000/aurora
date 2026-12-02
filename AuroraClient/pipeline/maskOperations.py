@@ -43,12 +43,18 @@ from .crashSafety import (
     atomic_copy,
     load_nifti_readonly,
 )
+from .landmarkSchemes import (  # Landmark schemes: every edit carries every scheme forward
+    all_scheme_ids,
+    copy_landmark_files_all_schemes,
+    distances_filename,
+    landmarks_filename,
+)
 matplotlib.use('Agg') # Use non-interactive backend suitable for web servers
 import matplotlib.pyplot as plt
 
 from .registrationTools import RegistrationTools
 from .batch_flag_filter import load_flagged_subject_names, apply_flag_filter, normalize_flag_filter_value
-from .linkedScans import filter_out_linked_children, get_same_shape_siblings, latest_edit_stem
+from .linkedScans import filter_out_linked_children, get_same_shape_siblings, latest_edit_stem, linked_replay_view
 from .coordinateFrames import (
     is_preserved_mesh_metadata,
     list_extracted_scan_names,
@@ -1376,6 +1382,7 @@ class ApplyMaskToImageView(APIView):
     # with an atomic_* helper; if it lands in another subject, add that subject to
     # the list the decorator resolves.
     @crash_safe_view('apply_mask_to_image', lambda request: request_subjects(request, 'filename'))
+    @linked_replay_view  # linked sync check + provenance (linkedScans.py)
     def post(self, request):
         directory = request.data.get('directory')
         filename = request.data.get('filename')
@@ -2296,6 +2303,7 @@ class MaskOutLabelsView(APIView):
     # with an atomic_* helper; if it lands in another subject, add that subject to
     # the list the decorator resolves.
     @crash_safe_view('mask_out_labels', lambda request: request_subjects(request, 'filename'))
+    @linked_replay_view  # linked sync check + provenance (linkedScans.py)
     def post(self, request):
         directory = request.data.get('directory')
         filename = request.data.get('filename')
@@ -2674,33 +2682,38 @@ class MaskOutLabelsView(APIView):
             try:
                 # Prefer landmarks on the image source used for masking (pre-masked edit
                 # when overwriting); fall back to the viewed edit stem.
-                source_landmark_base = os.path.basename(full_image_path).replace('.nii.gz', '')
-                source_landmarks_path = os.path.join(base_path, f"{source_landmark_base}_landmarks.json")
-                if not os.path.isfile(source_landmarks_path):
-                    source_landmark_base = full_edit
-                    source_landmarks_path = os.path.join(
-                        base_path, f"{source_landmark_base}_landmarks.json"
-                    )
+                # Landmark schemes: carry every scheme forward (main keeps the legacy names),
+                # else a custom scheme would lose its points on the masked edit. The source
+                # stem is chosen per scheme, since one scheme may only exist on the fallback.
+                masked_source_stem = os.path.basename(full_image_path).replace('.nii.gz', '')
+                for scheme_id in all_scheme_ids(directory):
+                    source_landmark_base = masked_source_stem
+                    source_landmarks_path = os.path.join(base_path, landmarks_filename(source_landmark_base, scheme_id))
+                    if not os.path.isfile(source_landmarks_path):
+                        source_landmark_base = full_edit
+                        source_landmarks_path = os.path.join(
+                            base_path, landmarks_filename(source_landmark_base, scheme_id)
+                        )
 
-                if os.path.isfile(source_landmarks_path):
-                    dest_landmarks_path = os.path.join(base_path, f"{full_output_name}_landmarks.json")
-                    atomic_copy(source_landmarks_path, dest_landmarks_path)
-                    print(f"Copied landmarks to: {dest_landmarks_path}")
-                    landmarks_copied = True
-                else:
-                    print(f"No landmarks found: {source_landmarks_path}")
-                
-                source_landmark_distances_path = os.path.join(
-                    base_path, f"{source_landmark_base}_landmark_distances.json"
-                )
-                if os.path.isfile(source_landmark_distances_path):
-                    dest_landmark_distances_path = os.path.join(
-                        base_path, f"{full_output_name}_landmark_distances.json"
+                    if os.path.isfile(source_landmarks_path):
+                        dest_landmarks_path = os.path.join(base_path, landmarks_filename(full_output_name, scheme_id))
+                        atomic_copy(source_landmarks_path, dest_landmarks_path)
+                        print(f"Copied landmarks to: {dest_landmarks_path}")
+                        landmarks_copied = True
+                    else:
+                        print(f"No landmarks found: {source_landmarks_path}")
+
+                    source_landmark_distances_path = os.path.join(
+                        base_path, distances_filename(source_landmark_base, scheme_id)
                     )
-                    atomic_copy(source_landmark_distances_path, dest_landmark_distances_path)
-                    print(f"Copied landmark distances to: {dest_landmark_distances_path}")
-                else:
-                    print(f"No landmark distances found: {source_landmark_distances_path}")
+                    if os.path.isfile(source_landmark_distances_path):
+                        dest_landmark_distances_path = os.path.join(
+                            base_path, distances_filename(full_output_name, scheme_id)
+                        )
+                        atomic_copy(source_landmark_distances_path, dest_landmark_distances_path)
+                        print(f"Copied landmark distances to: {dest_landmark_distances_path}")
+                    else:
+                        print(f"No landmark distances found: {source_landmark_distances_path}")
                     
             except Exception as lme:
                 print(f"Warning: Could not copy landmarks: {str(lme)}")
@@ -3271,16 +3284,11 @@ class BatchMaskOutScansView(APIView):
                         # Copy landmarks if they exist
                         try:
                             source_landmark_base = edit_name
-                            source_landmarks_path = os.path.join(subject_path, f"{source_landmark_base}_landmarks.json")
-                            if os.path.isfile(source_landmarks_path):
-                                dest_landmarks_path = os.path.join(subject_path, f"{full_output_name}_landmarks.json")
-                                atomic_copy(source_landmarks_path, dest_landmarks_path)
+                            # Landmark schemes: copy every scheme's landmarks + distances (main keeps
+                            # the legacy names), else a custom scheme loses its points on this edit.
+                            if copy_landmark_files_all_schemes(directory, subject_path, source_landmark_base,
+                                                               subject_path, full_output_name, log=False):
                                 print(f"Copied landmarks for {subject_name}")
-                        
-                            source_landmark_distances_path = os.path.join(subject_path, f"{source_landmark_base}_landmark_distances.json")
-                            if os.path.isfile(source_landmark_distances_path):
-                                dest_landmark_distances_path = os.path.join(subject_path, f"{full_output_name}_landmark_distances.json")
-                                atomic_copy(source_landmark_distances_path, dest_landmark_distances_path)
                         except Exception as e:
                             print(f"Warning: Could not copy landmarks for {subject_name}: {str(e)}")
                     

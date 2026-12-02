@@ -63,6 +63,8 @@ import time
 import traceback
 from pathlib import Path
 
+import numpy as np
+
 _AURORA_CLIENT_DIR = Path(__file__).resolve().parent.parent
 _TMP_PREFIX = "aurora-ants-"
 # This engine's run folders: aurora-ants-<pid>-<random>. Older engines used no pid.
@@ -378,6 +380,113 @@ def machine_summary() -> dict:
         pass
     _MACHINE = info
     return dict(info)
+
+
+# ---------------------------------------------------------------------------
+# CPU ANTs memory plan (2026-12-01): any scan size, automatic minimal downscale
+# ---------------------------------------------------------------------------
+# Peak RAM of one ANTs worker (SyNOnly, the view's elastic registration) as b x N, N =
+# registration-grid voxels, per SyN metric (single precision, the view's default). Measured
+# 2026-12-01 with the worker's own RSS sampling (bench
+# ~/Documents/fireants_fullres_bench_20261127/ram_swap/ants_ram_probe.py -> ants_ram.jsonl,
+# RESULTS.md): [-1, 1]-normalized float32 skull pair resampled 0.6 / 0.8 / 1.0x per axis (13.4 /
+# 31.7 / 62.0 M voxels), ANTs 2.x via ANTsPy, 32-thread Ryzen 9 9950X3D. Observed B/voxel:
+#   CC     204-240 / 243-303 / 285      (repeats of one setting scatter by up to 25 %)
+#   demons 302 / - / 280
+#   mattes 311 / - / 356
+# The figure planned is 1.1 x the largest observed B/voxel (no intercept: the per-voxel figure
+# does not fall with size), so the scatter is covered; RAM_RESERVE_BYTES (4 GB) comes on top.
+# Threads (ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS 4 vs 32): within the scatter, not modelled.
+ANTS_RAM_MODEL = {
+    # (metric, single precision): (a bytes, b bytes per voxel)
+    ("CC", True): (0, 333),
+    ("demons", True): (0, 332),
+    ("mattes", True): (0, 392),
+    ("meansquares", True): (0, 392),   # not measured: planned as the largest metric
+}
+# Double precision (custom option "singleprecision" off): CC at 13.4 M voxels 479 B/voxel vs
+# 202-240 single, i.e. up to 2.35x.
+ANTS_RAM_DOUBLE_FACTOR = 2.35
+# Fixed + moving masks: CC 221 vs 202-240 B/voxel at 13.4 M voxels (within the scatter);
+# +25 B/voxel planned.
+ANTS_RAM_MASK_EXTRA = 25
+# Elastic presets -> SyN metric, for the plan (made before the subject loop builds its preset
+# table). The loop checks it against the table (ElasticRegistrationView); an unknown name is
+# planned with the most memory-hungry metric.
+ELASTIC_PRESET_METRICS = {
+    **{f"guided-cc-{i}": "CC" for i in range(1, 6)},
+    **{f"guided-mattes-{i}": "mattes" for i in range(1, 6)},
+    **{f"guided-demons-{i}": "demons" for i in range(1, 6)},
+    "high": "CC", "high-fast": "CC", "mid": "CC", "low-cc": "CC",
+    "low-demons": "demons", "low-fast": "mattes",
+}
+MIN_CPU_PLANNED_VOXELS = 64 ** 3
+
+
+def ants_ram_need(n_vox, metric, single=True, masked=False, registration_voxels=None):
+    """
+    Predicted peak RAM (bytes) of one CPU ANTs elastic registration on an n_vox grid: the ANTs
+    worker (ANTS_RAM_MODEL) plus Aurora's own per-scan work at the full registration grid
+    (gpuElastic.VIEW_RAM, measured for the view's load / warp / restore steps).
+    Returns {"ram", "ram_worker", "ram_view"}.
+    """
+    from .gpuElastic import VIEW_RAM
+
+    worst = max(ANTS_RAM_MODEL.values(), key=lambda ab: ab[1])
+    a, b = ANTS_RAM_MODEL.get((metric, True), worst)
+    if not single:
+        b = b * ANTS_RAM_DOUBLE_FACTOR
+    if masked:
+        b = b + ANTS_RAM_MASK_EXTRA
+    worker = a + b * float(n_vox)
+    view = VIEW_RAM[0] + VIEW_RAM[1] * float(registration_voxels or n_vox)
+    return {"ram": worker + view, "ram_worker": worker, "ram_view": view}
+
+
+def plan_cpu_ants_grid(shape, metric, single=True, masked=False, scan_name=None):
+    """
+    CPU ANTs registration grid for a batch (owner's rule, 2026-12-01: CPU ANTs downscales
+    automatically, and only as much as RAM requires): full resolution when the predicted RAM
+    (ants_ram_need) fits the RAM available now minus gpuElastic.RAM_RESERVE_BYTES, else the
+    largest grid that fits (minimal shrink, linear in voxels). Replaces the fixed 512^3 cap.
+    Returns {"factor", "grid", "voxels", "need_gb", "budget_gb", "available_gb", "decision",
+    "metric", "singleprecision", "masked"}; factor 1.0 = full resolution. Raises ValueError
+    when not even a 64^3 grid fits (the view answers with the message).
+    """
+    from .gpuElastic import host_ram_budget, zoomed_shape
+
+    gb = 1024 ** 3
+    shape = tuple(int(n) for n in shape)
+    n_vox = int(np.prod(shape))
+    available, budget, _pinned = host_ram_budget()
+    need = ants_ram_need(n_vox, metric, single, masked)
+    record = {"registration_grid": list(shape), "metric": metric, "singleprecision": bool(single),
+              "masked": bool(masked), "available_gb": None if available is None else round(available / gb, 1),
+              "budget_gb": None if budget is None else round(budget / gb, 1),
+              "need_full_gb": round(need["ram"] / gb, 1)}
+    if budget is None or need["ram"] <= budget:
+        record.update({"factor": 1.0, "grid": list(shape), "voxels": n_vox, "need_gb": round(need["ram"] / gb, 1),
+                       "decision": "full resolution fits in RAM" if budget is not None
+                       else "full resolution (free RAM could not be read)"})
+        return record
+    zero = ants_ram_need(0, metric, single, masked, registration_voxels=n_vox)
+    one = ants_ram_need(1_000_000, metric, single, masked, registration_voxels=n_vox)
+    slope = (one["ram"] - zero["ram"]) / 1e6
+    n_fit = int((budget - zero["ram"]) / slope) if slope > 0 else n_vox
+    if n_fit < MIN_CPU_PLANNED_VOXELS:
+        raise ValueError(
+            f"Not enough RAM for CPU ANTs: even a 64^3 grid needs more than the {budget / gb:.0f} GB "
+            f"available (Aurora's own processing of the {shape[0]}x{shape[1]}x{shape[2]} scans needs about "
+            f"{zero['ram'] / gb:.0f} GB). Close other programs.")
+    factor = float(np.cbrt(n_fit / float(n_vox)))
+    while factor < 1.0 and int(np.prod(zoomed_shape(shape, factor))) > n_fit:
+        factor *= 0.999
+    grid = list(zoomed_shape(shape, factor))
+    planned = int(np.prod(grid))
+    record.update({"factor": round(factor, 6), "grid": grid, "voxels": planned,
+                   "need_gb": round(ants_ram_need(planned, metric, single, masked, n_vox)["ram"] / gb, 1),
+                   "decision": "downscaled automatically to fit the available RAM (minimal shrink)"})
+    return record
 
 
 def summarize_runs(runs, fixed_image=None) -> dict:

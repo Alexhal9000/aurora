@@ -53,10 +53,18 @@ _FUSED_OPS_NOTE_EMITTED = False
 def _quiet_fireants_library_output(scan_name=None) -> Iterator[None]:
     global _FUSED_OPS_NOTE_EMITTED
     if not _FUSED_OPS_NOTE_EMITTED:
+        # Say what FireANTs in this process actually uses (the old fixed text claimed
+        # "not installed" even when the fused kernels were installed and active).
+        try:
+            from .gpuElasticLean import fused_kernels_active
+            active = fused_kernels_active()
+        except Exception:  # noqa: BLE001
+            active = False
         _gpu_rigid_log(
             scan_name,
-            "FireANTs fused_ops not installed (expected for v1); "
-            "using PyTorch FFT and standard downsampling",
+            "FireANTs fused CUDA kernels active (fireants_fused_ops passed its self-test)" if active else
+            "FireANTs fused CUDA kernels not in use (not installed, failed the self-test or switched "
+            "off); using PyTorch FFT and standard downsampling",
         )
         _FUSED_OPS_NOTE_EMITTED = True
     prev_levels: dict[str, int] = {}
@@ -95,6 +103,11 @@ def ensure_gpu_rigid_cuda():
     from .torchCompute import select_torch_device
 
     device = select_torch_device("GPU Rigid", GpuRigidError, offer_cpu=False)
+    # FireANTs binds its fused CUDA kernels at import; keep them out of this process
+    # unless their self-test passes on this GPU (pipeline/fusedOpsCheck.py).
+    from .gpuElastic import guard_fused_kernels
+
+    guard_fused_kernels(device)
     try:
         import fireants  # noqa: F401
     except ImportError as exc:

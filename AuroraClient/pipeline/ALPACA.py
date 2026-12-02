@@ -13,6 +13,8 @@ import time
 import gc
 import os
 import json
+import contextlib
+import threading
 import trimesh
 # One RANSAC try's body + the parallel pool for the 40 tries; also the exact-NN helper
 # used by the scoring below (see alpacaRansacWorker's docstring).
@@ -30,6 +32,10 @@ from .alpacaRansacWorker import _nearest_neighbors
 # Fixed Poisson-disk budget for alignment: reference always uses this many samples; the
 # subject uses the same count scaled by incoming vertex ratio (target_vertices/source_vertices).
 ALIGNMENT_REFERENCE_POISSON_POINTS = 5000
+
+# Closest-point scenes kept for reuse inside ALPACA.reuse_mesh_scenes() (per thread, so
+# concurrent requests never share or clear each other's scenes). See _closest_point_scene.
+_MESH_SCENE_CACHE = threading.local()
 
 
 
@@ -93,15 +99,9 @@ class ALPACA:
         Returns:
             numpy array of float - shortest distances from each landmark to the mesh surface
         """
-        # Create an Open3D TriangleMesh
-        mesh = o3d.geometry.TriangleMesh()
-        mesh.vertices = o3d.utility.Vector3dVector(vertices)
-        mesh.triangles = o3d.utility.Vector3iVector(faces)
-        
-        # Create a Scene with the mesh for distance computation
-        scene = o3d.t.geometry.RaycastingScene()
-        mesh_t = o3d.t.geometry.TriangleMesh.from_legacy(mesh)
-        _ = scene.add_triangles(mesh_t)
+        # Closest-point scene (BVH) of the mesh: built here, or reused inside
+        # reuse_mesh_scenes() (same mesh, same scene, same answers).
+        scene = self._closest_point_scene(vertices, faces)
 
         # Convert landmarks to tensor
         points = o3d.core.Tensor(landmarks.astype(np.float32))
@@ -114,6 +114,54 @@ class ALPACA:
         distances = np.linalg.norm(landmarks - closest_points, axis=1)
 
         return distances
+
+    @contextlib.contextmanager
+    def reuse_mesh_scenes(self):
+        """
+        Scope in which calculate_landmark_distances / calculate_landmarks_closest_points
+        build each mesh's closest-point scene (Open3D RaycastingScene, a BVH) only once.
+
+        Outside this scope every call builds a fresh scene, as before. Iterative callers (the
+        landmark upload fit runs ~500 queries of 4-300 points against the same two meshes)
+        spent nearly all their time rebuilding the BVH of a ~1M-triangle mesh: the query
+        itself takes milliseconds. Results are identical: the same triangles go into the
+        same kind of scene and the query is an exact closest-point search.
+
+        Meshes are matched by identity (the same vertices AND faces array objects), and the
+        cache keeps a reference to both, so an id can't be recycled while the scope is open.
+        Arrays passed in must not be modified in place inside the scope. Scopes nest (an
+        inner scope reuses the outer one's scenes) and are per thread.
+        """
+        if getattr(_MESH_SCENE_CACHE, "scenes", None) is not None:
+            yield
+            return
+        _MESH_SCENE_CACHE.scenes = []
+        try:
+            yield
+        finally:
+            _MESH_SCENE_CACHE.scenes = None
+
+    def _closest_point_scene(self, vertices, faces):
+        """Open3D RaycastingScene of (vertices, faces); cached inside reuse_mesh_scenes()."""
+        cache = getattr(_MESH_SCENE_CACHE, "scenes", None)
+        if cache is not None:
+            for cached_vertices, cached_faces, cached_scene in cache:
+                if cached_vertices is vertices and cached_faces is faces:
+                    return cached_scene
+
+        # Create an Open3D TriangleMesh
+        mesh = o3d.geometry.TriangleMesh()
+        mesh.vertices = o3d.utility.Vector3dVector(vertices)
+        mesh.triangles = o3d.utility.Vector3iVector(faces)
+
+        # Create a Scene with the mesh for distance computation
+        scene = o3d.t.geometry.RaycastingScene()
+        mesh_t = o3d.t.geometry.TriangleMesh.from_legacy(mesh)
+        _ = scene.add_triangles(mesh_t)
+
+        if cache is not None:
+            cache.append((vertices, faces, scene))
+        return scene
 
     @staticmethod
     def apply_rigid_transform(points, matrix_4x4):
@@ -146,15 +194,8 @@ class ALPACA:
         return T
 
     def calculate_landmarks_closest_points(self, landmarks, vertices, faces):
-        # Create an Open3D TriangleMesh
-        mesh = o3d.geometry.TriangleMesh()
-        mesh.vertices = o3d.utility.Vector3dVector(vertices)
-        mesh.triangles = o3d.utility.Vector3iVector(faces)
-
-        # Create a Scene with the mesh for distance computation
-        scene = o3d.t.geometry.RaycastingScene()
-        mesh_t = o3d.t.geometry.TriangleMesh.from_legacy(mesh)
-        _ = scene.add_triangles(mesh_t)
+        # Closest-point scene of the mesh (reused inside reuse_mesh_scenes()).
+        scene = self._closest_point_scene(vertices, faces)
 
         # Convert landmarks to tensor
         points = o3d.core.Tensor(landmarks.astype(np.float32))
@@ -1026,7 +1067,11 @@ class ALPACA:
         debug_subdir='debug_alignment',
         ransac_only=False,
         target_poisson_points=None,
+        resource_tier_callback=None,
     ):
+        # resource_tier_callback(tier): optional; receives the RANSAC pool's resource tier
+        # {"level", "reason"} (alpacaRansacWorker.plan_pool_with_tier) so the engine can show
+        # the "Optimized" capsule on the progress bar. It never changes the alignment.
 
         # No PCA pre-alignment: FPFH features are rotation-invariant, so RANSAC needs no
         # head start, and on bilaterally symmetric shapes the PCA sign ambiguity caused
@@ -1654,6 +1699,7 @@ class ALPACA:
             max_iteration=int(self.params["max_ransac_iter"]),
             confidence=float(self.params.get("ransac_confidence", 0.9999)),
             on_result=record_ransac_try,
+            on_resource_tier=resource_tier_callback,
         )
         print(f"RANSAC tries done in {time.time() - _ransac_t0:.1f} s.")
 
@@ -2007,8 +2053,12 @@ class ALPACA:
         target_metadata_path,
         scaling_mode=False,
         outer_surface=False,
+        resource_tier_callback=None,
     ):
-        """Align reference mesh to subject mesh (standard scan-to-reference rigid registration)."""
+        """Align reference mesh to subject mesh (standard scan-to-reference rigid registration).
+
+        resource_tier_callback: optional callable(tier) for the "Optimized" progress capsule
+        (see _align_landmarks_to_mesh_impl); results do not depend on it."""
         return self._align_landmarks_to_mesh_impl(
             source_vertices,
             source_faces,
@@ -2020,6 +2070,7 @@ class ALPACA:
             source_landmarks=None,
             update_alignment_metadata=True,
             debug_subdir='debug_alignment',
+            resource_tier_callback=resource_tier_callback,
         )
 
     def align_pointcloud_to_mesh(
@@ -2033,12 +2084,15 @@ class ALPACA:
         debug_subdir='debug_landmark_upload_fit',
         ransac_only=False,
         target_poisson_points=None,
+        resource_tier_callback=None,
     ):
         """
         Align an external point cloud (e.g. uploaded landmarks) to a target mesh.
 
         The source cloud is treated as the moving set; the target mesh is sampled with
         a fixed Poisson budget. Scan alignment metadata is not modified.
+        resource_tier_callback: optional callable(tier) for the "Optimized" progress capsule
+        (see _align_landmarks_to_mesh_impl); it never changes the alignment.
         """
         source_points = np.asarray(source_points, dtype=np.float64)
         return self._align_landmarks_to_mesh_impl(
@@ -2054,6 +2108,7 @@ class ALPACA:
             debug_subdir=debug_subdir,
             ransac_only=ransac_only,
             target_poisson_points=target_poisson_points,
+            resource_tier_callback=resource_tier_callback,
         )
 
 
@@ -2251,7 +2306,10 @@ class LandmarkUploadAlignment(ALPACA):
             )
         )
 
-    def _ransac_initialize_pose(self, landmark_points, target_vertices, target_faces, metadata_path):
+    def _ransac_initialize_pose(
+        self, landmark_points, target_vertices, target_faces, metadata_path,
+        resource_tier_callback=None,
+    ):
         """
         Stage 2: RANSAC-only pose initializer on a dense Poisson target cloud.
 
@@ -2267,6 +2325,7 @@ class LandmarkUploadAlignment(ALPACA):
             scaling_mode=False,
             ransac_only=True,
             target_poisson_points=poisson_budget,
+            resource_tier_callback=resource_tier_callback,
         )
         source_to_target = self.compose_source_to_target_transform(
             alignment_result['chosen_transform'],
@@ -2416,13 +2475,63 @@ class LandmarkUploadAlignment(ALPACA):
         outer_shell_vertices=None,
         outer_shell_faces=None,
         voxel_size=None,
+        progress_callback=None,
+        resource_tier_callback=None,
     ):
         """
         Fit uploaded landmarks into mesh space while preserving landmark order.
 
+        progress_callback(stage, message): optional; called when a stage starts, with
+        stage in {"ransac", "icp", "snap"} (the view maps them to progress-bar steps).
+        resource_tier_callback(tier): optional; the RANSAC pool's resource tier for the
+        "Optimized" progress capsule. Neither callback changes the fit.
+
+        Every mesh query below runs inside reuse_mesh_scenes(), so each mesh's
+        closest-point scene is built once instead of once per query (identical results).
+
         Returns:
             np.ndarray: fitted landmark positions (N, 3)
         """
+        with self.reuse_mesh_scenes():
+            return self._fit_landmarks_to_mesh_impl(
+                landmark_points,
+                target_vertices,
+                target_faces,
+                metadata_path,
+                scaling_mode=scaling_mode,
+                snap_to_mesh=snap_to_mesh,
+                outer_shell_vertices=outer_shell_vertices,
+                outer_shell_faces=outer_shell_faces,
+                voxel_size=voxel_size,
+                progress_callback=progress_callback,
+                resource_tier_callback=resource_tier_callback,
+            )
+
+    def _fit_landmarks_to_mesh_impl(
+        self,
+        landmark_points,
+        target_vertices,
+        target_faces,
+        metadata_path,
+        scaling_mode=False,
+        snap_to_mesh=False,
+        outer_shell_vertices=None,
+        outer_shell_faces=None,
+        voxel_size=None,
+        progress_callback=None,
+        resource_tier_callback=None,
+    ):
+        """Body of fit_landmarks_to_mesh (called inside its reuse_mesh_scenes() scope)."""
+
+        def report(stage, message):
+            # Progress is cosmetic: never let it fail the fit.
+            if progress_callback is None:
+                return
+            try:
+                progress_callback(stage, message)
+            except Exception as e:
+                print(f"Landmark upload fit: progress callback failed ({e})")
+
         landmark_points = np.asarray(landmark_points, dtype=np.float64)
         if landmark_points.ndim != 2 or landmark_points.shape[1] != 3:
             raise ValueError("landmark_points must be an Nx3 array")
@@ -2452,11 +2561,13 @@ class LandmarkUploadAlignment(ALPACA):
             align_input = self._coarse_rms_size_match(landmark_points, outer_vertices)
 
         # Stage 2: RANSAC initializer on the outer shell (dense Poisson, no Poisson ICP).
+        report("ransac", "Finding the initial pose (RANSAC)")
         fitted_landmarks = self._ransac_initialize_pose(
             align_input,
             outer_vertices,
             outer_faces,
             metadata_path,
+            resource_tier_callback=resource_tier_callback,
         )
 
         # Stage 3: robust mesh ICP — surface inliers -> outer shell, interior excluded.
@@ -2472,7 +2583,11 @@ class LandmarkUploadAlignment(ALPACA):
             best_name = None
             best_landmarks = None
             best_metrics = None
-            for seed_name, seed in seed_points:
+            for seed_index, (seed_name, seed) in enumerate(seed_points, start=1):
+                report(
+                    "icp",
+                    f"Refining on the mesh (orientation {seed_index}/{len(seed_points)})",
+                )
                 print(f"Landmark upload fit stage 3: testing ICP seed '{seed_name}'")
                 candidate_landmarks = self._align_with_mesh_similarity_icp(
                     seed,
@@ -2512,6 +2627,7 @@ class LandmarkUploadAlignment(ALPACA):
                 f"median={best_metrics['median']:.6f}, p95={best_metrics['p95']:.6f})"
             )
         else:
+            report("icp", "Refining on the mesh")
             fitted_landmarks = self._align_with_mesh_similarity_icp(
                 fitted_landmarks,
                 full_vertices,
@@ -2524,6 +2640,7 @@ class LandmarkUploadAlignment(ALPACA):
 
         # Stage 4: optional projection onto the mesh surface.
         if snap_to_mesh:
+            report("snap", "Snapping landmarks to the mesh surface")
             fitted_landmarks = self.calculate_landmarks_closest_points(
                 fitted_landmarks,
                 full_vertices,
@@ -2581,6 +2698,18 @@ class LandmarkUploadAlignment(ALPACA):
         if voxel_size is None:
             voxel_size = 0.05
 
+        # Same closest-point scene reuse as fit_landmarks_to_mesh (identical results).
+        with self.reuse_mesh_scenes():
+            return self._refine_landmarks_from_pose_impl(
+                landmark_points, full_vertices, full_faces, outer_vertices, outer_faces,
+                scaling_mode, voxel_size,
+            )
+
+    def _refine_landmarks_from_pose_impl(
+        self, landmark_points, full_vertices, full_faces, outer_vertices, outer_faces,
+        scaling_mode, voxel_size,
+    ):
+        """Body of refine_landmarks_from_pose (inside its reuse_mesh_scenes() scope)."""
         print(
             "Landmark upload refine: mesh ICP from current pose "
             f"(n={len(landmark_points)}, allow_scale={bool(scaling_mode)}, "
