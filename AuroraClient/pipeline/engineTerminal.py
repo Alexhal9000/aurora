@@ -491,6 +491,13 @@ def _environment() -> list:
     except Exception:  # noqa: BLE001
         pass
     facts.append(f"engine up {time.time() - _started:.0f} s; terminal lines kept {len(_lines)} of {TERMINAL_LINES}")
+    try:
+        # Memory reserve, the last unexpected stop (what ran, how much memory was free) and
+        # what each tool measured on this computer (pipeline/resourceGovernor.py).
+        from pipeline import resourceGovernor
+        facts.extend(resourceGovernor.report_lines())
+    except Exception:  # noqa: BLE001 - the report is sent without them
+        pass
     return facts
 
 

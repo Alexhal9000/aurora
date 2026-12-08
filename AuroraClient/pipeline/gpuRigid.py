@@ -27,11 +27,24 @@ from .crashSafety import (
 )
 from .torchCompute import compute_provenance
 
+# FireANTs 1.5.0 imports POSIX-only fcntl; make it importable on Windows (fireantsCompat.py).
+from .fireantsCompat import install_fireants_windows_shim
+
+install_fireants_windows_shim()
+
 FIREANTS_MIN_AXIS_VOXELS = 32
 DEFAULT_GPU_RIGID_SCALES = (8, 4, 2, 1)
 DEFAULT_GPU_RIGID_ITERATIONS = (80, 100, 150, 180)
 DEFAULT_GPU_RIGID_TRANSL_MODE = "cof"
-os.environ.setdefault("USE_FFO", "false")
+# Fused CUDA kernels (2026-12-07): this module used to run os.environ.setdefault("USE_FFO",
+# "false") at import. fireants.interpolator reads USE_FFO once, at its own first import, so in an
+# engine process where a GPU rigid alignment ran first, every later FireANTs run in that process
+# (GPU elastic included) silently lost the fused kernels although their self-test passed, while
+# a rigid run after an elastic one used them: both engines depended on the order of the runs.
+# Whether FireANTs may use the kernels at all is decided only by the self-test guard
+# (gpuElastic.guard_fused_kernels / fusedOpsCheck); GPU rigid itself now runs on plain PyTorch
+# explicitly, per run (run_gpu_rigid_registration, gpuElasticLean.fused_kernels_disabled), the
+# path it was developed and validated on before the kernels were installed (2026-11-27).
 
 _FIREANTS_LOGGERS = (
     "fireants",
@@ -591,7 +604,21 @@ def _log_pose(scan_name, stage: str, metrics: Dict[str, float], R: np.ndarray, d
     )
 
 
-def run_gpu_rigid_registration(
+def run_gpu_rigid_registration(*args, **kwargs):
+    """
+    GPU Rigid on plain PyTorch, whatever the process did before (see the fused-kernel note at
+    the top of this module): FireANTs' fused kernels (interpolator, Adam update, FFT blur) are
+    switched off for the duration of the run and restored afterwards, so a later GPU elastic run
+    in the same engine process keeps them. Arguments and result: _run_gpu_rigid_registration.
+    """
+    from .gpuElasticLean import fused_kernels_disabled
+
+    ensure_gpu_rigid_cuda()   # self-test guard + FireANTs import before the switch
+    with fused_kernels_disabled(True):
+        return _run_gpu_rigid_registration(*args, **kwargs)
+
+
+def _run_gpu_rigid_registration(
     fixed_image,
     moving_image,
     opts: dict,

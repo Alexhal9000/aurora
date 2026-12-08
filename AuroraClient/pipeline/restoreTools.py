@@ -12,12 +12,20 @@ from asgiref.sync import async_to_sync
 import gc
 from skimage import exposure
 import shutil
+import concurrent.futures
+import psutil
 
 from .niftiVoxels import nifti_voxels  # stored-dtype voxel loads without get_fdata()'s float64 copy (same values)
 from .registrationTools import RegistrationTools
 # Threaded, lower-memory CLAHE, bit-identical to skimage's (see parallelVolumeOps.py).
 from . import parallelVolumeOps
+from . import resourceGovernor  # how many scans run at once, re-checked while a batch runs (2.0.3)
 from .preprocessingTools import has_elastic_registration, build_restore_settings
+# Batch progress with the "Optimized" capsule's resource tier, and per-scan memory release
+# (gc + malloc_trim), shared with Background offset / Align thresholds / Percentile.
+from .preprocessingTools import _BackgroundBatchProgress, _release_scan_memory
+# Full-res .nii.gz on several cores: same voxels and header as nib.save (see parallelGzip.py).
+from .parallelGzip import atomic_nib_save_parallel
 from .batch_flag_filter import load_flagged_subject_names, apply_flag_filter, normalize_flag_filter_value
 from .linkedScans import filter_out_linked_children
 from .coordinateFrames import (
@@ -39,10 +47,85 @@ from .crashSafety import (
 from .landmarkSchemes import copy_landmark_files_all_schemes  # Landmark schemes: every edit carries every scheme forward
 
 
+# Most scans restored at once. CLAHE is itself threaded (parallelVolumeOps), so side-by-side
+# scans mainly overlap the single-core parts: the gzip load, the intensity rescaling, the
+# full-res save and the lossy preview. More than this mostly adds disk contention.
+RESTORE_MAX_WORKERS = 4
+
+
+# CLAHE's memory, measured (bench 2026-12-08): ~42-44 bytes per voxel for any integer
+# scan (uint8 or uint16 alike: the float32 0-1 copy, CLAHE's working images, its float
+# result and the rescaled copies dominate), ~29 for float32, + ~0.6 GB fixed.
+RESTORE_BYTES_PER_VOXEL = 44
+RESTORE_FIXED_BYTES = int(0.6 * 1024 ** 3)
+
+
+def _restore_scan_peak_bytes(voxels, itemsize, prefer_mask):
+    """Peak memory of restoring one scan with CLAHE (used only to size the batch). The
+    "inside mask only" option adds the mask, its boolean and the np.where result
+    (~2 + itemsize per voxel)."""
+    per_voxel = RESTORE_BYTES_PER_VOXEL
+    if prefer_mask:
+        per_voxel += 2 + itemsize
+    return int(voxels) * per_voxel + RESTORE_FIXED_BYTES
+
+
+def _plan_restore_workers(directory, scan_names, prefer_mask=False):
+    """How many scans Restore (CLAHE) processes at once, and its resource tier.
+
+    One per logical core, capped by RESTORE_MAX_WORKERS, by the number of scans and by
+    memory: the largest scan's estimate (_restore_scan_peak_bytes, from the latest
+    edit's NIfTI header) goes to resourceGovernor.plan_workers, which corrects it by
+    what the tool really used on this computer and fits it into the free memory above
+    the reserve. AURORA_RESTORE_WORKERS=N forces N (1 = one scan at a time, as before).
+    Returns ``(workers, tier)`` with the generous / standard / limited levels of the
+    "Optimized" progress capsule. The restored scans are the same at every level: each
+    scan's CLAHE is bit-identical to skimage's whatever runs beside it.
+    """
+    peak = 0
+    for scan_name in scan_names:
+        scan_dir = os.path.join(directory, "extracted", scan_name)
+        latest = 0
+        while glob.glob(os.path.join(scan_dir, f"{scan_name}_edit_{latest}_*.nii.gz")):
+            latest += 1
+        latest -= 1
+        if latest >= 0:
+            path = glob.glob(os.path.join(scan_dir, f"{scan_name}_edit_{latest}_*.nii.gz"))[0]
+        else:
+            path = os.path.join(scan_dir, f"{scan_name}.nii.gz")
+        try:
+            header = nib.load(path).header
+            voxels = int(np.prod([int(n) for n in header.get_data_shape()[:3]]))
+            itemsize = int(header.get_data_dtype().itemsize)
+        except Exception:
+            peak = 0   # one scan of unknown size: the governor plans one at a time
+            break
+        peak = max(peak, _restore_scan_peak_bytes(voxels, itemsize, prefer_mask))
+    return resourceGovernor.plan_workers(
+        'restore_clahe', len(scan_names), peak, RESTORE_MAX_WORKERS,
+        "AURORA_RESTORE_WORKERS", 'scan to restore')
+
+
+def _load_mask_values(mask_img):
+    """Mask voxels for the ``== mask_label`` test, without get_fdata()'s float64 copy when
+    that is exact: integer storage with no scaling holds the same numbers as get_fdata()
+    returns, so the comparison picks the same voxels. Anything else keeps get_fdata()."""
+    mask_dtype = mask_img.get_data_dtype()
+    slope = getattr(mask_img.dataobj, 'slope', None)
+    inter = getattr(mask_img.dataobj, 'inter', None)
+    if mask_dtype.kind in 'iub' and slope == 1 and inter == 0:
+        return nifti_voxels(mask_img, mask_dtype)
+    return mask_img.get_fdata()
+
+
 class RestoreAllScansView(APIView):
     """
     View for applying restoration algorithms to all scans in a directory.
     Currently supports CLAHE (Contrast Limited Adaptive Histogram Equalization).
+
+    Scans are independent, so several are restored at once when the machine has the cores
+    and free RAM for them (_plan_restore_workers); each scan's result is the same as in a
+    serial run. AURORA_RESTORE_WORKERS=1 restores one at a time.
     """
     
     def clahe_equalize(self, scan_data, kernel_size, clip_limit, nbins):
@@ -163,6 +246,13 @@ class RestoreAllScansView(APIView):
         
         total_scans = len(scan_names)
         channel_layer = get_channel_layer()
+        workers, resource_tier = _plan_restore_workers(directory, scan_names, prefer_mask=prefer_mask)
+        print(f"Restore ({algorithm}): {resource_tier['reason']} [{resource_tier['level']}]")
+        batch_progress = _BackgroundBatchProgress(total_scans, resource_tier)
+        # One governed batch (pipeline/resourceGovernor.py): a scan only starts while the memory
+        # free at that moment still allows it, the run is measured, and a scan that runs out of
+        # memory beside others is rolled back by its transaction and run again alone.
+        governed = resourceGovernor.batch_for('restore_clahe', workers, resource_tier, total_scans)
         
         if channel_layer is not None and total_scans > 0:
             async_to_sync(channel_layer.group_send)(
@@ -174,13 +264,18 @@ class RestoreAllScansView(APIView):
                     'custom_message': f'Restoring all scans using {algorithm}...',
                     'total': total_scans,
                     'current': 0,
+                    'resource_tier': {
+                        'level': resource_tier.get('level'),
+                        'reason': resource_tier.get('reason'),
+                    },
                 }
             )
         
         updated_scans = []
         errors = []
         
-        for idx, scan_name in enumerate(scan_names):
+        def _restore_one(scan_name):
+            idx = scan_names.index(scan_name)
             try:
                 # Update progress
                 # CRASH-SAFE PROTOCOL (see pipeline/crashSafety.py): everything written for this
@@ -188,19 +283,8 @@ class RestoreAllScansView(APIView):
                 # the subjects already finished stay done. New derivative files go inside this
                 # block, written with the atomic_* helpers.
                 with subject_transaction(directory, scan_name, 'restore'):
-                    if channel_layer is not None:
-                        progress = idx / total_scans
-                        async_to_sync(channel_layer.group_send)(
-                            'progress_group',
-                            {
-                                'type': 'send_progress',
-                                'progress': progress,
-                                'scan_name': scan_name,
-                                'custom_message': f'Restoring {scan_name} using {algorithm}...',
-                                'total': total_scans,
-                                'current': idx + 1,
-                            }
-                        )
+                    # Progress (with the "Optimized" capsule's tier) as each scan starts.
+                    batch_progress.started(scan_name, f'Restoring {scan_name} using {algorithm}...')
                 
                     print(f"Processing {scan_name} ({idx+1}/{total_scans})")
                 
@@ -264,8 +348,9 @@ class RestoreAllScansView(APIView):
                                 
                                     # Rename temporarily to load with nibabel
                                     mask_img = load_nifti_readonly(mask_path)
-                                    mask_data = mask_img.get_fdata()
-                                    binary_mask = (mask_data == mask_label)
+                                    # Same values as get_fdata() (see _load_mask_values), less memory.
+                                    mask_data = _load_mask_values(mask_img)
+                                    binary_mask = (np.rint(mask_data) == mask_label)   # rounded: scaled-integer masks (get_fdata 0.9999...) match
                                     restored_data = np.where(binary_mask, restored_data, scan_data)
                                 except Exception as e:
                                     print(f"Warning: Could not load mask for {scan_name}, proceeding without mask. Error: {e}")
@@ -281,7 +366,8 @@ class RestoreAllScansView(APIView):
                     # Save the restored scan
                     output_path = os.path.join(directory, "extracted", scan_name, f"{scan_name}_edit_{new_edit_number}_restored.nii.gz")
                     output_img = nib.Nifti1Image(restored_data.astype(original_dtype), scan_affine)
-                    atomic_nib_save(output_img, output_path)
+                    # Compressed on several cores; decompresses to the same bytes as nib.save.
+                    atomic_nib_save_parallel(output_img, output_path)
                     print(f"Saved restored scan to: {output_path}")
                 
                     # Save lossy version using proper compression method
@@ -338,16 +424,34 @@ class RestoreAllScansView(APIView):
 
                     updated_scans.append(scan_name)
                 
-                    # Clean up
+                    # Clean up (gc + malloc_trim, so side-by-side scans give memory back)
                     del scan_data, restored_data, nifti_img
-                    gc.collect()
+                    _release_scan_memory()
                 
             except Exception as e:
+                if governed.retry_alone(e):
+                    batch_progress.retried()
+                    raise
                 error_msg = f"Error processing {scan_name}: {str(e)}"
                 errors.append(error_msg)
                 print(error_msg)
                 import traceback
                 traceback.print_exc()
+            finally:
+                if not governed.retrying():
+                    batch_progress.finished()
+
+        with governed:
+            restore_governed = governed.guard(_restore_one)
+            if workers <= 1:
+                for scan_name in scan_names:
+                    restore_governed(scan_name)
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                    list(executor.map(restore_governed, scan_names))
+        # Scans may finish in any order when run side by side; report them in name order.
+        updated_scans.sort(key=scan_names.index)
+        errors.sort()
         
         response_data = {
             'status': 'success',

@@ -253,6 +253,10 @@ def restore_registered_cleanup_metrics(metadata, scan_dir, scan_name):
     if isinstance(backup, dict) and elastic_volumes:
         for key, value in backup.items():
             metadata[key] = value
+        if 'elastic_unmatched' not in backup:
+            # Cleaned before the Unmatched Percentage existed: the current value describes the
+            # cleaned edit, so drop it and let the metrics backfill recompute it on the restored one.
+            metadata.pop('elastic_unmatched', None)
     source = metadata.get('elastic_from_linked')
     if isinstance(source, dict) and record.get('replayed_from') and 'main_elastic_edit_before' in record:
         source = dict(source)

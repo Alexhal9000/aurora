@@ -40,10 +40,8 @@ which is the image the elastic registration warped):
      max(seed voxels, other voxels) is largest at the finest p. The split used is the
      COARSEST p whose agreement is within the tolerance (default 1 % of the seeded
      anatomy) of the best: split only as much as needed, so thin parts of the main
-     anatomy are not cut off and judged on their own. If leaves stay mixed (seed share
-     between MIXED_LOW and MIXED_HIGH) even then, the grey tree is rebuilt once with
-     FINE_GREY_LEVELS threshold levels and used when it leaves fewer mixed voxels.
-     A leaf that stays mixed is still decided by majority, and the subject is flagged.
+     anatomy are not cut off and judged on their own. Leaves that stay mixed are
+     resolved locally in step 4c (they are no longer flagged, see below).
  4b. Rescue (2026-11-28). The tolerance is global, so one genuine piece glued to extra
      anatomy at the chosen size (a joint with little grey narrowing) can go with it. The
      removed side alone is re-voted on the finest leaves (min piece size 0): a part that
@@ -51,11 +49,37 @@ which is the image the elastic registration warped):
      seed on the bone is kept again (rescue_seeded_pieces). Kept leaves are never
      re-voted, so thin parts of the main anatomy stay protected; seed spilling as a thin
      rim over a joint is too small to bring anything back.
-     Blur: the search starts at the reference's saved Clean mesh blur (0 if none). If
-     that split passes the QC checks it is used; otherwise up to MAX_BLUR_TRIES blurs
-     from BLUR_CANDIDATES, nearest to the start first, are tried and the one with the
-     fewest QC flags (then the highest agreement share of the bone) wins. The
-     finer grey sweep runs on the winner only.
+ 4c. Contested pieces (Alejandro, 2026-12-03, from the papps2 rodent skulls of Fernando's
+     osa project, where the mandible and the skull meet at the occluding molars and the
+     TMJ with almost no grey narrowing). A leaf is CONTESTED when the seed clearly
+     contradicts its vote, by more than any plausible registration error:
+       - a kept leaf holds bone farther than CONTEST_DISTANCE_VOXELS outside the seed
+         (a block of anatomy the reference does not have is glued to kept anatomy), or
+       - a removed leaf holds at least RESCUE_MIN_SEED_PERCENT % of the seed on the bone
+         (reference anatomy glued to extra anatomy; thin bone has no deep seed core, so
+         the amount of seed is the test here, not its depth).
+     Uncontested leaves keep their vote: where the grey tree separates the anatomy
+     cleanly, a registration error of several voxels never moves a cut (Longshanks
+     mouse benchmark below: unchanged even at 4 voxels RMS error). Each contested leaf
+     is re-cut voxel by voxel (recut_contested_pieces): the bone under the seed and the
+     bone farther than RECUT_RING_VOXELS outside it are the two markers, and the ring
+     between them is flooded on the inverted blurred grey values (watershed), so the
+     cut lands at the darkest valley (joint, occlusal gap) within the ring, never at
+     the seed's own border. Bone of a contested leaf reached by no marker keeps its vote.
+     This is the idea set of (b) "use the warped mask grown by ~2 voxels", (c) "where
+     the growth runs into touching anatomy use the ungrown mask" and (d) "at those
+     contacts, cut on the local grey values", done in one local step: the watershed
+     is rank based, so it needs no contrast stretch.
+     Evidence (2026-12-03, ground truth = each reference's own uncleaned edit and its
+     final cleaned edit, seed = the cleaned anatomy moved by a smooth random warp of
+     0-4 voxels RMS; scripts and numbers in the thread report):
+       papps2 (brach_11): Dice 0.977 for the previous search at every error level (it
+       kept 4.7 % extra anatomy even with a perfect seed); with step 4c 0.990 at 0-2
+       voxels RMS and 0.976 at 4. Longshanks mouse atlas: 1.000 for both at all levels.
+     Blur (fail fast, 2026-12-03): ONE split at the reference's saved Clean mesh blur
+     (0 if none; or the pinned blur). The former search of up to 4 blurs plus a 3x finer
+     grey sweep (~33 s each on papps2) only chased the mixed-leaf flag, which step 4c
+     now resolves; on papps2 it still ended flagged on every scan it was tried on.
   5. Mask. Kept leaves are the new, precise anatomy mask (at the subject threshold).
      It grows by a margin of a few voxels, never into removed pieces, so the darker
      partial-volume rim of the kept bone survives and its surface does not shrink.
@@ -85,6 +109,7 @@ signature of every input and setting, so Apply cleans exactly what the plan show
 """
 
 import base64
+import concurrent.futures
 import hashlib
 import io
 import json
@@ -109,7 +134,6 @@ from .niftiVoxels import nifti_voxels
 from .crashSafety import (
     subject_transaction,
     tracked_rename,
-    atomic_nib_save,
     atomic_write_json,
     atomic_copy,
 )
@@ -128,6 +152,9 @@ from .batch_flag_filter import apply_flag_filter, load_flagged_subject_names, no
 from .linkedScans import get_link_group
 from .landmarkSchemes import all_scheme_ids, distances_filename, landmarks_filename  # Landmark schemes
 from .registrationTools import RegistrationTools
+from .parallelGzip import atomic_nib_save_parallel  # same voxels/header as nib.save, gzip on several cores
+from .parallelVolumeOps import plan_scan_workers
+from . import resourceGovernor  # the batch is governed while it runs (2.0.3)
 from .maskOperations import (
     _elastic_files_for_slot,
     _fix_lossy_compression_after_elastic_bump,
@@ -141,16 +168,44 @@ KEEP_FRACTION = 0.5            # a leaf is kept when at least half of it is unde
 MIXED_LOW, MIXED_HIGH = 0.25, 0.75   # seed share of a leaf that counts as "mixed"
 MIN_PIECE_LADDER = (10.0, 5.0, 2.0, 1.0, 0.5, 0.2, 0.1, 0.05, 0.02, 0.01, 0.0)  # % of foreground
 RESCUE_MIN_SEED_PERCENT = 0.1  # step 4b: a rescued piece holds >= 0.1 % of the seed on the bone
-BLUR_CANDIDATES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0)  # Gaussian blurs the per-scan search may try
-MAX_BLUR_TRIES = 4             # the reference's blur plus up to 3 neighbours, only when QC fails
+# Step 4c (2026-12-03). Distances in voxels of the subject's edit before the elastic.
+# CONTEST_DISTANCE_VOXELS: kept bone this far outside the seed cannot be a registration
+#   error (papps2 subjects behave like a 1-2 voxel RMS warp error; 6 voxels contested
+#   whole Longshanks skulls at 4 voxels RMS and cut bone, 10 did not).
+# RECUT_RING_VOXELS: half-width of the ring where a contested cut may move off the
+#   seed's border (3 lost less bone than 2 at 2-4 voxels RMS, 5 kept more extra anatomy).
+CONTEST_DISTANCE_VOXELS = 10.0
+RECUT_RING_VOXELS = 3
+# Removed 2026-12-03 with the blur search (step 4c): BLUR_CANDIDATES = (0, .5, 1, 1.5, 2, 3),
+# MAX_BLUR_TRIES = 4, FINE_GREY_LEVELS = 3 * GREY_LEVELS, QC_MAX_MIXED = 0.01.
 DEFAULT_TOLERANCE_PERCENT = 1.0  # agreement tolerance, % of the seeded anatomy
+# Optimized run (2026-12-04, RegisteredCleanupApplyView): most scans cleaned at once, and the
+# working memory of one scan per voxel of its edit before the elastic. Measured on papps2
+# (706 x 408 x 502 uint16, 144.6 M voxels): peak RSS 11.2 GB for plan + apply (grey tree,
+# step 4c distance map and watershed, two ANTs warps, metrics surfaces) = 77 B/voxel,
+# rounded up. Threads: 4 scans side by side took 336 s where one takes ~160 s (1.9x; the
+# grey tree and the alpaca outer-mesh waves hold the GIL), so more than 4 adds RAM, not speed.
+REGISTERED_CLEANUP_MAX_WORKERS = 4
+REGISTERED_CLEANUP_BYTES_PER_VOXEL = 100   # measured 97 (bench 2026-12-08)
+# The seed, reference volume and metric side, prepared once and held for the whole batch:
+# measured ~27-29 bytes per reference voxel (+1.3 GB at 49 M, +7.9 GB at 278 M).
+REGISTERED_CLEANUP_SHARED_BYTES_PER_REFERENCE_VOXEL = 30
 DEFAULT_MARGIN_VOXELS = 2
-FINE_GREY_LEVELS = 3 * GREY_LEVELS
 
 # Quality flags (plan + provenance). Generous: thresholds differ between scans.
 QC_MIN_SEED_RECALL = 0.90      # kept anatomy should cover >= 90 % of the seed on the bone
 QC_VOLUME_RATIO = (0.75, 1.33)  # kept bone voxels / seed voxels
-QC_MAX_MIXED = 0.01            # mixed leaves, as a share of the kept voxels
+# Registration miss (Alejandro 2026-12-04, papps2 brach_12 lost an ear): where the elastic
+# registration failed locally, part of the warped reference lands over EMPTY space and the
+# subject's real anatomy there lies outside the seed, so its pieces are voted out and
+# removed. Recall and the volume ratio do not see it (the seed that misses the bone is not
+# "seed on the bone", and the rest of the skull keeps the volume plausible). Measure: the
+# largest connected block of seed farther than QC_OFF_BONE_DISTANCE_VOXELS from any bone,
+# in % of the seed. On the 28 papps2 scans it was <= 0.8 % on 23 and 2.9-11.7 % on 5
+# (brach_12 11.7 %, its elastic NCC 0.28; brach_7103_5_8, brach_71101_1_3, _3a, brach_7104_2_4,
+# each with more removed than kept bone around the block), so 2 % flags the misses only.
+QC_OFF_BONE_DISTANCE_VOXELS = 3
+QC_MAX_OFF_BONE_SEED_PERCENT = 2.0
 
 SETTINGS_KEY = 'registered_mesh_cleanup'
 CACHE_DIRNAME = '.aurora_registered_cleanup'
@@ -237,9 +292,9 @@ def _load_stored(img):
 def settings_from_request(data, reference_defaults=None):
     """
     Normalized cleanup settings. The split values are NOT user settings: each scan
-    searches its own blur and min piece size (module docstring, step 4), starting from
-    the reference's saved Clean mesh values. The request may still pin gaussian_blur
-    (no blur search) or change the internal tolerance / margin, for scripts.
+    searches its own min piece size (module docstring, step 4) at the reference's saved
+    Clean mesh blur. The request may still pin gaussian_blur (another blur for every
+    scan) or change the internal tolerance / margin, for scripts.
     """
     data = data or {}
     ref = reference_defaults or {}
@@ -261,13 +316,14 @@ def settings_from_request(data, reference_defaults=None):
     }
 
 
-def blur_candidates(settings):
-    """Blurs to try, in order: the pinned one alone, else the reference's, then its nearest neighbours."""
+def split_blur(settings):
+    """
+    The one blur of the split (fail fast, step 4c): the pinned blur, else the reference's.
+    Until 2026-12-03 this was blur_candidates, a search of up to MAX_BLUR_TRIES blurs.
+    """
     if settings.get('pinned_blur') is not None:
-        return [settings['pinned_blur']]
-    start = settings['reference_blur']
-    others = sorted((b for b in BLUR_CANDIDATES if abs(b - start) > 1e-9), key=lambda b: (abs(b - start), b))
-    return [start] + others[:MAX_BLUR_TRIES - 1]
+        return settings['pinned_blur']
+    return settings['reference_blur']
 
 
 # ======================================================================================
@@ -693,6 +749,97 @@ def seed_guided_cut(hier, labeled_basins, seed, reference_piece_percent, toleran
     return chosen
 
 
+def _padded_box(mask, pad):
+    """Bounding box of `mask` grown by `pad` voxels (clipped), or None when it is empty."""
+    boxes = ndimage.find_objects(mask.astype(np.uint8, copy=False))
+    if not boxes or boxes[0] is None:
+        return None
+    return tuple(slice(max(0, s.start - pad), min(n, s.stop + pad)) for s, n in zip(boxes[0], mask.shape))
+
+
+def recut_contested_pieces(labeled_basins, leaf_of_basin, keep_basin, islands, seed, blurred, seed_on_bone):
+    """
+    Step 4c (Alejandro, 2026-12-03; module docstring): re-cut, voxel by voxel, the leaves
+    of the chosen split whose vote the seed clearly contradicts.
+
+    labeled_basins: basin id per voxel (build_grey_hierarchy relabels the islands);
+    leaf_of_basin: root basin of every basin at the chosen min piece size (leaf_roots);
+    keep_basin: the vote after the step 4b rescue; islands / blurred: the Clean mesh
+    foreground and the blurred scan it was thresholded from; seed: the warped seed.
+
+    Contested leaf (both tests are far beyond a registration error, so a leaf that the
+    seed only misses by a rim is never contested and keeps the vote of the grey tree):
+      kept    and holds bone farther than CONTEST_DISTANCE_VOXELS outside the seed;
+      removed and holds >= RESCUE_MIN_SEED_PERCENT % of the seed on the bone.
+    Re-cut (inside the contested leaves only, so the cut never leaves them): markers are
+      keep   = bone under the seed,
+      remove = bone farther than RECUT_RING_VOXELS outside the seed (6-connected growth);
+    the ring between them is flooded by a marker watershed on the inverted blurred grey
+    values, so each ring voxel goes to the side it is brightest-connected to and the cut
+    lands at the darkest valley inside the ring (a joint or an occlusal gap). Bone the
+    flood cannot reach (no marker in its part of the leaf) keeps its vote.
+
+    Memory: everything after the contest test runs on the bounding box of the contested
+    leaves (seed distance map float64 8 B, markers int32 4 B, skimage watershed ~20-30 B
+    per voxel of that box); the contest test itself needs the seed distance map on the
+    bounding box of the bone.
+
+    Returns (keep_fg, info) with info = {'pieces', 'voxels', 'percent', 'changed_voxels'}.
+    """
+    from skimage.segmentation import watershed
+
+    leaf_map = leaf_of_basin.astype(labeled_basins.dtype, copy=False)
+    leaf = leaf_map[labeled_basins]          # leaf id per voxel (0 = background)
+    keep_fg = keep_basin[labeled_basins] & islands
+    n = int(leaf_of_basin.size)
+    info = {'pieces': 0, 'voxels': 0, 'percent': 0.0, 'changed_voxels': 0}
+
+    # Contest test 1: kept bone far outside the seed.
+    box = _padded_box(islands, 1)
+    if box is None:
+        return keep_fg, info
+    far_out = np.zeros(islands.shape, dtype=bool)
+    far_out[box] = ndimage.distance_transform_edt(~seed[box]) > CONTEST_DISTANCE_VOXELS
+    far_out &= keep_fg
+    far_kept = np.bincount(leaf[far_out], minlength=n)[:n]
+    del far_out
+    # Contest test 2: a substantial block of seed in a removed leaf.
+    seed_removed = np.bincount(leaf[seed & islands & ~keep_fg], minlength=n)[:n]
+    min_seed = max(1.0, RESCUE_MIN_SEED_PERCENT / 100.0 * float(seed_on_bone))
+    contested = (far_kept > 0) | (seed_removed >= min_seed)
+    contested[0] = False
+    if not contested.any():
+        return keep_fg, info
+    region = contested[leaf] & islands
+    del leaf
+
+    box = _padded_box(region, RECUT_RING_VOXELS + 1)
+    r_region = region[box]
+    r_seed = seed[box]
+    ring = ndimage.binary_dilation(r_seed, iterations=RECUT_RING_VOXELS)  # 6-connected, as the margin
+    markers = np.zeros(r_region.shape, dtype=np.int32)
+    markers[r_region & r_seed] = 1
+    markers[r_region & ~ring] = 2
+    del ring
+    # Inverted grey: bright bone floods first, the darkest voxels between the two markers
+    # are reached last and become the cut. (float32: blurred may be an unsigned type.)
+    elevation = -np.asarray(blurred[box], dtype=np.float32)
+    flooded = watershed(elevation, markers=markers, mask=r_region)
+    del elevation, markers
+    r_keep = keep_fg[box]
+    new_keep = np.where(flooded == 0, r_keep, flooded == 1) & r_region
+    changed = int(np.count_nonzero(new_keep != (r_keep & r_region)))
+    r_keep[r_region] = new_keep[r_region]   # r_keep is a view of keep_fg
+    voxels = int(np.count_nonzero(region))
+    info = {
+        'pieces': int(np.count_nonzero(contested)),
+        'voxels': voxels,
+        'percent': round(100.0 * voxels / max(int(np.count_nonzero(islands)), 1), 2),
+        'changed_voxels': changed,
+    }
+    return keep_fg, info
+
+
 # ======================================================================================
 # Plan (dry run) for one subject
 # ======================================================================================
@@ -706,8 +853,9 @@ def _plan_signature(settings, ref_src, elig):
             _file_signature(elig['inv_warp']), _file_signature(elig['fwd_warp']),
             _file_signature(elig['inv_mat']) if elig.get('inv_mat') else None,
         ],
-        'rules': [KEEP_FRACTION, MIXED_LOW, MIXED_HIGH, list(MIN_PIECE_LADDER), GREY_LEVELS, FINE_GREY_LEVELS,
-                  RESCUE_MIN_SEED_PERCENT],
+        'rules': [KEEP_FRACTION, MIXED_LOW, MIXED_HIGH, list(MIN_PIECE_LADDER), GREY_LEVELS,
+                  RESCUE_MIN_SEED_PERCENT, CONTEST_DISTANCE_VOXELS, RECUT_RING_VOXELS, 'single-blur',
+                  QC_OFF_BONE_DISTANCE_VOXELS, QC_MAX_OFF_BONE_SEED_PERCENT],
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
@@ -800,27 +948,25 @@ def _preview_png(intensity, keep_fg, removed_fg, threshold):
     return 'data:image/png;base64,' + base64.b64encode(buffer.getvalue()).decode('ascii')
 
 
-def _split_at_blur(data, threshold, blur, seed, settings, levels=GREY_LEVELS, base=None):
+def _split_at_blur(data, threshold, blur, seed, settings):
     """
-    One split attempt of the per-scan search: Clean mesh islands at this blur, the grey
-    tree, the seed-guided cut, and its QC. `base` reuses the islands of an earlier
-    attempt at the same blur (the finer grey sweep). Returns a dict holding the masks.
+    The split of one subject: Clean mesh islands at this blur, the grey tree, the
+    seed-guided cut (steps 2-4b), the re-cut of contested leaves (step 4c), and its QC.
+    Returns a dict holding the masks.
     """
     from .preprocessingTools import label_threshold_islands  # noqa: lazy (heavy module)
 
-    if base is None:
-        blurred, islands, labeled, sizes = label_threshold_islands(data, threshold, blur)
-    else:
-        blurred, islands = base['blurred'], base['islands']
-        labeled, n_islands = ndimage.label(islands)
-        sizes = label_sizes(labeled, n_islands)[1:]
+    blurred, islands, labeled, sizes = label_threshold_islands(data, threshold, blur)
     if seed.shape != islands.shape:
         raise RuntimeError(f'warped seed shape {seed.shape} != scan shape {islands.shape}')
-    hier = build_grey_hierarchy(labeled, sizes, blurred, threshold, levels=levels)  # relabels into basins
+    hier = build_grey_hierarchy(labeled, sizes, blurred, threshold)  # relabels into basins
     cut = seed_guided_cut(hier, labeled, seed, settings.get('reference_min_piece_percent'),
                           settings['tolerance_percent'])
-    keep_fg = cut['keep_basin'][labeled]
-    del labeled, hier
+    # Step 4c on the leaves of the chosen min piece size (merge order is cached).
+    leaves = leaf_roots(hier, cut['min_piece_percent'])
+    keep_fg, recut = recut_contested_pieces(labeled, leaves, cut['keep_basin'], islands, seed, blurred,
+                                            cut['seed_on_bone'])
+    del labeled, hier, leaves
 
     bone = int(np.count_nonzero(islands))
     kept = int(np.count_nonzero(keep_fg))
@@ -829,7 +975,6 @@ def _split_at_blur(data, threshold, blur, seed, settings, levels=GREY_LEVELS, ba
     seed_kept = int(np.count_nonzero(seed & keep_fg))
     recall = seed_kept / seed_on_bone if seed_on_bone else 0.0
     ratio = kept / seed_total if seed_total else 0.0
-    mixed = cut['mixed_voxels'] > QC_MAX_MIXED * max(cut['kept_voxels'], 1.0)
     flags = []
     if kept == 0:
         flags.append('nothing would be kept (the seed does not cover any piece of the scan)')
@@ -837,18 +982,33 @@ def _split_at_blur(data, threshold, blur, seed, settings, levels=GREY_LEVELS, ba
         flags.append(f'kept anatomy covers only {100 * recall:.0f}% of the reference seed on the bone')
     if seed_total and not (QC_VOLUME_RATIO[0] <= ratio <= QC_VOLUME_RATIO[1]):
         flags.append(f'kept bone is {ratio:.2f}x the reference seed volume')
-    if mixed:
-        flags.append(f"{cut['mixed_leaves']} piece(s) could not be split from mixed anatomy (decided by majority)")
+    off_bone = largest_off_bone_seed_percent(seed, islands)
+    if off_bone > QC_MAX_OFF_BONE_SEED_PERCENT:
+        flags.append(f'{off_bone:.1f}% of the reference anatomy lands on empty space in one block: the elastic '
+                     'registration missed part of this scan (anatomy there would be removed); check or redo its registration')
+    # No mixed-leaf flag since 2026-12-03: mixed leaves are contested and re-cut (step 4c).
     return {
-        'blur': float(blur), 'levels': int(levels), 'blurred': blurred, 'islands': islands,
-        'keep_fg': keep_fg, 'cut': cut, 'flags': flags, 'mixed': mixed,
+        'blur': float(blur), 'levels': int(GREY_LEVELS), 'blurred': blurred, 'islands': islands,
+        'keep_fg': keep_fg, 'cut': cut, 'recut': recut, 'flags': flags,
         'bone': bone, 'kept': kept, 'seed_total': seed_total, 'recall': recall, 'ratio': ratio,
     }
 
 
-def _attempt_rank(attempt):
-    """Better attempts rank higher: fewer QC flags, then more of the bone agreeing with the seed."""
-    return (-len(attempt['flags']), attempt['cut']['agreement_share'])
+def largest_off_bone_seed_percent(seed, islands):
+    """Largest connected block of seed farther than QC_OFF_BONE_DISTANCE_VOXELS from any
+    bone (6-connected growth of the bone), in % of the seed (QC, see the constant)."""
+    seed_total = int(np.count_nonzero(seed))
+    if not seed_total:
+        return 0.0
+    box = _padded_box(seed, QC_OFF_BONE_DISTANCE_VOXELS + 1)
+    near = ndimage.binary_dilation(islands[box], iterations=QC_OFF_BONE_DISTANCE_VOXELS)
+    far = seed[box] & ~near
+    del near
+    labels, n = ndimage.label(far)
+    if not n:
+        return 0.0
+    largest = int(label_sizes(labels, n)[1:].max())
+    return 100.0 * largest / seed_total
 
 
 def _attempt_row(attempt):
@@ -876,26 +1036,10 @@ def plan_subject(directory, elig, ref_src, seed_reference, settings, with_previe
     threshold = elig['pre_threshold']
     seed = warp_reference_seed(seed_reference, ref_src['image_path'], elig)
 
-    # Per-scan search (module docstring, step 4): start at the reference's blur, stop
-    # at the first split that passes QC, else keep the best of a few neighbour blurs.
-    # Only the best attempt's masks stay in memory.
-    best, tried = None, []
-    for blur in blur_candidates(settings):
-        attempt = _split_at_blur(data, threshold, blur, seed, settings)
-        tried.append(_attempt_row(attempt))
-        if best is None or _attempt_rank(attempt) > _attempt_rank(best):
-            best = attempt
-        del attempt
-        if not best['flags']:
-            break
-    if best['mixed']:
-        # Leaves still mixed: sample the threshold sweep 3x finer once, at the winning
-        # blur, so joints between close grey levels can separate.
-        fine = _split_at_blur(data, threshold, best['blur'], seed, settings, levels=FINE_GREY_LEVELS, base=best)
-        tried.append(_attempt_row(fine))
-        if fine['cut']['mixed_voxels'] < best['cut']['mixed_voxels']:
-            best = fine
-        del fine
+    # One split (fail fast, module docstring step 4c): the reference's blur, or the
+    # pinned one. 'tried' keeps its former list shape for the dialog and provenance.
+    best = _split_at_blur(data, threshold, split_blur(settings), seed, settings)
+    tried = [_attempt_row(best)]
     del data
 
     keep_fg, islands, cut = best['keep_fg'], best['islands'], best['cut']
@@ -930,6 +1074,11 @@ def plan_subject(directory, elig, ref_src, seed_reference, settings, with_previe
             # Step 4b: finest pieces given back from the removed side (rescue_seeded_pieces).
             'rescued_pieces': cut.get('rescued_pieces', 0),
             'rescued_voxels': int(cut.get('rescued_voxels', 0)),
+            # Step 4c: leaves the seed contested, re-cut on the grey values (recut_contested_pieces).
+            'contested_pieces': best['recut']['pieces'],
+            'recut_voxels': best['recut']['voxels'],
+            'recut_percent': best['recut']['percent'],
+            'recut_changed_voxels': best['recut']['changed_voxels'],
             'ladder': cut['ladder'],
             'tried': tried,
         },
@@ -996,11 +1145,43 @@ def _dice(a, b):
 
 
 # The registration quality numbers ElasticRegistrationView stores on the subject JSON.
-ELASTIC_METRIC_KEYS = ('elastic_dice', 'elastic_ncc', 'elastic_surface_distance', 'elastic_error')
+ELASTIC_METRIC_KEYS = ('elastic_dice', 'elastic_ncc', 'elastic_unmatched', 'elastic_surface_distance', 'elastic_error')
 METRICS_BACKUP_KEY = 'elastic_metrics_before_cleanup'
 
 
-def registration_quality_metrics(reference_volume, elastic_volume, reference_threshold, elastic_threshold, voxel_size):
+def reference_metric_side(reference_volume, reference_threshold, voxel_size):
+    """
+    The reference's half of registration_quality_metrics, computed once per run
+    (2026-12-04, Optimized registered cleanup): the float32 reference, its outer-shell
+    surface (0.3 blur, marching cubes at its threshold, alpaca outer mesh) and its sigma-1
+    blur. They depend only on the reference, which is the same for every scan and for both
+    the before and after measurements, so recomputing them (about 15 s per call on papps2,
+    two calls per scan) only repeated identical work. Returns a dict, or None for no volume.
+    The outer shell is None when its surface cannot be built (the surface distance then
+    falls back exactly as before).
+    """
+    if reference_volume is None:
+        return None
+    from skimage import measure
+    from .views import alpaca
+    from .parallelVolumeOps import gaussian_filter  # same arrays as scipy's, threaded
+
+    fixed = reference_volume.astype(np.float32, copy=False)
+    rt = float(reference_threshold)
+    side = {'fixed': fixed, 'threshold': rt, 'voxel_size': float(voxel_size), 'outer': None}
+    try:
+        fixed_s = gaussian_filter(fixed, 0.3)
+        v_f, f_f, _, _ = measure.marching_cubes(fixed_s, level=rt, spacing=(float(voxel_size),) * 3)
+        del fixed_s
+        side['outer'] = alpaca.get_outer_mesh(v_f, f_f[:, ::-1])
+    except Exception as exc:
+        print(f"Registered cleanup: reference surface failed ({exc}); surface distance will be stored as 1 - 0")
+    side['fixed_g'] = gaussian_filter(fixed, 1)
+    return side
+
+
+def registration_quality_metrics(reference_volume, elastic_volume, reference_threshold, elastic_threshold, voxel_size,
+                                 reference_side=None):
     """
     The four registration quality numbers, computed with the same steps as
     ElasticRegistrationView (views.py, "Measuring registration quality"):
@@ -1009,40 +1190,52 @@ def registration_quality_metrics(reference_volume, elastic_volume, reference_thr
                      keeps its threshold, so the Dice is read at that threshold (the
                      registration's path without Dice adjustment).
       elastic_ncc:   compute_union_mask_ncc (zero-mean NCC inside M | F).
+      elastic_unmatched: compute_unmatched_percentage (largest block of F farther than 3
+                     voxels from any of M, % of F).
       elastic_surface_distance: 1 - share of the outer-shell vertices of the elastic surface
                      farther than 6 voxels from the reference's outer shell (marching cubes
                      after a 0.3 blur, alpaca outer meshes), as calculate_surface_distance.
       elastic_error: |mean(Mg) - mean(Fg)| over the overlap of the sigma-1 blurred volumes
                      above the thresholds (intensity_mean_absolute_error).
+    reference_side (reference_metric_side, computed once per run) supplies the reference's
+    half; without it that half is computed here. Same numbers either way. The blurs use
+    parallelVolumeOps.gaussian_filter, which gives the same arrays as scipy's.
     """
-    from scipy.ndimage import gaussian_filter
     from skimage import measure
-    from .views import alpaca, compute_union_mask_ncc
+    from .views import alpaca, compute_union_mask_ncc, compute_unmatched_percentage
+    from .parallelVolumeOps import gaussian_filter
 
-    fixed = reference_volume.astype(np.float32, copy=False)
+    if (reference_side is None or reference_side['voxel_size'] != float(voxel_size)
+            or reference_side['threshold'] != float(reference_threshold)):
+        # The shared half only applies to the same spacing and threshold (it always does
+        # within one run: every subject is on the reference grid; checked anyway).
+        reference_side = reference_metric_side(reference_volume, reference_threshold, voxel_size)
+    fixed = reference_side['fixed']
     moving = elastic_volume.astype(np.float32, copy=False)
     rt, mt = float(reference_threshold), float(elastic_threshold)
     out = {
         'elastic_dice': _dice(moving > mt, fixed > rt),
         'elastic_ncc': float(compute_union_mask_ncc(fixed, moving, rt, mt)),
+        # Unmatched Percentage (2026-12-04), as ElasticRegistrationView stores it.
+        'elastic_unmatched': float(compute_unmatched_percentage(fixed, moving, rt, mt)),
     }
     try:
+        if reference_side['outer'] is None:
+            raise RuntimeError('no reference surface')
         spacing = (float(voxel_size),) * 3
-        fixed_s = gaussian_filter(fixed, sigma=0.3)
-        moving_s = gaussian_filter(moving, sigma=0.3)
+        moving_s = gaussian_filter(moving, 0.3)
         v_m, f_m, _, _ = measure.marching_cubes(moving_s, level=mt, spacing=spacing)
-        v_f, f_f, _, _ = measure.marching_cubes(fixed_s, level=rt, spacing=spacing)
-        del fixed_s, moving_s
+        del moving_s
         ov_m, of_m = alpaca.get_outer_mesh(v_m, f_m[:, ::-1])
-        ov_f, of_f = alpaca.get_outer_mesh(v_f, f_f[:, ::-1])
+        ov_f, of_f = reference_side['outer']
         distances = alpaca.calculate_landmark_distances(ov_m, ov_f, of_f)
         portion = float(np.sum(distances > 6 * float(voxel_size)) / len(distances))
     except Exception as exc:
         print(f"Registered cleanup: surface distance failed ({exc}); stored as 1 - 0, like the registration")
         portion = 0.0
     out['elastic_surface_distance'] = 1.0 - portion
-    fixed_g = gaussian_filter(fixed, sigma=1)
-    moving_g = gaussian_filter(moving, sigma=1)
+    fixed_g = reference_side['fixed_g']
+    moving_g = gaussian_filter(moving, 1)
     overlap = (moving_g > mt) & (fixed_g > rt)
     out['elastic_error'] = (
         float(abs(np.mean(moving_g[overlap]) - np.mean(fixed_g[overlap]))) if np.any(overlap) else 0.0
@@ -1065,7 +1258,8 @@ def _refresh_lossy_projection(lossy_path, lossy_data):
 
 
 def insert_cleanup_before_elastic(directory, elig, zero_pre, zero_elastic, provenance,
-                                  reference_volume=None, reference_threshold=None):
+                                  reference_volume=None, reference_threshold=None, reference_side=None,
+                                  gzip_threads=None):
     """
     The isolate-and-insert paradigm (MaskOutLabelsView) with a boolean zero mask:
       1. pin thresholds as shown, move the elastic edit E -> E+1 (sidecars, lossy rows,
@@ -1074,7 +1268,11 @@ def insert_cleanup_before_elastic(directory, elig, zero_pre, zero_elastic, prove
          E-1 segmentation mask and landmarks onto it;
       3. back up the elastic volumes (`.nii.backup.gz`) and zero `zero_elastic` in them;
       4. write the threshold of the masked edit (= E-1's) and the provenance.
-    Must run inside the subject's transaction. Returns the provenance written.
+    Must run inside the subject's transaction (possibly on a worker thread next to other
+    subjects, RegisteredCleanupApplyView). reference_side: the reference's half of the
+    registration metrics, computed once per run (reference_metric_side). gzip_threads: this
+    subject's share of the cores for the parallel .nii.gz writes (None = all).
+    Returns the provenance written.
     """
     name = elig['name']
     scan_dir = elig['scan_dir']
@@ -1100,8 +1298,8 @@ def insert_cleanup_before_elastic(directory, elig, zero_pre, zero_elastic, prove
     pre_data, to_saveable = _load_stored(pre_img)
     pre_data[zero_pre] = 0
     pre_data = to_saveable(pre_data)
-    atomic_nib_save(nib.Nifti1Image(pre_data, pre_img.affine, header=pre_img.header),
-                    os.path.join(scan_dir, f"{masked_stem}.nii.gz"))
+    atomic_nib_save_parallel(nib.Nifti1Image(pre_data, pre_img.affine, header=pre_img.header),
+                             os.path.join(scan_dir, f"{masked_stem}.nii.gz"), threads=gzip_threads)
     metadata = _load_json(json_path)
     voxel_size = metadata.get('voxel_size', 1.0)
     RegistrationTools().save_as_lossy_nifti(pre_data, voxel_size, json_path,
@@ -1140,12 +1338,15 @@ def insert_cleanup_before_elastic(directory, elig, zero_pre, zero_elastic, prove
                       and reference_volume.shape == data.shape)
         if measure_it:
             metrics['before'] = registration_quality_metrics(
-                reference_volume, data, reference_threshold, elastic_threshold, metadata.get('voxel_size', 1.0))
+                reference_volume, data, reference_threshold, elastic_threshold, metadata.get('voxel_size', 1.0),
+                reference_side=reference_side)
         data[zero] = 0
         if measure_it:
             metrics['after'] = registration_quality_metrics(
-                reference_volume, data, reference_threshold, elastic_threshold, metadata.get('voxel_size', 1.0))
-        atomic_nib_save(nib.Nifti1Image(to_saveable(data), img.affine, header=img.header), img_path)
+                reference_volume, data, reference_threshold, elastic_threshold, metadata.get('voxel_size', 1.0),
+                reference_side=reference_side)
+        atomic_nib_save_parallel(nib.Nifti1Image(to_saveable(data), img.affine, header=img.header), img_path,
+                                 threads=gzip_threads)
         if not is_full:
             _refresh_lossy_projection(img_path, data)
         del data
@@ -1193,11 +1394,15 @@ def insert_cleanup_before_elastic(directory, elig, zero_pre, zero_elastic, prove
     return record
 
 
-def apply_subject_cleanup(directory, elig, ref_src, seed_reference, settings, children=True, skip_flagged=False):
+def apply_subject_cleanup(directory, elig, ref_src, seed_reference, settings, children=True, skip_flagged=False,
+                          reference_volume=None, reference_side=None, gzip_threads=None):
     """
     Apply one subject (plan reused from the cache when its inputs did not change),
     then replay its masks on its linked children. Runs inside the caller's
-    subject_transaction(..., linked=True). Returns a result dict.
+    subject_transaction(..., linked=True), possibly on a worker thread next to other
+    subjects. reference_volume / reference_side are loaded / computed once per run by the
+    caller (read only here); without them they are loaded for this subject alone.
+    Returns a result dict.
     """
     name = elig['name']
     signature = _plan_signature(settings, ref_src, elig)
@@ -1224,8 +1429,8 @@ def apply_subject_cleanup(directory, elig, ref_src, seed_reference, settings, ch
     zero_elastic = ~carried_elastic if settings['mode'] == 'isolate' else carried_elastic
     del carried, carried_elastic
 
-    ref_img = nib.load(ref_src['image_path'])
-    reference_volume = nifti_voxels(ref_img)
+    if reference_volume is None:
+        reference_volume = nifti_voxels(nib.load(ref_src['image_path']))
     provenance = {
         'tool': 'registered_batch_cleanup',
         'mode': settings['mode'],
@@ -1245,8 +1450,8 @@ def apply_subject_cleanup(directory, elig, ref_src, seed_reference, settings, ch
     record = insert_cleanup_before_elastic(
         directory, elig, zero_pre, zero_elastic, provenance,
         reference_volume=reference_volume, reference_threshold=ref_src['threshold'],
+        reference_side=reference_side, gzip_threads=gzip_threads,
     )
-    del reference_volume
     result = {
         'scan_name': name,
         'status': 'success',
@@ -1269,7 +1474,8 @@ def apply_subject_cleanup(directory, elig, ref_src, seed_reference, settings, ch
                 'main_elastic_edit_after': record['elastic_edit'],
             })
             try:
-                c_record = insert_cleanup_before_elastic(directory, c_elig, zero_pre, zero_elastic, child_provenance)
+                c_record = insert_cleanup_before_elastic(directory, c_elig, zero_pre, zero_elastic, child_provenance,
+                                                         gzip_threads=gzip_threads)
                 result['linked_propagation'].append({'scan_name': child, 'status': 'success', 'edit': c_record['masked_edit']})
             except Exception as exc:
                 traceback.print_exc()
@@ -1282,6 +1488,19 @@ def apply_subject_cleanup(directory, elig, ref_src, seed_reference, settings, ch
 # ======================================================================================
 # Views
 # ======================================================================================
+
+def registered_cleanup_peak_bytes(eligs):
+    """Working memory of the largest runnable scan (REGISTERED_CLEANUP_BYTES_PER_VOXEL per
+    voxel of its edit before the elastic, from the NIfTI header); 0 when unknown."""
+    peak = 0
+    for elig in eligs:
+        try:
+            voxels = int(np.prod([int(n) for n in nib.load(elig['pre_path']).shape[:3]]))
+        except Exception:
+            return 0
+        peak = max(peak, voxels * REGISTERED_CLEANUP_BYTES_PER_VOXEL)
+    return peak
+
 
 def _cohort(directory, flag_filter, subjects=None):
     """Main scans of the cohort (no reference, no linked children), filtered."""
@@ -1411,6 +1630,8 @@ class RegisteredCleanupApplyView(APIView):
       (default true: scans whose split fails a QC check are left untouched and named).
       Plans each scan (or reuses a cached plan whose inputs did not change) and applies.
     Each subject (with its linked children) is one transaction.
+    Optimized (2026-12-04): several scans run at once (plan_scan_workers) and the progress
+    carries the resource tier for the "Optimized" capsule; results are the same as serial.
     """
 
     def post(self, request):
@@ -1429,34 +1650,93 @@ class RegisteredCleanupApplyView(APIView):
         except ValueError as exc:
             return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         settings = settings_from_request(data, ref_src['saved_settings'])
-        seed_reference = None
-        results = []
         total = len(names)
-        for idx, scan_name in enumerate(names):
-            _send_progress(idx / max(total, 1), scan_name,
-                           f'Cleaning {scan_name} and its elastic edit...', total, idx + 1)
+
+        # Eligibility first (cheap: metadata and file names), so the worker plan counts only
+        # the scans that will run, and skipped scans are reported in cohort order.
+        eligs = []
+        for scan_name in names:
             elig = subject_eligibility(directory, scan_name, reference)
             if elig['eligible']:
                 shape = tuple(nib.load(elig['elastic_path']).shape[:3])
                 if shape != ref_src['shape']:
                     elig = {'name': scan_name, 'eligible': False,
                             'reason': f"its elastic grid {shape} differs from the reference edit's grid {ref_src['shape']}"}
-            if not elig['eligible']:
-                results.append({'scan_name': scan_name, 'status': 'skipped', 'reason': elig['reason']})
-                continue
+            eligs.append(elig)
+        runnable = [e for e in eligs if e['eligible']]
+
+        # Optimized (2026-12-04): scans run side by side on threads, as Background Offset does
+        # (plan_scan_workers: cores, REGISTERED_CLEANUP_MAX_WORKERS, free RAM), and the run
+        # reports its tier for the "Optimized" progress capsule. Each scan's result is the same
+        # as in a serial run: every scan reads only shared, read-only inputs (seed, reference
+        # volume and metric side, computed once below) and writes only its own folder, inside
+        # its own transaction. AURORA_REGISTERED_CLEANUP_WORKERS=1 restores one at a time.
+        try:
+            shared = int(np.prod([int(n) for n in ref_src['shape'][:3]])) * \
+                REGISTERED_CLEANUP_SHARED_BYTES_PER_REFERENCE_VOXEL
+        except Exception:  # noqa: BLE001 - unknown: the per-scan formula still holds
+            shared = 0
+        workers, resource_tier = plan_scan_workers(
+            len(runnable), registered_cleanup_peak_bytes(runnable), REGISTERED_CLEANUP_MAX_WORKERS,
+            'AURORA_REGISTERED_CLEANUP_WORKERS', 'scan to clean', shared_bytes=shared)
+        print(f"Registered cleanup: {workers} scan(s) at a time ({resource_tier['level']}: {resource_tier['reason']})")
+        gzip_threads = max(1, (os.cpu_count() or 1) // max(1, workers))
+        from .preprocessingTools import _BackgroundBatchProgress  # noqa: lazy (heavy module)
+        progress = _BackgroundBatchProgress(total, resource_tier)
+        # One governed batch (pipeline/resourceGovernor.py): a scan only starts while the memory
+        # free at that moment still allows it, the run is measured, and a scan that runs out of
+        # memory beside others is rolled back by its transaction and run again alone.
+        governed = resourceGovernor.batch_for('registered_cleanup', workers, resource_tier, len(runnable))
+
+        shared = {}
+        if runnable:
+            # Shared, read-only inputs of every scan: loaded once instead of once per scan
+            # (the reference's metric side was computed twice per scan before).
+            _send_progress(0, ref_src['name'], 'Preparing the reference...', total, 0)
             try:
-                if seed_reference is None:
-                    seed_reference = reference_seed_volume(ref_src, settings['reference_blur'])
+                shared['seed_reference'] = reference_seed_volume(ref_src, settings['reference_blur'])
+                shared['reference_volume'] = nifti_voxels(nib.load(ref_src['image_path']))
+                voxel_size = _float_or(_load_json(runnable[0]['json_path']).get('voxel_size'), 1.0)
+                shared['reference_side'] = reference_metric_side(shared['reference_volume'], ref_src['threshold'],
+                                                                 voxel_size)
+            except Exception as exc:
+                traceback.print_exc()
+                return Response({'error': f'Could not prepare the reference {reference}: {exc}'},
+                                status=status.HTTP_400_BAD_REQUEST)
+
+        def run_one(elig):
+            scan_name = elig['name']
+            if not elig['eligible']:
+                return {'scan_name': scan_name, 'status': 'skipped', 'reason': elig['reason']}
+            progress.started(scan_name, f'Cleaning {scan_name} and its elastic edit...')
+            try:
                 # CRASH-SAFE PROTOCOL (see pipeline/crashSafety.py): everything written for this
                 # subject and its linked children is one transaction. A crash or an exception
                 # rolls back only this group; the subjects already finished stay done. New
                 # derivative files go inside this block, written with the atomic_* helpers.
                 with subject_transaction(directory, scan_name, 'registered_batch_cleanup', linked=True):
-                    results.append(apply_subject_cleanup(directory, elig, ref_src, seed_reference, settings,
-                                                         skip_flagged=skip_flagged))
+                    return apply_subject_cleanup(
+                        directory, elig, ref_src, shared['seed_reference'], settings, skip_flagged=skip_flagged,
+                        reference_volume=shared['reference_volume'], reference_side=shared['reference_side'],
+                        gzip_threads=gzip_threads)
             except Exception as exc:
+                if governed.retry_alone(exc):
+                    progress.retried()
+                    raise
                 traceback.print_exc()
-                results.append({'scan_name': scan_name, 'status': 'failed', 'reason': str(exc)})
+                return {'scan_name': scan_name, 'status': 'failed', 'reason': str(exc)}
+            finally:
+                if not governed.retrying():
+                    progress.finished()
+
+        with governed:
+            run_governed = governed.guard(run_one)
+            if workers <= 1:
+                results = [run_governed(e) for e in eligs]
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                    results = list(executor.map(run_governed, eligs))  # cohort order, as a serial run
+        shared.clear()
         _send_progress(1, '', 'Registered cleanup finished', total, total)
         return Response({
             'message': _apply_message(results, total),

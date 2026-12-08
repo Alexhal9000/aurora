@@ -68,7 +68,11 @@ class MarketPreviewView(_MarketView):
 
 
 class MarketCandidatesView(_MarketView):
-    """GET ?directory=: ReferenceAtlas edits and landmark files the open project can share."""
+    """GET ?directory=[&subject=]: atlas edits and landmark files the open project can share.
+
+    ``subject`` (optional) picks a scan that is an atlas built outside Aurora instead of
+    the promoted ReferenceAtlas (marketClient external atlases).
+    """
 
     def get(self, request):
         directory = request.query_params.get("directory") or ""
@@ -79,7 +83,11 @@ class MarketCandidatesView(_MarketView):
             scheme_id = resolve_request_scheme(request, directory)
         except LandmarkSchemeError as exc:
             return _error(exc)
-        return Response(marketClient.project_candidates(directory, scheme_id))
+        try:
+            return Response(marketClient.project_candidates(
+                directory, scheme_id, request.query_params.get("subject") or None))
+        except marketClient.MarketError as exc:
+            return _error(exc)
 
 
 class MarketUploadView(_MarketView):

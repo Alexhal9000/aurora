@@ -515,6 +515,12 @@ def _restart_soon(seconds: float = 1.5) -> None:
     def stop():
         time.sleep(seconds)
         logger.warning("Sharing settings changed: restarting this developer Aurora.")
+        try:
+            # Not a crash (see resourceGovernor.mark_clean_exit).
+            from pipeline import resourceGovernor
+            resourceGovernor.mark_clean_exit("sharing settings changed")
+        except Exception:  # noqa: BLE001 - the engine still exits
+            pass
         os._exit(RESTART_EXIT_CODE)
     threading.Thread(target=stop, name="aurora-dev-restart", daemon=True).start()
 

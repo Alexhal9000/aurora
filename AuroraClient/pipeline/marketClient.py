@@ -47,9 +47,9 @@ from AuroraClient import engineConfig
 
 from .aiModels.foundation_download import DownloadError, normalize_lab_origin
 from .atlas_paths import REFERENCE_ATLAS_SUBJECT, reference_atlas_dir
-from .editThresholds import normalize_threshold_edit_stem, resolve_edit_threshold
+from .editThresholds import resolve_edit_threshold
 # Landmark schemes: which of the project's landmark sets is offered / uploaded.
-from .landmarkSchemes import MAIN_SCHEME_ID, landmarks_filename, landmarks_suffix, strip_landmarks_suffix
+from .landmarkSchemes import MAIN_SCHEME_ID, landmarks_filename, list_schemes, scheme_exists
 
 logger = logging.getLogger(__name__)
 
@@ -283,58 +283,111 @@ def _read_json(path: Path) -> dict:
         return {}
 
 
-def _edit_volume(scan_dir: Path, stem: str) -> Optional[Path]:
-    for name in (f"{stem}.nii.gz", f"{stem.replace(REFERENCE_ATLAS_SUBJECT, REFERENCE_ATLAS_SUBJECT + '_lossy', 1)}.nii.gz"):
+def _edit_volume(scan_dir: Path, stem: str, subject: str = REFERENCE_ATLAS_SUBJECT) -> Optional[Path]:
+    for name in (f"{stem}.nii.gz", f"{stem.replace(subject, subject + '_lossy', 1)}.nii.gz"):
         path = scan_dir / name
         if path.is_file():
             return path
     return None
 
 
-def project_candidates(directory: str, scheme_id: str = MAIN_SCHEME_ID) -> dict:
-    """ReferenceAtlas edits (volume, threshold, landmark file + count) the user can share.
+# External atlases (2026-12-02, Alejandro): an atlas built outside Aurora (e.g. imported
+# from MINC) lives in the project as an ordinary scan, not as a promoted ReferenceAtlas.
+# It may still be shared, as an explicit exception: the person picks the scan, declares
+# where the atlas comes from and how many specimens it averages, and the lab marks the
+# item "Built outside Aurora" (origin "external") so nobody mistakes it for an Aurora-built
+# atlas with Aurora provenance (atlas_subjects, registrations).
+EXTERNAL_SOURCE_MAX = 1000
 
-    ``scheme_id`` (already validated by the view, landmarkSchemes.resolve_request_scheme)
-    picks which landmark scheme's files are counted; main keeps the legacy names.
+
+def _project_scans(directory: str) -> List[str]:
+    """Scans of the project (folders under extracted/ with their own <name>.json), sorted."""
+    extracted = Path(os.path.expanduser(directory)) / "extracted"
+    if not extracted.is_dir():
+        return []
+    names = []
+    for path in extracted.iterdir():
+        if (path.is_dir() and path.name != REFERENCE_ATLAS_SUBJECT and _STEM_RE.match(path.name)
+                and (path / f"{path.name}.json").is_file()):
+            names.append(path.name)
+    return sorted(names, key=str.lower)
+
+
+def _atlas_source(directory: str, subject: Optional[str]) -> tuple:
+    """(scan folder, subject name, origin) of the atlas source the person picked.
+
+    No subject (or ReferenceAtlas) = the promoted ReferenceAtlas, origin "aurora".
+    Any other subject must be an existing scan of the project, origin "external".
     """
-    scan_dir = Path(reference_atlas_dir(os.path.expanduser(directory)))
-    if not scan_dir.is_dir():
-        return {"reference_atlas": False, "edits": [],
-                "message": "This project has no ReferenceAtlas yet. Build and promote an atlas first."}
-    metadata = _read_json(scan_dir / f"{REFERENCE_ATLAS_SUBJECT}.json")
-    subjects = metadata.get("atlas_subjects")
-    stems = {REFERENCE_ATLAS_SUBJECT}
-    for path in scan_dir.iterdir():
-        name = path.name
-        if name.endswith(".nii.gz") and "_edit_" in name and "backup" not in name and "mask" not in name:
-            stems.add(normalize_threshold_edit_stem(name, REFERENCE_ATLAS_SUBJECT))
-        elif name.endswith(landmarks_suffix(scheme_id)):
-            stems.add(strip_landmarks_suffix(name, scheme_id))
-    edits = []
-    for stem in sorted(stems):
-        volume = _edit_volume(scan_dir, stem)
-        landmarks_path = scan_dir / landmarks_filename(stem, scheme_id)
-        count = None
-        if landmarks_path.is_file():
-            try:
-                data = json.loads(landmarks_path.read_text(encoding="utf-8"))
-                count = len(data) if isinstance(data, list) else None
-            except (OSError, ValueError):
-                count = None
-        threshold = resolve_edit_threshold(metadata, str(scan_dir), REFERENCE_ATLAS_SUBJECT, stem)
-        edits.append({
-            "edit": stem,
-            "has_volume": volume is not None,
-            "volume_bytes": volume.stat().st_size if volume else None,
-            "num_landmarks": count,
-            "threshold": threshold,
-        })
+    directory = os.path.expanduser(directory)
+    if not subject or subject == REFERENCE_ATLAS_SUBJECT:
+        return Path(reference_atlas_dir(directory)), REFERENCE_ATLAS_SUBJECT, "aurora"
+    if not _STEM_RE.match(subject) or subject not in _project_scans(directory):
+        raise MarketError("That scan is not part of this project.")
+    return Path(directory) / "extracted" / subject, subject, "external"
+
+
+def _latest_stem(directory: str, subject: str) -> str:
+    """Stem of the subject's newest edit (any kind), or the subject name when unedited."""
+    from .linkedScans import latest_edit_stem_any
+    return latest_edit_stem_any(os.path.expanduser(directory), subject)
+
+
+def _latest_landmark_sets(directory: str, scan_dir: Path, stem: str) -> List[dict]:
+    """One entry per landmark scheme that has a file on ``stem`` (main first)."""
+    sets = []
+    for scheme in list_schemes(os.path.expanduser(directory)):
+        path = scan_dir / landmarks_filename(stem, scheme["id"])
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            count = len(data) if isinstance(data, list) else None
+        except (OSError, ValueError):
+            count = None
+        if count:
+            sets.append({"scheme": scheme["id"], "scheme_name": scheme["name"], "num_landmarks": count})
+    return sets
+
+
+def project_candidates(directory: str, scheme_id: str = MAIN_SCHEME_ID, subject: Optional[str] = None) -> dict:
+    """What the atlas source can share: its LATEST edit only (volume, threshold) and that
+    edit's landmark files, one set per landmark scheme (Alejandro, 2026-12-02: earlier
+    edits are never offered; to share an earlier state, delete the newer edits first).
+
+    ``scheme_id`` is accepted for the view's validation but no longer narrows the list.
+    ``subject`` picks an external atlas scan instead of the promoted ReferenceAtlas.
+    ``scans`` always lists the project's scans so the dialog can offer the exception.
+    """
+    scans = _project_scans(directory)
+    has_reference = Path(reference_atlas_dir(os.path.expanduser(directory))).is_dir()
+    if not subject and not has_reference:
+        return {"reference_atlas": False, "edits": [], "landmark_sets": [], "scans": scans, "origin": None,
+                "message": "This project has no ReferenceAtlas yet. Build and promote an atlas first, "
+                           "or share a scan that is an atlas built outside Aurora."}
+    scan_dir, subject_name, origin = _atlas_source(directory, subject)
+    metadata = _read_json(scan_dir / f"{subject_name}.json")
+    subjects = metadata.get("atlas_subjects") if origin == "aurora" else None
+    latest = _latest_stem(directory, subject_name)
+    volume = _edit_volume(scan_dir, latest, subject_name)
+    threshold = resolve_edit_threshold(metadata, str(scan_dir), subject_name, latest)
     return {
-        "reference_atlas": True,
+        "reference_atlas": has_reference,
+        "origin": origin,
+        "subject": subject_name,
+        "scans": scans,
         "specimens": len(subjects) if isinstance(subjects, list) and subjects else None,
         "voxel_size": metadata.get("voxel_size"),
-        "edits": edits,
-        "landmark_scheme": scheme_id,
+        "latest_edit": latest,
+        # Kept as a one-entry list so the dialog's shape stays the same.
+        "edits": [{
+            "edit": latest,
+            "has_volume": volume is not None,
+            "volume_bytes": volume.stat().st_size if volume else None,
+            "threshold": threshold,
+        }],
+        "landmark_sets": [dict(entry, threshold=threshold)
+                          for entry in _latest_landmark_sets(directory, scan_dir, latest)],
     }
 
 
@@ -369,41 +422,71 @@ def _decode_pages(pages: List[str]) -> List[bytes]:
 def start_upload(request_body: dict, scheme_id: str = MAIN_SCHEME_ID):
     """Validate what the dialog sent, then upload in the background (status_payload).
 
-    ``scheme_id`` (validated by the view) is the landmark scheme whose files are
-    gathered for the landmark sets; the uploaded file is still ``landmarks.json``.
+    Every landmark set names its own scheme (``landmark_sets[].scheme``, main when left
+    out); ``scheme_id`` from the view is no longer used for the files and is kept only so
+    the view's request validation stays the same. The uploaded file is still ``landmarks.json``.
     """
     token = str(request_body.get("token") or "")
     origin = _origin(str(request_body.get("lab_origin") or ""))
     _auth(token)
     directory = os.path.expanduser(str(request_body.get("directory") or ""))
-    scan_dir = Path(reference_atlas_dir(directory))
+    # External atlases: "atlas_subject" names a scan of the project (an atlas built outside
+    # Aurora); empty = the promoted ReferenceAtlas, as before.
+    scan_dir, subject_name, atlas_origin = _atlas_source(directory, str(request_body.get("atlas_subject") or ""))
     if not scan_dir.is_dir():
         raise MarketError("This project has no ReferenceAtlas.")
+    # Only the latest edit is shared (Alejandro, 2026-12-02): its volume is the atlas and
+    # its landmark files (one per scheme) are the landmark sets. Sharing an earlier state
+    # means deleting the newer edits in Aurora first.
+    latest = _latest_stem(directory, subject_name)
     mode = request_body.get("mode")
     if mode not in ("new_atlas", "add_landmarks"):
         raise MarketError("Unknown upload type.")
     pages = _decode_pages(request_body.get("report_pages"))
-    metadata = _read_json(scan_dir / f"{REFERENCE_ATLAS_SUBJECT}.json")
+    metadata = _read_json(scan_dir / f"{subject_name}.json")
 
     sources: Dict[str, Path] = {}
     payload: Dict[str, Any] = {"mode": mode}
     if mode == "new_atlas":
-        stem = str(request_body.get("atlas_edit") or REFERENCE_ATLAS_SUBJECT)
-        if not _STEM_RE.match(stem):
-            raise MarketError("Unknown atlas edit.")
-        volume = _edit_volume(scan_dir, stem)
+        stem = latest
+        if request_body.get("atlas_edit") not in (None, "", latest):
+            raise MarketError("Only the latest edit can be shared. Reopen the Share tab to refresh it.")
+        volume = _edit_volume(scan_dir, stem, subject_name)
         if volume is None:
-            raise MarketError("The selected atlas edit has no volume file.")
+            raise MarketError("The latest edit has no volume file (a mesh-only edit cannot be shared as an atlas).")
         sources["atlas"] = volume
-        subjects = metadata.get("atlas_subjects")
         atlas_in = request_body.get("atlas") if isinstance(request_body.get("atlas"), dict) else {}
         payload["collection"] = request_body.get("collection")
         payload["atlas"] = {
             "title": atlas_in.get("title", ""),
             "description": atlas_in.get("description", ""),
-            "threshold": resolve_edit_threshold(metadata, str(scan_dir), REFERENCE_ATLAS_SUBJECT, stem),
-            "specimens": len(subjects) if isinstance(subjects, list) and subjects else None,
+            "threshold": resolve_edit_threshold(metadata, str(scan_dir), subject_name, stem),
+            "origin": atlas_origin,
         }
+        if atlas_origin == "aurora":
+            # Aurora-built: the specimen count comes from the atlas's own record.
+            subjects = metadata.get("atlas_subjects")
+            payload["atlas"]["specimens"] = len(subjects) if isinstance(subjects, list) and subjects else None
+        else:
+            # Built outside Aurora: the person declares the source and specimen count
+            # (the lab validates both again). When how the atlas was built is unknown
+            # (Alejandro, 2026-12-02), both may be left out, but that must be stated
+            # explicitly (formation_unknown) so downloaders are told so.
+            formation_unknown = atlas_in.get("formation_unknown") is True
+            source = str(atlas_in.get("source") or "").strip()
+            specimens = atlas_in.get("specimens")
+            if not source and not formation_unknown:
+                raise MarketError("Say where this atlas comes from, or mark how it was built as unknown.")
+            if len(source) > EXTERNAL_SOURCE_MAX:
+                raise MarketError(f"The atlas source is too long (up to {EXTERNAL_SOURCE_MAX} characters).")
+            if specimens is None and formation_unknown:
+                pass
+            elif isinstance(specimens, bool) or not isinstance(specimens, int) or not 1 <= specimens <= 100000:
+                raise MarketError("Give the number of specimens the atlas averages, or mark how it was built as unknown.")
+            if atlas_in.get("rights_confirmed") is not True:
+                raise MarketError("Confirm that you may share this atlas under the chosen licence.")
+            payload["atlas"].update({"source": source, "specimens": specimens, "rights_confirmed": True,
+                                     "formation_unknown": formation_unknown})
     else:
         parent = str(request_body.get("parent_atlas") or "")
         if not _UUID_RE.match(parent):
@@ -414,13 +497,17 @@ def start_upload(request_body: dict, scheme_id: str = MAIN_SCHEME_ID):
     if not isinstance(sets_in, list) or len(sets_in) > 10:
         raise MarketError("Choose up to 10 landmark sets.")
     payload["landmark_sets"] = []
+    seen_schemes = set()
     for k, entry in enumerate(sets_in, start=1):
-        stem = str((entry or {}).get("edit") or "")
-        if not _STEM_RE.match(stem):
-            raise MarketError(f"Landmark set {k}: unknown edit.")
-        path = scan_dir / landmarks_filename(stem, scheme_id)
+        # Each set is one landmark scheme of the latest edit (main = legacy file names).
+        set_scheme = str((entry or {}).get("scheme") or MAIN_SCHEME_ID)
+        if not scheme_exists(directory, set_scheme) or set_scheme in seen_schemes:
+            raise MarketError(f"Landmark set {k}: unknown landmark scheme.")
+        seen_schemes.add(set_scheme)
+        stem = latest
+        path = scan_dir / landmarks_filename(stem, set_scheme)
         if not path.is_file():
-            raise MarketError(f"Landmark set {k}: this edit has no landmarks.")
+            raise MarketError(f"Landmark set {k}: the latest edit has no landmarks in this scheme.")
         try:
             count = len(json.loads(path.read_text(encoding="utf-8")))
         except (OSError, ValueError, TypeError):
@@ -429,7 +516,7 @@ def start_upload(request_body: dict, scheme_id: str = MAIN_SCHEME_ID):
         payload["landmark_sets"].append({
             "title": entry.get("title", ""),
             "description": entry.get("description", ""),
-            "threshold": resolve_edit_threshold(metadata, str(scan_dir), REFERENCE_ATLAS_SUBJECT, stem),
+            "threshold": resolve_edit_threshold(metadata, str(scan_dir), subject_name, stem),
             "num_landmarks": count,
             "definitions": entry.get("definitions") or [],
             "replaces": entry.get("replaces") or None,

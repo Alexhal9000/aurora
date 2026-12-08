@@ -13,6 +13,8 @@ Method (Jena, Chaudhari & Gee, Nature Communications 2026; FireANTs 1.5):
      view's "Affine initialization" toggle is on. It replaces the ANTs affine
      field used by the ANTs path, so both pipelines start from the same kind of
      prior (the rigid pose is already applied upstream by Align to reference).
+     Since 2026-12-07 it mirrors the ANTs affine: global correlation, never masked,
+     optimized in field-of-view units (see _run_affine_init and the block above it).
   2. Deformable registration: ``SyNRegistration`` (symmetric, both images move to
      a midpoint, default) or ``GreedyRegistration`` (moving image only), on a
      coarse-to-fine pyramid. Updates are compositive (small diffeomorphic steps);
@@ -43,21 +45,30 @@ GPU memory: three tiers (Aurora 2026-11-27; benchmark and equivalence checks in
      and Adam, with the Gaussian image pyramid (their FFT downsampling is switched off,
      gpuElasticLean.gaussian_image_pyramid, 2026-11-30: it caused most of the extra
      roughness). Offered only when pipeline/fusedOpsCheck.py's self-test passes on this
-     GPU. Off by default (owner's decision 2026-11-27: smooth over fast): about 2x faster
-     with ~20% less optimization memory and equal or slightly better Dice/NCC, but the
-     fused CC's approximate gradient still gives about 30% higher SD log|J| than the
-     default path. Automatic mode uses them only when full resolution fits with them and
-     not on the lean path. Recorded per subject and locked for the whole batch.
-     Never with "Use mask": FireANTs' fused CC in masked mode gave one-sided, poor
-     registrations (2026-11-27, n=18), so a masked batch always runs tier 1 and
-     records fused_skipped_reason.
+     GPU. On by default since 2026-12-01 (FUSED_KERNELS_DEFAULT_ON, owner's decision):
+     with the FireANTs PR #117 gradient scaling (gpuElasticLean.fused_cc_gradient_fix)
+     the fused path is as smooth and accurate as the lean path at 2-3.6x the speed and
+     with less optimization memory. (2026-11-27 to 2026-12-01 it was off by default: the
+     unscaled fused gradient gave ~30% higher SD log|J|.) Recorded per subject and
+     locked for the whole batch.
+     With "Use mask" since 2026-12-03 (masked_fused_supported). From 2026-11-27 a masked
+     batch always ran tier 1 (fused_skipped_reason = MASKED_FUSED_SKIP_REASON), because
+     FireANTs' fused CC in masked mode converged one-sided (n=18). Cause: the fused CC
+     backward returns the gradient / k^3; in masked mode (reduction "none", weighted mean
+     over the mask) the per-voxel gradient fell far below Adam's eps and the optimizer
+     stalled. fused_cc_gradient_fix rescales a "none" backward by k^3. Re-check
+     2026-12-03, subject 135 (diag_heatmap/diag_masked_fix_results.jsonl): masked fused
+     with the fix NCC 0.920, mean reference-surface distance 0.016 mm, SD log|J| 0.107;
+     lean masked 0.908 / 0.019 mm / 0.277; masked fused without the fix 0.805 / 0.035 mm
+     / 0.296. Only when the fix applies or upstream already scales the gradient;
+     otherwise a masked batch still runs tier 1 as before.
   3. Optional "Downscale to fit GPU" (``downscale_to_fit``, default off): when the
      full grid does not fit, one shrink factor (trilinear, grid_mode zoom with
      spacing / factor, like the view's 512^3 shrink) is chosen ONCE for the batch, so
      every subject is registered at the same voxel size.
 
 The plan (plan_gpu_elastic_batch) is made once per batch from the registration grid:
-budget = free VRAM - 1 GB, need = voxels x measured peak bytes per voxel of the
+budget = free VRAM - VRAM_RESERVE_BYTES (2 GB), need = voxels x measured peak bytes per voxel of the
 active tier (the larger of optimization and warp export, measured as PyTorch's
 reserved memory, so allocator fragmentation is included). If the full grid does not
 fit and downscaling is off, the view answers 400 before anything runs. A CUDA
@@ -74,6 +85,7 @@ ANTs SyN (see pipeline/torchCompute.py).
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import os
 import tempfile
@@ -83,6 +95,11 @@ from typing import Callable, Dict, Optional, Sequence
 import numpy as np
 
 from .torchCompute import compute_provenance
+
+# FireANTs 1.5.0 imports POSIX-only fcntl; make it importable on Windows (fireantsCompat.py).
+from .fireantsCompat import install_fireants_windows_shim
+
+install_fireants_windows_shim()
 
 # Pyramid defaults (FireANTs README brain example: scales 4/2/1, 200/100/50, lr 0.5).
 # One extra coarse level (8) because Aurora grids are often 300-500 voxels a side.
@@ -102,8 +119,8 @@ LEGACY_VOXEL_CAP = 134_217_728   # 512^3: treated as "no cap"
 # SyN, unmasked CC), measured on an RTX 5070 Ti with FireANTs 1.5.0 on a
 # 320x293x661 micro-CT pair (benchmark 2026-11-27). They are PyTorch's *reserved*
 # peaks (allocated peak x 1.16 lean, x 1.24 fused), so the caching allocator's
-# fragmentation is included and no extra slack factor is applied; the fixed 1 GB
-# reserve below covers the desktop and other GPU users.
+# fragmentation is included and no extra slack factor is applied; the fixed
+# VRAM_RESERVE_BYTES reserve below covers the desktop and other GPU users.
 #   lean  optimization: 10.17 GiB allocated / 11.82 GiB reserved for 62.0 M voxels
 #   lean  warp export : 8.10 GiB allocated (slab inverse, optimizer state released)
 #   fused optimization: 8.79 GiB allocated / 10.89 GiB reserved for 62.0 M voxels
@@ -146,7 +163,18 @@ PLAN_MASK_EXTRA_BYTES_PER_VOXEL = 24
 # max 0.13 mm, same time). Peak B/voxel at the finest level, optimization / export: fused
 # 152/108 -> 104/84 -> 80/84, standard 175/132 -> 123/105 -> 91/96, masked 192/144 -> 142/116 ->
 # 105/99. Deeper levels are not built (MAX_SWAP_LEVEL).
-# Masked runs always use the lean tier. Non-CC similarities use the NON_CC per-voxel figure
+# Masked fused runs (allowed since 2026-12-03, masked_fused_supported): MEASURED 2026-12-04
+# (bench ram_swap/masked_fused_probe.py -> masked_fused.jsonl, fit_masked_fused.py ->
+# masked_fused_fit.json): engine path exactly (_run_gpu_elastic_registration_once, fused
+# kernels + fused_cc_gradient_fix, the view's fixed mask, engine swap forced via the plan, no OOM
+# retry), skull pair 13.4-120.9 M voxels, 12 runs + 2 OOM rows (level 0 at 82.4 M, level 1 at
+# 120.9 M on 16 GB, both as the fit predicts). GPU fits exactly linear (max error 0.001 GB).
+# Peak B/voxel optimization / export: 172/120 -> 124/96 -> 100/88. The papps2 OOM grid
+# (664x384x472 = 120.3 M, and 706x408x502 shrunk 0.940 through the Downscale path) measured
+# 11.22 GB allocated at level 2, as the fit gives: the earlier estimate (fused + lean mask cost,
+# 94.4 B/voxel) planned 11.79 GB with the 1.10 factor where the measured model asks 12.35 GB.
+# _add_masked_fused_estimates (below) is kept only for a level without a measured entry.
+# Non-CC similarities use the NON_CC per-voxel figure
 # on the lean path (not measured; upper estimate). a in bytes, b in bytes per voxel.
 _GIB = 1024 ** 3
 GPU_MEMORY_MODEL = {
@@ -161,6 +189,10 @@ GPU_MEMORY_MODEL = {
         ("fused", 2, False): {"optimization": (0.015 * _GIB, 80.0), "warp_export": (0.122 * _GIB, 84.3)},
         ("lean", 2, False): {"optimization": (0.119 * _GIB, 90.8), "warp_export": (0.149 * _GIB, 96.0)},
         ("lean", 2, True): {"optimization": (0.245 * _GIB, 105.2), "warp_export": (0.349 * _GIB, 99.4)},
+        # Masked fused, measured 2026-12-04 (12 runs, 13.4-120.9 M voxels, max fit error 0.001 GB):
+        ("fused", 0, True): {"optimization": (0.016 * _GIB, 172.0), "warp_export": (0.150 * _GIB, 120.0)},
+        ("fused", 1, True): {"optimization": (0.015 * _GIB, 124.0), "warp_export": (0.149 * _GIB, 96.0)},
+        ("fused", 2, True): {"optimization": (0.016 * _GIB, 100.0), "warp_export": (0.149 * _GIB, 88.0)},
     },
     "ram": {    # (tier, swap level, masked): (a, b), engine-process growth
         ("fused", 0, False): (1.340 * _GIB, 80.6),
@@ -172,21 +204,72 @@ GPU_MEMORY_MODEL = {
         ("fused", 2, False): (1.539 * _GIB, 148.8),
         ("lean", 2, False): (0.998 * _GIB, 162.0),
         ("lean", 2, True): (1.072 * _GIB, 159.9),
+        # Masked fused, measured 2026-12-04 (max fit error 1.33 GB = 8.1 % at level 2, 1.01 GB at
+        # level 1; RSS sampling scatter, covered by RAM_RESERVE_BYTES):
+        ("fused", 0, True): (1.457 * _GIB, 69.8),
+        ("fused", 1, True): (0.856 * _GIB, 173.1),
+        ("fused", 2, True): (1.404 * _GIB, 154.6),
     },
     # mi / mse (FireANTs' full-volume losses, lean path): not measured, upper estimate.
     "non_cc_vram": 272,
     "fitted": {"date": "2026-12-01", "runs": 22, "voxels_m": [13.4, 120.9],
                "gpu": "RTX 5070 Ti 16 GB", "fireants": "1.5.0",
                "max_error_gb": {"vram": 0.13, "ram": 0.71},
-               "bench": "fireants_fullres_bench_20261127/ram_swap"},
+               "bench": "fireants_fullres_bench_20261127/ram_swap",
+               # 2026-12-04: masked fused entries measured (masked_fused.jsonl, 12 runs).
+               "masked_fused": {"date": "2026-12-04", "runs": 12, "voxels_m": [13.4, 120.9],
+                                "max_error_gb": {"vram": 0.001, "ram": 1.33}}},
 }
+
+
+# Masked fused CC's own optimization cost (2026-12-04, provisional, bytes per voxel, allocated):
+# the estimate below (fused + the lean tier's mask cost) misses what FireANTs' masked fused CC
+# keeps that the slab CC never holds at full volume: a 5-channel float32 intermediate
+# (2.24 GiB = 120.3 M x 20 B in the OOM below), the per-voxel loss map, its gradient and the
+# mask-weighted product. Evidence: papps2 brach_12 -> brach_11, Downscale Finer (swap level 2),
+# 664x384x472 = 120.3 M voxels: planned 11.79 GB, OOM with 13.35 GiB in use asking 2.24 GiB more
+# (RTX 5070 Ti) -> at least ~32 B/voxel more than estimated. 40 leaves room until the
+# (fused, level, True) entries are measured with the mem_model sweep; a measured entry replaces it.
+# 2026-12-04: MEASURED (see GPU_MEMORY_MODEL), so this provisional margin is retired (0). The
+# measurement put masked fused level 2 at 100 B/voxel allocated (the estimate without the margin
+# was 94.4, with it 134.4): with it the papps2 plan needs 12.35 GB > its 11.82 GB budget, so
+# Downscale shrinks further instead of running into the OOM. Only used by _add_masked_fused_estimates for a level
+# without a measured entry (none at MAX_SWAP_LEVEL 2).
+MASKED_FUSED_EXTRA_OPT_BYTES_PER_VOXEL = 0.0
+
+
+def _add_masked_fused_estimates(model):
+    """
+    Fill GPU_MEMORY_MODEL's ("fused", level, True) entries (2026-12-03, ESTIMATE, not measured):
+    fused unmasked + (lean masked - lean unmasked) at the same swap level, per phase for the
+    VRAM (a and b separately) and for the engine RAM. The mask channel and the masked loss's
+    extra arrays are assumed to cost the same on both tiers. A measured entry is never replaced.
+    Differences below zero are clipped to 0 (the mask never makes a run lighter).
+    """
+    for level in range(MAX_SWAP_LEVEL + 1):
+        fused, lean, lean_m = ("fused", level, False), ("lean", level, False), ("lean", level, True)
+        key = ("fused", level, True)
+        if key not in model["vram"] and all(k in model["vram"] for k in (fused, lean, lean_m)):
+            model["vram"][key] = {
+                phase: tuple(model["vram"][fused][phase][i]
+                             + max(0.0, model["vram"][lean_m][phase][i] - model["vram"][lean][phase][i])
+                             + (MASKED_FUSED_EXTRA_OPT_BYTES_PER_VOXEL if (phase == "optimization" and i == 1) else 0.0)
+                             for i in (0, 1))
+                for phase in ("optimization", "warp_export")
+            }
+        if key not in model["ram"] and all(k in model["ram"] for k in (fused, lean, lean_m)):
+            model["ram"][key] = tuple(model["ram"][fused][i]
+                                      + max(0.0, model["ram"][lean_m][i] - model["ram"][lean][i])
+                                      for i in (0, 1))
+
+
 # Allocated -> what the caching allocator needs under a real limit (fragmentation). Cap search
 # 2026-12-01 (run_caps.sh -> mem_caps.jsonl: torch.cuda.set_per_process_memory_fraction at
 # 1.05 / 1.10 / 1.15 / 1.25 x the allocated peak, a run counting only without an OOM retry and
 # with the warp export on the GPU): all 8 paths (fused / lean, swap 0 / 1, mask, 50 and 62 M
 # voxels) ran cleanly at 1.05x, reserved peak under the cap <= 1.050x allocated, no slowdown.
 # The morning prototype (fused swap, 62 M voxels) failed at 6.5 GB = 1.08x, so 1.10 is used;
-# VRAM_RESERVE_BYTES (1 GB) covers the fit error (<= 0.13 GB) and the desktop.
+# VRAM_RESERVE_BYTES (2 GB since 2026-12-07) covers the fit error (<= 0.13 GB) and the desktop.
 VRAM_ALLOCATOR_FACTOR = 1.10
 # Aurora's own CPU-side RAM per scan (views.ElasticRegistrationView after the registration), a + b x N
 # at the full registration grid. Measured 2026-12-01 (bench ram_swap/view_ram_probe.py ->
@@ -200,6 +283,9 @@ VIEW_RAM = (int(0.5 * 1024 ** 3), 64)
 # Deepest RAM swap level built (gpuElasticLean): 1 = Adam moments in pinned RAM, 2 = also the
 # in-place / released buffers (see GPU_MEMORY_MODEL).
 MAX_SWAP_LEVEL = 2
+# Masked fused entries of the memory model: measured since 2026-12-04 (levels 0-2), so this
+# fills nothing today; kept for a deeper swap level added before it is measured.
+_add_masked_fused_estimates(GPU_MEMORY_MODEL)
 # Host RAM kept back (owner's rule, 2026-12-01: absolute reserves, not percentages): the plan
 # uses the RAM available now (what other programs use is already excluded) minus a fixed
 # RAM_RESERVE_BYTES = 4 GB: the fitted RAM model's largest error (0.71 GB engine) plus the view
@@ -219,8 +305,12 @@ SWAP_PINNED_BYTES_PER_VOXEL = {0: 0, 1: 48, 2: 48}
 # 1.08 / 1.17 / 1.11.
 SWAP_TIME_FACTOR = {("fused", 1): 1.3, ("lean", 1): 1.1, ("fused", 2): 1.3, ("lean", 2): 1.2}
 
-# Free VRAM kept back from every plan (the owner's rule: free VRAM - 1 GB).
-VRAM_RESERVE_BYTES = 1024 ** 3
+# Free VRAM kept back from every plan (the owner's rule: free VRAM - reserve).
+# 2026-12-07: raised from 1 GB to 2 GB (owner's choice) after two papps2 OOMs at the start of
+# pass 2. A replay verified the plan and the inter-pass cleanup; about 1.3 GB grew outside the
+# plan (other GPU users / driver), and 1 GB left no room for it. Downscale to fit shrinks about
+# 3 % more per axis on a 16 GB card. Older plans keep their recorded reserve_gb.
+VRAM_RESERVE_BYTES = 2 * 1024 ** 3
 # Below this the grid would be too coarse to be useful; refuse instead.
 MIN_PLANNED_VOXELS = 64 ** 3
 
@@ -231,7 +321,8 @@ OOM_RETRIES = 2
 
 TIER_LEAN = "lean"
 TIER_FUSED = "fused"
-# Stored in the plan / engine result when "Use mask" forces the lean tier.
+# Stored in the plan / engine result when "Use mask" forces the lean tier (since 2026-12-03
+# only when masked_fused_supported() is False, i.e. the fused CC gradient fix cannot apply).
 MASKED_FUSED_SKIP_REASON = "masked CC unsupported by fused kernels"
 TIER_LABELS = {
     TIER_LEAN: "lean PyTorch path (slab-checkpointed CC and warp export)",
@@ -489,7 +580,9 @@ def gpu_elastic_memory(n_vox, tier, opts, masked, swap_level=0, registration_vox
     n = float(n_vox)
     full = float(registration_voxels or n_vox)
     masked = bool(masked)
-    tier = TIER_FUSED if (tier == TIER_FUSED and not masked) else TIER_LEAN
+    # Masked fused (2026-12-03): its own (estimated) entries; lean when the fused path cannot
+    # take a mask here (masked_fused_supported False: the run itself would fall back to lean).
+    tier = TIER_FUSED if (tier == TIER_FUSED and (not masked or masked_fused_supported())) else TIER_LEAN
     level = int(swap_level)
     key = (tier, level, masked)
     if key not in m["vram"]:
@@ -517,9 +610,18 @@ def host_ram_budget():
     try:
         import psutil
 
-        vm = psutil.virtual_memory()
-        budget = max(0, int(vm.available) - RAM_RESERVE_BYTES)
-        return int(vm.available), budget, int(PINNED_RAM_FRACTION * vm.available)
+        available = int(psutil.virtual_memory().available)
+        try:
+            # The engine's one definition of free memory (pipeline/resourceGovernor.py).
+            from pipeline import resourceGovernor
+
+            memory = resourceGovernor.host_memory()
+            if memory is not None:
+                available = int(memory["available"])
+        except Exception:  # noqa: BLE001 - the plain reading above stands
+            pass
+        budget = max(0, available - RAM_RESERVE_BYTES)
+        return available, budget, int(PINNED_RAM_FRACTION * available)
     except Exception:  # noqa: BLE001
         return None, None, None
 
@@ -650,6 +752,10 @@ def gpu_free_vram(device):
         # from earlier runs in this engine process; hand it back first.
         import torch
 
+        # gc.collect first (2026-12-04): GPU tensors held only by reference cycles (an earlier
+        # FireANTs run in this process, see _run_gpu_elastic_registration_once) are freed, so the
+        # free figure is what a run can really use.
+        gc.collect()
         torch.cuda.empty_cache()
         free_total = gpu_free_and_total_bytes(device)
         if free_total:
@@ -669,7 +775,51 @@ def fused_kernels_available(device):
         status = fused_ops_status(device)
     except Exception as exc:  # noqa: BLE001
         status = {"available": False, "reason": f"fused-kernel check failed: {exc}"}
-    return bool(status.get("available")) and fused_kernels_active(), status
+    active = fused_kernels_active()
+    if status.get("available") and not active:
+        # Self-test passed but FireANTs in this process was imported with the interpolator off
+        # (USE_FFO false at its import). Say so: the plan's skip reason used to read "fused kernels
+        # unavailable: fused kernels passed the self-test" (2026-12-07).
+        status = {**status, "reason": "fused kernels passed the self-test, but FireANTs in this process "
+                                      "is not routed to them (USE_FFO was off when FireANTs loaded)"}
+    return bool(status.get("available")) and active, status
+
+
+def masked_fused_supported():
+    """
+    True when "Use mask" may run on the fused kernels (2026-12-03): the PR #117 gradient
+    scaling (gpuElasticLean.fused_cc_gradient_fix) will be applied in the run, or upstream
+    FireANTs already scales the fused LNCC gradient. False otherwise (fused LNCC not
+    importable, check failed): masked batches then keep the lean tier (MASKED_FUSED_SKIP_REASON).
+
+    Why the fix matters for masks: FireANTs' fused CC backward returns the gradient / k^3; in
+    masked mode (reduction "none", weighted mean over the mask) the per-voxel gradient fell
+    far below Adam's eps (1e-8) and the optimizer stalled, which gave the one-sided masked
+    registrations of 2026-11-27. The fix rescales a "none" backward by k^3. Re-check
+    2026-12-03 (subject 135, ~/Documents/fireants_fullres_bench_20261127/diag_heatmap/
+    diag_masked_fix_results.jsonl): masked fused + fix NCC 0.920, mean reference-surface
+    distance 0.016 mm, SD log|J| 0.107; lean masked 0.908 / 0.019 mm / 0.277; masked fused
+    without the fix 0.805 / 0.035 mm / 0.296.
+    """
+    global _MASKED_FUSED_OK
+    if _MASKED_FUSED_OK:
+        return True   # the installed FireANTs does not change within a process
+    try:
+        from .gpuElasticLean import _fused_grad_fix_status
+
+        needed, reason = _fused_grad_fix_status()
+    except Exception:  # noqa: BLE001 - FireANTs / fused ops missing: no masked fused
+        return False
+    # needed: the fix is applied inside the run. Not needed: either upstream already scales the
+    # gradient (fine) or the fused LNCC is not importable (not supported); the reason tells which.
+    ok = bool(needed) or str(reason).startswith("upstream FireANTs already scales")
+    # Only a positive answer is cached (the planner calls this in loops; inspect.getsource is
+    # not free); a negative one is re-checked, so an early call before FireANTs loads is harmless.
+    _MASKED_FUSED_OK = ok
+    return ok
+
+
+_MASKED_FUSED_OK = False   # cache of masked_fused_supported() once True
 
 
 def plan_gpu_elastic_batch(grid_shape, spacing, opts, masked, device, scan_name=None):
@@ -678,7 +828,7 @@ def plan_gpu_elastic_batch(grid_shape, spacing, opts, masked, device, scan_name=
     registration grid of the reference).
 
     Decides the tier (fused kernels or the lean PyTorch path) and the optimization
-    grid: full resolution when ``voxels x bytes_per_voxel <= free VRAM - 1 GB``;
+    grid: full resolution when ``voxels x bytes_per_voxel <= free VRAM - VRAM_RESERVE_BYTES``;
     otherwise one shrink factor for the batch when ``opts["downscale_to_fit"]``,
     else GpuElasticPlanError (the view answers 400 before any subject runs).
     The returned dict is stored in each subject's elastic_engine_result["plan"].
@@ -687,24 +837,29 @@ def plan_gpu_elastic_batch(grid_shape, spacing, opts, masked, device, scan_name=
     # bound to them (guard_fused_kernels blocks the import otherwise).
     available, status = fused_kernels_available(device)
     requested = opts.get("use_fused_kernels", None)
-    # Automatic (requested None): the fused kernels when FUSED_KERNELS_DEFAULT_ON (unmasked CC,
-    # self-test passed; since 2026-12-01), else the lean path, with fused only when full
-    # resolution would not fit on the lean path but fits with them (decided below).
+    # Automatic (requested None): the fused kernels when FUSED_KERNELS_DEFAULT_ON (CC, self-test
+    # passed; since 2026-12-01; masked runs too since 2026-12-03 when masked_fused_supported()),
+    # else the lean path, with fused only when full resolution would not fit on the lean path
+    # but fits with them (decided below).
     is_cc_run = opts.get("loss_type", "cc") == "cc"
+    mask_ok = (not masked) or masked_fused_supported()
     if requested is None:
-        use_fused = bool(FUSED_KERNELS_DEFAULT_ON and available and is_cc_run and not masked)
+        use_fused = bool(FUSED_KERNELS_DEFAULT_ON and available and is_cc_run and mask_ok)
     else:
         use_fused = bool(requested) and available
     fused_skipped_reason = None
     if requested is not False and not available:
         fused_skipped_reason = f"fused kernels unavailable: {status.get('reason')}"
-    if use_fused and masked:
-        # Masked runs never use the fused kernels (2026-11-27 diagnosis, n=18 adult skulls,
-        # ~/Documents/fireants_fullres_bench_20261127/diag_heatmap): FireANTs' fused CC in
-        # masked mode converged to a one-sided, poor solution (subject 135, common grid:
-        # global NCC 0.496, halves 0.68 / 0.30) where the lean masked slab CC reached 0.908
-        # and fused CC without a mask 0.929. The whole masked batch runs the lean tier
-        # (slab masked CC, fused kernels off everywhere), the variant that was verified.
+    if masked and not mask_ok and (use_fused or (requested is None and available and is_cc_run)):
+        # Masked fused only with the gradient fix (2026-12-03). History: from 2026-11-27
+        # (diagnosis, n=18 adult skulls, ~/Documents/fireants_fullres_bench_20261127/diag_heatmap)
+        # masked runs never used the fused kernels: FireANTs' fused CC in masked mode converged
+        # to a one-sided, poor solution (subject 135, common grid: global NCC 0.496, halves
+        # 0.68 / 0.30) where the lean masked slab CC reached 0.908 and fused CC without a mask
+        # 0.929. Cause, found 2026-12-03: the unscaled fused backward (gradient / k^3) put the
+        # masked ("none" reduction) per-voxel gradient far below Adam's eps. Without the fix
+        # (masked_fused_supported False) the whole masked batch still runs the lean tier (slab
+        # masked CC, fused kernels off everywhere).
         use_fused = False
         fused_skipped_reason = MASKED_FUSED_SKIP_REASON
     tier = TIER_FUSED if use_fused else TIER_LEAN
@@ -723,7 +878,7 @@ def plan_gpu_elastic_batch(grid_shape, spacing, opts, masked, device, scan_name=
 
     # Automatic mode with the fused default switched off (FUSED_KERNELS_DEFAULT_ON False): the
     # fused kernels are still used when full resolution only fits in VRAM with them.
-    if (requested is None and not use_fused and available and not masked and is_cc
+    if (requested is None and not use_fused and available and mask_ok and is_cc
             and gpu_elastic_memory(n_vox, TIER_LEAN, opts, masked, 0)["vram"] > budget_bytes
             and gpu_elastic_memory(n_vox, TIER_FUSED, opts, masked, 0)["vram"] <= budget_bytes):
         use_fused, tier = True, TIER_FUSED
@@ -739,13 +894,15 @@ def plan_gpu_elastic_batch(grid_shape, spacing, opts, masked, device, scan_name=
                                  "fits_ram": t["fits_ram"]} for t in sol["levels_tried"]]}
     if sol["status"] == "full_resolution_impossible":
         need = sol["need"]
+        # Shortened 2026-12-04 (it is shown in a pill; the menu greys the run buttons first).
+        # The full figures stay in ``details`` and in the plan line's "Why?".
         raise GpuElasticPlanError(
-            f"Full resolution isn't possible with the available GPU and RAM memory: the "
-            f"{shape[0]}x{shape[1]}x{shape[2]} grid ({n_vox / 1e6:.0f} M voxels, {TIER_LABELS[tier]}) needs about "
-            f"{need['vram'] / gb:.1f} GB of GPU memory and {need['ram'] / gb:.0f} GB of RAM even with the deepest "
-            f"RAM swap level ({MAX_SWAP_LEVEL}); {budget_bytes / gb:.1f} GB of GPU memory and "
-            f"{(ram_budget or 0) / gb:.0f} GB of RAM are available. Turn on Downscale to fit to run on a coarser grid.",
-            code="full_resolution_impossible", details=figures)
+            f"Full resolution doesn't fit: the {shape[0]}x{shape[1]}x{shape[2]} grid ({n_vox / 1e6:.0f} M voxels) "
+            f"needs about {need['vram'] / gb:.1f} GB of GPU memory and {need['ram'] / gb:.0f} GB of RAM; "
+            f"{budget_bytes / gb:.1f} GB and {(ram_budget or 0) / gb:.0f} GB are available. "
+            f"Turn on Downscale to fit GPU.",
+            code="full_resolution_impossible", details=dict(figures, tier=TIER_LABELS[tier],
+                                                            max_swap_level=MAX_SWAP_LEVEL))
     if sol["status"] == "too_small":
         if sol.get("limited_by") == "ram":
             raise GpuElasticPlanError(
@@ -836,12 +993,14 @@ def plan_gpu_elastic_batch(grid_shape, spacing, opts, masked, device, scan_name=
 # (benchmark 48 s + 23 s, plus affine). Other GPUs scale roughly with memory bandwidth.
 SECONDS_PER_MVOXEL = {TIER_LEAN: 1.4, TIER_FUSED: 1.1}
 
-# Default of "Faster GPU kernels" (use_fused_kernels null = automatic) for unmasked CC runs
+# Default of "Faster GPU kernels" (use_fused_kernels null = automatic) for CC runs
 # when the fused kernels are installed and pass the self-test. ONE switch: False restores the
 # lean default (then fused only for the Speed priority or when full resolution only fits with
 # them). True since 2026-12-01 (owner's decision), after the PR #117 gradient fix made the
 # fused path as smooth and accurate as the lean path at 2-3.6x the speed (21 pairs; see
-# run_gpu_elastic_registration). Masked runs never use the fused kernels either way.
+# run_gpu_elastic_registration). Masked runs use them too since 2026-12-03 (masked_fused_supported:
+# the same fix also repaired the masked fused CC, which had stalled one-sided since 2026-11-27;
+# subject 135: NCC 0.920 / surface 0.016 mm / SD log|J| 0.107 vs lean masked 0.908 / 0.019 / 0.277).
 FUSED_KERNELS_DEFAULT_ON = True
 
 # Precedence switches (easy to flip if the owner decides otherwise):
@@ -901,7 +1060,8 @@ def recommend_gpu_elastic_settings(grid_shape, spacing, opts, device, mask_neede
 
       1. the scientific choice: Use mask = ``mask_needed`` (the elastic questionnaire;
          None = keep the current choice);
-      2. fused kernels when unmasked, the self-test passed and the similarity is CC
+      2. fused kernels when the self-test passed and the similarity is CC, with or without
+         a mask (masked since 2026-12-03 when masked_fused_supported())
          (FUSED_KERNELS_DEFAULT_ON, else only for the Speed priority);
       3. resolution (2026-12-01, owner's rule): "Downscale to fit" is never recommended or
          switched on automatically. With it off the run is full resolution, in GPU memory or
@@ -933,10 +1093,12 @@ def recommend_gpu_elastic_settings(grid_shape, spacing, opts, device, mask_neede
 
     # 2. Fused kernels.
     use_fused = False
+    mask_fused_ok = masked_fused_supported()   # 2026-12-03: masked fused with the gradient fix
     if not available:
         reasons.append(f"Faster GPU kernels not available here ({status.get('reason')}).")
-    elif use_mask:
-        reasons.append("Faster GPU kernels off: their masked cross-correlation was unreliable in validation.")
+    elif use_mask and not mask_fused_ok:
+        reasons.append("Faster GPU kernels off: their masked cross-correlation needs the gradient fix, "
+                       "which cannot be applied to this FireANTs installation.")
     elif not is_cc:
         reasons.append("Faster GPU kernels off: they were validated for the CC similarity only.")
     elif FUSED_KERNELS_DEFAULT_ON or priority == "speed":
@@ -948,7 +1110,7 @@ def recommend_gpu_elastic_settings(grid_shape, spacing, opts, device, mask_neede
                        "default; choose the Speed priority for the faster kernels.")
 
     def tier_of(fused, masked):
-        return TIER_FUSED if (fused and available and not masked) else TIER_LEAN
+        return TIER_FUSED if (fused and available and (not masked or mask_fused_ok)) else TIER_LEAN
 
     # 3. Resolution: the recommended switches keep Downscale as the user set it (default off).
     rec_down = bool(current.get("downscale_to_fit", False))
@@ -968,7 +1130,8 @@ def recommend_gpu_elastic_settings(grid_shape, spacing, opts, device, mask_neede
     current_eval = None
     if current:
         c_mask = bool(current.get("use_mask", use_mask))
-        c_fused = bool(current.get("use_fused_kernels", use_fused)) and available and not c_mask
+        c_fused = (bool(current.get("use_fused_kernels", use_fused)) and available
+                   and (not c_mask or mask_fused_ok))
         c_down = bool(current.get("downscale_to_fit", False))
         c_level = int(current.get("downscale_swap_level", opts.get("downscale_swap_level", 0)) or 0)
         cfg = _evaluate_config(shape, spacing, dict(opts, downscale_to_fit=c_down, downscale_swap_level=c_level),
@@ -987,6 +1150,7 @@ def recommend_gpu_elastic_settings(grid_shape, spacing, opts, device, mask_neede
         "free_vram_gb": None if not free_bytes else round(free_bytes / gb, 2),
         "total_vram_gb": None if not total_bytes else round(total_bytes / gb, 2),
         "budget_gb": round(budget / gb, 2),
+        "reserve_gb": round(VRAM_RESERVE_BYTES / gb, 2),
         "available_ram_gb": None if ram_avail is None else round(ram_avail / gb, 1),
         "budget_ram_gb": None if ram_budget is None else round(ram_budget / gb, 1),
         "max_swap_level": MAX_SWAP_LEVEL,
@@ -1049,6 +1213,22 @@ def attach_mask_channel(image, mask_ants, device):
     return apply_mask_to_image(image, mask_image, optimize_memory=True)
 
 
+def _otsu_threshold_torch(x, bins=256):
+    """Otsu threshold of a (CPU) tensor: the reference foreground for ProgressLoss's display value."""
+    import torch
+    lo, hi = float(x.min()), float(x.max())
+    if hi <= lo:
+        return hi
+    hist = torch.histc(x.flatten(), bins=bins, min=lo, max=hi).double()
+    centers = torch.linspace(lo, hi, bins, dtype=torch.float64)
+    w0 = torch.cumsum(hist, 0)
+    w1 = w0[-1] - w0
+    m0 = torch.cumsum(hist * centers, 0) / w0.clamp_min(1e-12)
+    m1 = (torch.sum(hist * centers) - torch.cumsum(hist * centers, 0)) / w1.clamp_min(1e-12)
+    between = w0 * w1 * (m0 - m1) ** 2
+    return float(centers[int(torch.argmax(between))])
+
+
 class ProgressLoss:
     """
     Wraps a FireANTs loss to report live progress (FireANTs has no callback).
@@ -1059,9 +1239,21 @@ class ProgressLoss:
     dict has the antsWorker progress keys (fraction, level, levels, iteration,
     iterations, metric, value), so the view's progress callback is reused unchanged.
     Level weights follow antsWorker.schedule_work (iterations / scale^3).
+
+    ``foreground_similarity`` (unmasked CC runs): the optimized loss averages the local
+    correlation over the whole box, where the flat empty background scores ~0, so a good
+    registration reads a few percent. For the live display only, the reported value is then
+    the same quantity (local r^2, FireANTs' unsigned CC, box window of ``kernel_size``)
+    averaged over the reference foreground (Otsu on the reference, like the elastic quality
+    scores that use the reference foreground). It is computed on a copy pooled to at most
+    FOREGROUND_SIMILARITY_MAX_VOXELS voxels and on the CPU, so it adds no GPU memory beyond
+    that small copy and never touches the optimization. ``level_log`` keeps the loss itself.
     """
 
-    def __init__(self, inner, scales, iterations, progress=None, metric="CC", report_every=5):
+    FOREGROUND_SIMILARITY_MAX_VOXELS = 1_000_000
+
+    def __init__(self, inner, scales, iterations, progress=None, metric="CC", report_every=5,
+                 foreground_similarity=False, kernel_size=5):
         import torch
 
         self.inner = inner
@@ -1079,6 +1271,9 @@ class ProgressLoss:
         self.last_value = None
         self.level_log = []  # per level: scale, iterations run, final loss
         self._torch = torch
+        self.foreground_similarity = bool(foreground_similarity)
+        self.kernel_size = max(1, int(kernel_size))
+        self._foreground_cache = {}  # pooled shape -> reference foreground (CPU bool)
 
     # FireANTs looks these up with hasattr on its loss_fn.
     def set_current_scale_and_iterations(self, scale, iters):
@@ -1112,6 +1307,11 @@ class ProgressLoss:
             self.last_value = value
         if self.progress is not None and (self._iteration % self.report_every == 0 or self._iteration == 1):
             value = self.last_value
+            foreground = False
+            if self.foreground_similarity and len(args) >= 2:
+                fg_value = self._foreground_value(args[0], args[1])
+                if fg_value is not None:
+                    value, foreground = fg_value, True
             lvl = max(0, self._level)
             iters = self.iterations[lvl] if lvl < len(self.iterations) else 1
             within = min(1.0, self._iteration / float(max(1, iters)))
@@ -1123,8 +1323,49 @@ class ProgressLoss:
                 "iterations": int(iters),
                 "metric": self.metric,
                 "value": value,
+                # True: value is the foreground similarity (see the class docstring).
+                "foreground": foreground,
             })
         return loss
+
+    def _foreground_value(self, pred, target):
+        """-(mean local r^2 inside the reference foreground), or None if it cannot be computed."""
+        torch = self._torch
+        F = torch.nn.functional
+        try:
+            with torch.no_grad():
+                p = pred.detach()[:, :1].float()
+                t = target.detach()[:, :1].float()
+                if p.dim() != 5 or p.shape != t.shape:
+                    return None
+                numel = int(np.prod(p.shape[2:]))
+                k = int(np.ceil((numel / float(self.FOREGROUND_SIMILARITY_MAX_VOXELS)) ** (1.0 / 3.0)))
+                if k > 1:
+                    p = F.avg_pool3d(p, k, stride=k, ceil_mode=True)
+                    t = F.avg_pool3d(t, k, stride=k, ceil_mode=True)
+                p = p.cpu()
+                t = t.cpu()
+                key = tuple(t.shape)
+                fg = self._foreground_cache.get(key)
+                if fg is None:
+                    fg = t > _otsu_threshold_torch(t)
+                    self._foreground_cache = {key: fg}
+                if int(fg.sum()) == 0:
+                    return None
+                ks = self.kernel_size
+                pad = ks // 2
+
+                def local_mean(x):
+                    return F.avg_pool3d(x, ks, stride=1, padding=pad, count_include_pad=False)
+
+                mp, mt = local_mean(p), local_mean(t)
+                cross = local_mean(p * t) - mp * mt
+                var_p = (local_mean(p * p) - mp * mp).clamp_min(1e-5)
+                var_t = (local_mean(t * t) - mt * mt).clamp_min(1e-5)
+                r2 = (cross * cross / (var_p * var_t)).clamp(0.0, 1.0)
+                return -float(r2[fg].mean())
+        except Exception:  # noqa: BLE001 - display only, never break the registration
+            return None
 
     def __getattr__(self, name):
         # Anything else FireANTs may query on its loss goes to the wrapped loss.
@@ -1307,13 +1548,256 @@ def is_oom(exc):
     return is_cuda_memory_error(exc)
 
 
+def oom_memory_breakdown(exc, device):
+    """
+    Who held the GPU when an optimization ran out of memory (2026-12-07), as figures in GB and
+    one short ``text``: this engine's PyTorch allocated / reserved memory and its peak, the
+    engine's total use including non-PyTorch memory (CUDA context, kernel modules; parsed from
+    PyTorch's own error text, "this process has X GiB memory in use"), and the rest of the
+    device's used memory, i.e. other programs (desktop, browser 3D views, other GPU jobs).
+
+    Why: the OOM text was cut to 160 characters, which dropped exactly the clause that tells an
+    engine-side excess from another program growing after planning. papps2 brach_12 -> brach_11
+    (2026-12-07, Downscale Finer, 659x381x469, planned 12.08 of 12.09 GB) ran out in pass 2 in
+    the engine; the same run reproduced in its own process (bench
+    fireants_fullres_bench_20261127/realrun_papps2_20261207) completed both passes with an
+    optimization peak of 10.98 GB allocated / 11.98 GB reserved (plan 12.08) and at most
+    14.45 of 15.45 GB used on the whole device, so the plan held and the missing ~1.3 GB was
+    outside the planned registration. Must be called inside the except block, before the failed
+    step's tensors are released. Diagnostics only; never raises.
+    """
+    import re
+
+    gb = 1024 ** 3
+    out = {"allocated_gb": None, "reserved_gb": None, "peak_allocated_gb": None, "engine_total_gb": None,
+           "device_used_gb": None, "device_total_gb": None, "other_programs_gb": None, "text": ""}
+    try:
+        import torch
+
+        from .torchCompute import cuda_free_and_total_bytes
+
+        out["allocated_gb"] = round(torch.cuda.memory_allocated(device) / gb, 2)
+        out["reserved_gb"] = round(torch.cuda.memory_reserved(device) / gb, 2)
+        out["peak_allocated_gb"] = round(torch.cuda.max_memory_allocated(device) / gb, 2)
+        info = cuda_free_and_total_bytes(device)
+        if info is not None:
+            out["device_used_gb"] = round((info[1] - info[0]) / gb, 2)
+            out["device_total_gb"] = round(info[1] / gb, 2)
+        m = re.search(r"this process has ([\d.]+) (GiB|MiB)", str(exc))
+        if m:
+            out["engine_total_gb"] = round(float(m.group(1)) / (1024.0 if m.group(2) == "MiB" else 1.0), 2)
+        engine = out["engine_total_gb"] if out["engine_total_gb"] is not None else out["reserved_gb"]
+        if out["device_used_gb"] is not None and engine is not None:
+            out["other_programs_gb"] = round(max(0.0, out["device_used_gb"] - engine), 2)
+        parts = [f"engine: PyTorch allocated {out['allocated_gb']} GB, reserved {out['reserved_gb']} GB, "
+                 f"peak {out['peak_allocated_gb']} GB"]
+        if out["engine_total_gb"] is not None:
+            parts.append(f"engine total {out['engine_total_gb']} GB")
+        if out["device_used_gb"] is not None:
+            parts.append(f"GPU used {out['device_used_gb']} of {out['device_total_gb']} GB")
+        if out["other_programs_gb"] is not None:
+            parts.append(f"other programs about {out['other_programs_gb']} GB")
+        out["text"] = "; ".join(parts)
+    except Exception:  # noqa: BLE001 - diagnostics only
+        pass
+    return out
+
+
 # ---------------------------------------------------------------------------
 # FireANTs elastic
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Local CC: no reward for flat windows (2026-12-03)
+# ---------------------------------------------------------------------------
+# FireANTs' local normalized cross-correlation (losses.cc, the fused fusedcc and Aurora's slab
+# copy alike) scores each window as
+#     ncc = (cross^2 + smooth_nr) / (var_fixed * var_moving + smooth_dr)
+# with smooth_nr = smooth_dr = 1e-5 and both variances clamped at smooth_dr. Where the warped
+# moving window is flat (zero background, the zero padding outside its field of view, or
+# anatomy squeezed out of the window) cross = 0 and var_moving = smooth_dr, so
+#     ncc = 1 / (1 + var_fixed)
+# which is close to the perfect score 1 wherever the fixed window is smooth. Making the moving
+# image flat is therefore rewarded, and the global optimum of an unmasked CC registration is to
+# shrink the moving image into the background. Autopsy of the embryo heads batch of 2026-12-03
+# (MusMorph embryo_heads_aligned, 5 of 8 subjects squeezed, elastic Dice 0.23-0.79): the CC
+# landscape decreased monotonically with shrinking for every subject (coarse level, isotropic
+# scale 1 -> 3: loss -0.87 -> -0.98, also inside the fixed foreground), and the affine
+# initialization ran into it whenever no local minimum held it near identity (det 1.6-5.8,
+# i.e. the moving scan shrunk 1.2-1.8x per axis, fused and lean paths alike), which SyN then
+# could not undo. With smooth_nr = 0 (the ANTs convention: a window where either image is flat
+# scores 0, as dinoElastic.lncc_squared already does) the same affine runs gave det 0.60-0.86,
+# matching the measured foreground volume ratios (e.g. 0.59 for Z_Ctr_4_Eby_2), and the subjects
+# that had registered well were unchanged (det 1.010 -> 1.005). smooth_dr is kept, so no window
+# divides by zero. Scripts: the thread's scratch folder (affine_probe.py, landscape.py).
+CC_SMOOTH_NR = 0.0
+
+
+def cc_loss_params(loss_type):
+    """
+    FireANTs ``loss_params`` for a ``loss_type`` of the registration classes: the numerator
+    stabilizer above for the CC losses ("cc", "fusedcc", masked or not), nothing otherwise.
+    A new dict per call (FireANTs writes ``masked`` into the dict it is given).
+    """
+    base = str(loss_type).replace("masked_", "")
+    return {"smooth_nr": CC_SMOOTH_NR} if base in ("cc", "fusedcc") else {}
+
+
+def affine_summary(matrix):
+    """
+    Determinant and singular values of the linear part of a FireANTs affine ([1, 4, 4] or
+    [1, 3, 4], fixed -> moving physical coordinates). det > 1 means the moving scan is drawn
+    smaller in the warped result, det < 1 larger. For the provenance and the log.
+    """
+    if matrix is None:
+        return None
+    a = np.asarray(matrix.detach().cpu().numpy() if hasattr(matrix, "detach") else matrix,
+                   dtype=np.float64).reshape(-1, matrix.shape[-2], matrix.shape[-1])[0][:3, :3]
+    sv = np.linalg.svd(a, compute_uv=False)
+    return {"det": round(float(np.linalg.det(a)), 4),
+            "singular_values": [round(float(s), 4) for s in sv]}
+
+
+# ---------------------------------------------------------------------------
+# Affine initialization: global correlation, field-of-view units, no mask (2026-12-07)
+# ---------------------------------------------------------------------------
+# Until 2026-12-07 the FireANTs affine initialization used the run's similarity (local CC,
+# masked when "Use mask" was on) in FireANTs' physical units. Benchmark of that day (17 pairs,
+# 4 projects: adult skull CT, human T1 MRI, embryo-head CT, papps2 CT; 17 affine / mask
+# variants each, scored on the auto-benchmark pilot grid; ~/Documents/affine_init_bench_20261207/
+# RESULTS.md) against the CPU ANTs affine (RegistrationTools.calculate_affine_transform_as_field:
+# GC, unmasked):
+#   * FireANTs' AffineRegistration optimizes the matrix in PHYSICAL units (translation in mm)
+#     with one Adam learning rate. Adam moves each parameter by about lr per step, so with
+#     affine_lr 3e-3 and 350 iterations the translation can travel only ~1 mm in total: ~20
+#     voxels of a 0.05 mm skull, ~1 voxel of a 0.9 mm MRI. On human MRI the old affine stopped
+#     5-13 mm (6-15 voxels) from the CPU ANTs affine and the final SyN lost up to 0.23 of the
+#     quick score (worst with the mask). Changing only the similarity (GC, MI) did not help.
+#   * Optimizing the SAME parameters in field-of-view units (FireANTs' own torch coordinates,
+#     [-1, 1] across the fixed grid) with the same lr and iterations removes the scale
+#     dependence. With global correlation (-r^2, the value of ANTs' GC metric) this reproduced
+#     the CPU ANTs affine within ANTs' own run-to-run spread on every project (MRI 0.2-0.6 mm vs
+#     0.08-0.24 mm between two CPU runs; CT 0.01-0.17 mm), in ~0.2 s instead of 6-8 s, and the
+#     final FireANTs SyN matched the SyN started from the CPU affine (paired median quick
+#     -0.0006 unmasked, +0.0001 masked).
+#   * Masking the affine never helped, on either engine (CPU ANTs GC with the mask vs without:
+#     median -0.0035, 4 wins / 4 ties / 9 losses). The CPU path never masks its affine; "Use
+#     mask" acts on the SyN. The affine therefore always runs unmasked; the SyN mask is
+#     unchanged and still follows "Use mask".
+# Known limit (same benchmark, not changed here): on the embryo-head project (large global scale
+# differences, CPU ANTs affine det 0.64-1.14) every affine, CPU ANTs included, left the final
+# FireANTs SyN below the SyN without an affine; there "Affine initialization" off is safer.
+# MI runs keep a histogram metric (global MI) in the same units: GC assumes a linear intensity
+# relation, which is exactly what an MI run says it does not have (not covered by the benchmark).
+AFFINE_INIT_UNITS = "fov"         # recorded in the provenance (engine_result["affine_init"])
+AFFINE_INIT_MASKED = False
+
+
+def affine_init_metric(loss_type):
+    """Similarity of the affine initialization for a run's loss_type: "GC" (CC and MSE runs,
+    as the CPU ANTs affine), "MI" for MI runs (see above)."""
+    return "MI" if str(loss_type) == "mi" else "GC"
+
+
+def make_global_correlation_loss(image_channels_only):
+    """
+    Global correlation loss for FireANTs (loss_type "custom"): -r^2 with r the Pearson
+    correlation of the warped moving and the fixed image over the whole fixed grid, i.e. the
+    value of ITK's v4 correlation metric (ANTs "GC"). Called as loss(moved, fixed).
+    No mask: every voxel counts, FireANTs' zero padding outside the moving field of view
+    included, as FireANTs' own unmasked losses do.
+    image_channels_only: the batches carry a mask as their LAST channel (attach_mask_channel,
+    "Use mask" runs); that channel is ignored, so the affine stays unmasked.
+    """
+    import torch
+    from torch import nn
+
+    class GlobalCorrelationLoss(nn.Module):
+        def forward(self, pred, target):
+            if image_channels_only and pred.shape[1] > 1:
+                pred, target = pred[:, :-1], target[:, :-1]
+            dims = tuple(range(1, pred.dim()))
+            dp = pred - pred.mean(dim=dims, keepdim=True)
+            dt = target - target.mean(dim=dims, keepdim=True)
+            sxy = (dp * dt).sum(dim=dims)
+            sxx = (dp * dp).sum(dim=dims)
+            syy = (dt * dt).sum(dim=dims)
+            return -(sxy * sxy / (sxx * syy + 1e-12)).mean()
+
+    return GlobalCorrelationLoss()
+
+
+def _unmasked_global_mi():
+    """FireANTs' global mutual information, unmasked (the MI runs' affine metric)."""
+    from fireants.losses.mi import GlobalMutualInformationLoss
+
+    return GlobalMutualInformationLoss(kernel_type="gaussian", reduction="mean")
+
+
+def _image_channels_loss(inner, image_channels_only):
+    """loss(moved, fixed) on the image channels only: drops the mask channel that "Use mask"
+    batches carry last (attach_mask_channel), so the affine stays unmasked."""
+    from torch import nn
+
+    class ImageChannelsLoss(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.inner = inner
+
+        def forward(self, pred, target):
+            if image_channels_only and pred.shape[1] > 1:
+                pred, target = pred[:, :-1], target[:, :-1]
+            return self.inner(pred, target)
+
+    return ImageChannelsLoss()
+
+
+@contextlib.contextmanager
+def field_of_view_units(fixed_batch, moving_batch):
+    """
+    Express both batches' physical coordinates in units of s = half the largest physical
+    extent of the fixed grid (FireANTs' torch coordinates span [-1, 1] across the grid) for
+    the duration of the block: torch2phy -> S^-1 torch2phy, phy2torch -> phy2torch S, with
+    S = diag(s, s, s, 1). Yields (S, S^-1); an affine M' found inside maps back to millimetres
+    as M = S M' S^-1. Only the two coordinate matrices are swapped (restored on exit); the
+    voxels, spacing ratios and every other FireANTs setting are untouched.
+    """
+    import torch
+
+    saved = [(b, b.torch2phy, b.phy2torch) for b in (fixed_batch, moving_batch)]
+    t2p = fixed_batch.torch2phy
+    s = float(torch.linalg.norm(t2p[0, :3, :3], dim=0).max())
+    S = torch.eye(4, device=t2p.device, dtype=t2p.dtype)
+    S[:3, :3] *= s
+    S_inv = torch.linalg.inv(S)
+    try:
+        for b in (fixed_batch, moving_batch):
+            b.torch2phy = (S_inv @ b.torch2phy).contiguous()
+            b.phy2torch = (b.phy2torch @ S).contiguous()
+        yield S, S_inv
+    finally:
+        for b, t2p_saved, p2t_saved in saved:
+            b.torch2phy, b.phy2torch = t2p_saved, p2t_saved
+
+
+def affine_init_record(matrix, loss_type):
+    """engine_result["affine_init"]: the matrix summary plus how the affine was found
+    (metric, mask, units; runs before 2026-12-07 have only det / singular values)."""
+    summary = affine_summary(matrix)
+    if summary is None:
+        return None
+    return {**summary, "metric": affine_init_metric(loss_type), "masked": AFFINE_INIT_MASKED,
+            "units": AFFINE_INIT_UNITS}
+
+
 def _run_affine_init(fixed_batch, moving_batch, opts, masked, scan_name=None, progress=None):
-    """FireANTs AffineRegistration on the same pyramid; returns the [1, 4, 4] matrix."""
+    """
+    FireANTs AffineRegistration on the same pyramid; returns the [1, 4, 4] matrix (fixed ->
+    moving physical coordinates, mm). Global correlation (MI for MI runs), field-of-view units,
+    no mask: see the block comment above. masked: whether the batches carry a mask channel
+    ("Use mask"); it is ignored by the affine (the SyN uses it).
+    """
     import torch
     from fireants.registration.affine import AffineRegistration
 
@@ -1322,23 +1806,31 @@ def _run_affine_init(fixed_batch, moving_batch, opts, masked, scan_name=None, pr
     scales, iters = active_levels(opts["scales"], opts["affine_iterations"])
     if not scales:
         return None
-    loss_type = ("masked_" if masked else "") + ("cc" if opts["loss_type"] == "cc" else opts["loss_type"])
-    with _quiet_fireants_library_output(scan_name):
+    metric = affine_init_metric(opts["loss_type"])
+    with _quiet_fireants_library_output(scan_name), field_of_view_units(fixed_batch, moving_batch) as (S, S_inv):
+        if metric == "GC":
+            loss = make_global_correlation_loss(bool(masked))
+        else:
+            loss = _image_channels_loss(_unmasked_global_mi(), bool(masked))
         reg = AffineRegistration(
             scales, iters, fixed_batch, moving_batch,
-            loss_type=loss_type,
+            loss_type="custom",
+            custom_loss=loss,
             optimizer="Adam",
             optimizer_lr=float(opts["affine_lr"]),
             cc_kernel_size=int(opts["cc_kernel_size"]),
             progress_bar=False,
             dtype=torch.float32,
         )
-        reg.loss_fn = ProgressLoss(reg.loss_fn, scales, iters, progress, metric="CC")
+        reg.loss_fn = ProgressLoss(reg.loss_fn, scales, iters, progress, metric=metric)
         reg.optimize()
-    matrix = reg.get_affine_matrix().detach()
+        matrix = (S @ reg.get_affine_matrix().detach() @ S_inv).contiguous()   # back to mm
     del reg
     torch.cuda.empty_cache()
-    log(scan_name, f"FireANTs affine initialization done ({'/'.join(map(str, iters))} iterations)")
+    summary = affine_summary(matrix)
+    log(scan_name, f"FireANTs affine initialization done ({metric}, field-of-view units, unmasked; "
+                   f"{'/'.join(map(str, iters))} iterations), "
+                   f"det {summary['det']}, singular values {summary['singular_values']}")
     return matrix
 
 
@@ -1368,6 +1860,11 @@ def _build_deformable(transform, scales, iterations, fixed_batch, moving_batch, 
     )
     if custom_loss is not None:
         kwargs["custom_loss"] = custom_loss
+    # FireANTs' own CC / fused CC: flat windows score 0 (see CC_SMOOTH_NR); the lean path's
+    # slab CC gets the same value through make_slab_cc_loss, custom losses are untouched.
+    loss_params = cc_loss_params(loss_type)
+    if loss_params:
+        kwargs["loss_params"] = loss_params
     if displacement_reg is not None:
         kwargs["displacement_reg"] = displacement_reg
     if convergence:
@@ -1604,7 +2101,8 @@ def _run_gpu_elastic_registration_once(
                 loss_type, cc_implementation = prefix + "fusedcc", "fused"
             else:
                 loss_type, cc_implementation = prefix + "custom", "slab"
-                custom_loss = make_slab_cc_loss(int(opts["cc_kernel_size"]), masked=masked)
+                custom_loss = make_slab_cc_loss(int(opts["cc_kernel_size"]), masked=masked,
+                                                smooth_nr=CC_SMOOTH_NR)
         else:
             loss_type = prefix + opts["loss_type"]
 
@@ -1616,7 +2114,9 @@ def _run_gpu_elastic_registration_once(
                     loss_type, init_affine, custom_loss=custom_loss,
                 )
                 tracker = ProgressLoss(reg.loss_fn, lvl_scales, lvl_iters, _sub(affine_share, 0.97),
-                                       metric=metric_name)
+                                       metric=metric_name,
+                                       foreground_similarity=(not masked and metric_name == "CC"),
+                                       kernel_size=int(opts["cc_kernel_size"]))
                 reg.loss_fn = tracker
                 reg.optimize()
                 tracker.finish()
@@ -1624,6 +2124,8 @@ def _run_gpu_elastic_registration_once(
             if not is_oom(exc):
                 raise
             oom_text = str(exc).splitlines()[0][:160]
+            # Read while the failed step's tensors are still held (2026-12-07): who had the GPU.
+            oom_memory = oom_memory_breakdown(exc, device)
         else:
             oom_text = None
         if oom_text is not None:
@@ -1635,11 +2137,17 @@ def _run_gpu_elastic_registration_once(
             reg = fixed_batch = moving_batch = fixed_fa = moving_fa = tracker = None
             gc.collect()
             torch.cuda.empty_cache()
+            # Advice follows the plan's mode (2026-12-04): with Downscale already on, "turn on
+            # Downscale" was wrong; Fastest (no RAM swap) is the choice that shrinks further.
+            advice = ("Choose Downscale to fit GPU, Fastest, or close other programs using the GPU."
+                      if plan.get("mode") == "downscale" else
+                      "Turn on Downscale to fit GPU, or close other programs using the GPU.")
+            log(scan_name, f"out of GPU memory: {oom_memory['text']} (planned {plan['planned_need_gb']} GB for "
+                           f"this run, free at planning {plan.get('free_vram_gb')} GB)")
             raise GpuElasticOomError(
-                f"GPU elastic ran out of GPU memory during the optimization on the planned "
-                f"{grid_shape[0]}x{grid_shape[1]}x{grid_shape[2]} grid (planned {plan['planned_need_gb']} GB of "
-                f"{plan['budget_gb']} GB). Another program may have taken GPU memory after planning; close it, or "
-                f"turn on Downscale to fit GPU. ({oom_text})"
+                f"Ran out of GPU memory during the optimization on the "
+                f"{grid_shape[0]}x{grid_shape[1]}x{grid_shape[2]} grid (planned {plan['planned_need_gb']} of "
+                f"{plan['budget_gb']} GB). {advice} [{oom_memory['text']}] ({oom_text})"
             )
         peak_opt = round(torch.cuda.max_memory_allocated(device) / 1024 ** 3, 3)
         seconds_opt = time.time() - t0
@@ -1660,7 +2168,18 @@ def _run_gpu_elastic_registration_once(
             export_device = "cuda"
             peak_export = round(torch.cuda.max_memory_allocated(device) / 1024 ** 3, 3)
         seconds_export = time.time() - t_export
-        del reg, fixed_batch, moving_batch, fixed_fa, moving_fa
+        # Release the run's GPU tensors NOW (2026-12-04 fix). FireANTs' registration object,
+        # its optimizer (SwapWarpAdam / WarpAdam) and the progress wrapper form reference
+        # cycles, so `del` alone left them to the cyclic garbage collector: a successful run
+        # kept its warps and loss buffers on the GPU after returning (2.26 GB on the papps2
+        # 664x384x472 masked fused grid, 0.15 GB on a 13 M-voxel skull; gc.collect() frees
+        # all of it). The double pass's second pass then started with that memory still
+        # allocated and ran out of GPU memory on a plan that fits a single pass
+        # (bench fireants_fullres_bench_20261127/realrun_papps2). Memory management only:
+        # the registration's values are untouched.
+        level_log = tracker.level_log   # kept for engine_result; the wrapper itself is released
+        reg = fixed_batch = moving_batch = fixed_fa = moving_fa = tracker = None
+        gc.collect()
         torch.cuda.empty_cache()
 
     if progress is not None:
@@ -1687,6 +2206,14 @@ def _run_gpu_elastic_registration_once(
         "fused_pyramid": ("gaussian" if use_fused else None),
         # Fused CC gradient scale fix (FireANTs PR #117 applied locally), when fused ran.
         "fused_gradient_fix": (grad_fix if use_fused else None),
+        # CC numerator stabilizer (2026-12-03, see CC_SMOOTH_NR): 0 = flat windows score 0
+        # (ANTs convention). Runs before that date have no key and used FireANTs' 1e-5.
+        "cc_smooth_nr": (CC_SMOOTH_NR if opts["loss_type"] == "cc" else None),
+        # Linear part of the affine initialization (det > 1: moving scan drawn smaller), and since
+        # 2026-12-07 how it was found: metric ("GC", "MI" for MI runs), masked (always False),
+        # units ("fov", field-of-view units). Older runs have det / singular values only and used
+        # the run's similarity (CC, masked with "Use mask") in physical units.
+        "affine_init": affine_init_record(init_affine, opts["loss_type"]),
         # Memory path (2026-12-01): mode (full_resolution / downscale), RAM swap level used,
         # and any out-of-memory retry at a deeper level (plan["oom_retry"]).
         "memory_mode": plan.get("mode"),
@@ -1714,7 +2241,7 @@ def _run_gpu_elastic_registration_once(
         "oom_retries": 0,
         "scales_run": list(lvl_scales),
         "iterations_max": list(lvl_iters),
-        "levels": tracker.level_log,
+        "levels": level_log,
         "affine_initialization": bool(affine_initialization),
         "masked": bool(masked),
         "inverse": "ITK fixed-point inversion of the forward field (initial estimate -u)",

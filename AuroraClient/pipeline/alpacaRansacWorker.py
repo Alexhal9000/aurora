@@ -326,6 +326,12 @@ def _init_worker(threads):
     """Runs first in each spawned worker, before Open3D is imported there, so the OpenMP
     runtime starts with this worker's share of the cores."""
     global _NN_WORKERS
+    try:
+        # The worker ends itself if the engine dies (pipeline/workerGuard.py): no orphan keeps memory.
+        from pipeline import workerGuard
+        workerGuard.guard_worker()
+    except Exception:  # noqa: BLE001 - a worker without the guard still works
+        pass
     for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
                 "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
         os.environ[var] = str(threads)
@@ -389,6 +395,14 @@ def plan_pool_with_tier(n_tasks, n_points=0):
         try:
             import psutil
             free_gb = psutil.virtual_memory().available / 1e9
+            try:
+                # The engine's one definition of free memory (pipeline/resourceGovernor.py).
+                from pipeline import resourceGovernor
+                memory = resourceGovernor.host_memory()
+                if memory is not None:
+                    free_gb = memory["available"] / 1e9
+            except Exception:  # noqa: BLE001 - the plain reading above stands
+                pass
             worker_gb = max(_WORKER_RAM_GB,
                             _WORKER_BASE_RAM_GB + n_points * _WORKER_RAM_BYTES_PER_POINT / 1e9)
             # Keep one worker's worth free for the engine itself (as before).

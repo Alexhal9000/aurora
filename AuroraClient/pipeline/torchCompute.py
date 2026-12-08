@@ -194,10 +194,21 @@ def host_memory_budget_bytes(reserve_bytes=0):
         import psutil
 
         vm = psutil.virtual_memory()
+        total, available = int(vm.total), int(vm.available)
     except Exception:
         return 0
-    margin = max(int(HOST_RAM_MARGIN_MIN_BYTES), int(HOST_RAM_MARGIN_FRACTION * vm.total))
-    return max(0, int(vm.available) - margin - int(reserve_bytes))
+    try:
+        # The engine's one definition of free memory (cgroup limits, simulated RAM, what
+        # running batches were promised): pipeline/resourceGovernor.py.
+        from pipeline import resourceGovernor
+
+        memory = resourceGovernor.host_memory()
+        if memory is not None:
+            total, available = int(memory["total"]), int(memory["available"])
+    except Exception:  # noqa: BLE001 - the plain reading above stands
+        pass
+    margin = max(int(HOST_RAM_MARGIN_MIN_BYTES), int(HOST_RAM_MARGIN_FRACTION * total))
+    return max(0, available - margin - int(reserve_bytes))
 
 
 def choose_resource_tier(options, reserve_bytes=0):

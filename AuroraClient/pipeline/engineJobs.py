@@ -68,7 +68,7 @@ STEPS_MAX = 30                   # staged-tool steps kept per job for the end li
 # Never jobs, even when slow: sign-in, polling, files streamed to the browser, previews and
 # other reads that only show something in the tab that asked.
 _IGNORED_PREFIXES = ("/engine-auth/", "/engine-jobs/", "/engine-sharing/", "/get-version/", "/local_aurora/",
-                     "/static/", "/docs/")
+                     "/static/", "/docs/", "/engine-recovery/")
 _READ_ONLY_PREFIXES = (
     "/upload", "/list-", "/get-", "/load-", "/display-", "/preview-", "/download-",
     "/quick-access-paths/", "/projection-png/", "/ensure-quick-grid-projections/",

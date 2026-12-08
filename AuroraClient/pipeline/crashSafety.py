@@ -318,10 +318,44 @@ def atomic_mesh_export(mesh, path, **export_kwargs):
     return path
 
 
+# Folders already reported by _copystat_best_effort, so the warning is printed once per
+# folder per engine run instead of once per file.
+_RESTRICTED_METADATA_DIRS = set()
+
+
+def _copystat_best_effort(src, dst):
+    """
+    shutil.copystat(src, dst), but a refusal does not fail the write.
+
+    Some drives accept the data but refuse to set timestamps or permission bits:
+    NTFS/exFAT mounts, SMB/CIFS shares and folders owned by another account raise
+    PermissionError [Errno 1] from os.utime / os.chmod. The copied bytes are what
+    matter; the file simply keeps the time and mode it was created with. A warning
+    is printed once per folder so the restricted drive is visible in the engine log.
+    """
+    try:
+        shutil.copystat(src, dst)
+    except OSError as exc:
+        folder = os.path.dirname(os.path.abspath(dst))
+        if folder not in _RESTRICTED_METADATA_DIRS:
+            _RESTRICTED_METADATA_DIRS.add(folder)
+            print(f"[crash-safe] warning: the drive holding {folder} has restricted "
+                  f"permissions; the file data was copied but timestamps/permissions "
+                  f"could not be kept ({exc.__class__.__name__}: {exc})")
+
+
 def atomic_copy(src, dst):
-    """shutil.copy2 to `dst`, atomically."""
+    """
+    shutil.copy2 to `dst`, atomically.
+
+    The data copy must succeed; copying the metadata (timestamps, mode) afterwards is
+    best effort (see _copystat_best_effort), so drives that refuse os.utime / os.chmod
+    still get the file. CRASH-SAFE PROTOCOL: the fsync + os.replace of atomic_output
+    are unchanged.
+    """
     with atomic_output(dst) as tmp:
-        shutil.copy2(src, tmp)
+        shutil.copyfile(src, tmp)
+        _copystat_best_effort(src, tmp)
     return dst
 
 
@@ -1371,6 +1405,16 @@ def _recover_project(directory):
             stuck.append((txn_dir, PermissionError('could not be deleted or renamed')))
         summary['swept'] += _sweep_stale_files(scan_dir, now)
         summary['swept'] += _sweep_stale_txn_dirs(scan_dir, stuck)
+    try:
+        # A ReferenceAtlas removal (back to the atlas, or deleted) cut short: it is a chain
+        # of idempotent steps driven by an intent file, so it is finished, never undone
+        # (atlas_paths.resume_reference_atlas_removal). Before the trash sweep below, which
+        # it may still add to.
+        from .atlas_paths import resume_reference_atlas_removal
+        if resume_reference_atlas_removal(directory):
+            summary['rolled_forward'] += 1
+    except Exception as exc:  # never block opening a project
+        print(f"[crash-safe] could not finish the interrupted ReferenceAtlas removal in {directory}: {exc}")
     trash_dir = os.path.join(directory, TRASH_DIRNAME)
     if os.path.isdir(trash_dir):
         # Subject folders whose deletion was cut short (remove_subject_folder).

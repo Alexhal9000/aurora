@@ -835,6 +835,13 @@ def _worker_setup() -> None:
             ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
         except Exception:  # noqa: BLE001 - best effort
             pass
+    try:
+        # Windows and macOS have no PDEATHSIG: the shared guard ends this worker when the
+        # engine is gone (pipeline/workerGuard.py).
+        from pipeline import workerGuard
+        workerGuard.guard_worker()
+    except Exception:  # noqa: BLE001 - best effort
+        pass
 
 
 def _worker_main(result_path: str) -> int:

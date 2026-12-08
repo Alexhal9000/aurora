@@ -38,9 +38,13 @@
        of tiles in threads (NumPy's fancy indexing and arithmetic release the GIL).
        skimage built full-volume int64 and float64 temporaries for this step (more
        than 20 bytes per voxel); here they exist for one chunk at a time.
-   ``clip_histogram`` and ``map_histogram`` are skimage's own functions. RGB-like inputs
-   (last axis of length 3 or 4, which skimage converts through HSV) go straight to
-   skimage.
+     - The per-tile histogram clipping (skimage's ``clip_histogram``, a Python call per
+       tile, which dominated with small kernels: 100k+ tiles) is ``clip_histograms``: the
+       same steps on all tiles at once as array operations, in threaded chunks of tiles.
+       Tiles are independent and the integer arithmetic is the same, so the clipped
+       histograms are identical (checked against skimage on random histograms).
+   ``map_histogram`` is skimage's own function. RGB-like inputs (last axis of length 3 or
+   4, which skimage converts through HSV) go straight to skimage.
 
 3. ``affine_transform`` and ``shift`` are used by the rigid volume warp
    (rigidAlignment._apply_scipy_rigid_volume_warp). They give the same voxels as the
@@ -110,10 +114,13 @@ def plan_threads(n_tasks, work_voxels_per_task=0):
     else:
         threads = min(_MAX_THREADS, os.cpu_count() or 1)
         if work_voxels_per_task > 0:
+            # Memory new work may use now: the governor's rule (free RAM above the
+            # reserve, minus what running batches were promised), not a share of "free".
             try:
-                import psutil
-                free = psutil.virtual_memory().available
-                threads = min(threads, max(1, int(free * 0.7 // (work_voxels_per_task * _BYTES_PER_WORK_VOXEL))))
+                from . import resourceGovernor
+                budget = resourceGovernor.memory_budget_bytes()
+                if budget is not None:
+                    threads = min(threads, max(1, int(budget // (work_voxels_per_task * _BYTES_PER_WORK_VOXEL))))
             except Exception:
                 pass
     return max(1, min(threads, n_tasks))
@@ -234,10 +241,80 @@ def equalize_adapthist(image, kernel_size=None, clip_limit=0.01, nbins=256):
     return rescale_intensity(image)
 
 
+# Tiles per chunk of clip_histograms (a chunk's temporaries: a few (tiles, nbins) arrays).
+_CLIP_TILES_PER_CHUNK = 4096
+
+
+def clip_histograms(hist, clip_limit):
+    """skimage.exposure._adapthist.clip_histogram applied to every row of ``hist``.
+
+    hist: (tiles, nbins) integer histograms, clipped in place (and returned), exactly as
+    ``for t in range(tiles): clip_histogram(hist[t], clip_limit)`` would (skimage 0.25).
+    Each step below is skimage's step for one row, written for all rows at once:
+
+      1. Clip bins above the limit and count the excess pixels.
+      2. Add the average increment (excess // nbins) to bins below limit - increment.
+      3. Set bins between limit - increment and the limit to the limit (taking those
+         pixels off the excess).
+      4. While pixels are left, sweep index = 0, 1, ...: with step = max(1, bins under
+         the limit // excess), add 1 to every under-limit bin at index, index + step, ...
+         (under-limit tested before the additions, as skimage does), stop that row once
+         its excess is spent; a row whose excess did not change in a full sweep stops.
+
+    Only rows that still have excess take part in step 4, so it usually finishes after one
+    or two sweep positions per row.
+    """
+    nbins = hist.shape[1]
+    # 1. skimage: excess = hist[hist > limit]; n_excess = excess.sum() - excess.size * limit
+    excess_mask = hist > clip_limit
+    n_excess = np.where(excess_mask, hist - clip_limit, 0).sum(axis=1)
+    hist[excess_mask] = clip_limit
+    # 2. skimage: bin_incr = n_excess // hist.size; upper = limit - bin_incr; low bins += bin_incr
+    bin_incr = n_excess // nbins
+    upper = clip_limit - bin_incr
+    low_mask = hist < upper[:, None]
+    n_excess -= low_mask.sum(axis=1) * bin_incr
+    hist += low_mask * bin_incr[:, None]
+    # 3. skimage: mid bins (upper <= h < limit) set to the limit, n_excess += sum(mid - limit)
+    mid_mask = (hist >= upper[:, None]) & (hist < clip_limit)
+    n_excess += np.where(mid_mask, hist - clip_limit, 0).sum(axis=1)
+    hist[mid_mask] = clip_limit
+    del excess_mask, low_mask, mid_mask
+
+    # 4. skimage: "while n_excess > 0" redistribution, rows with excess only.
+    positions = np.arange(nbins)
+    active = np.flatnonzero(n_excess > 0)
+    while active.size:
+        h = hist[active]
+        left = n_excess[active].copy()
+        before_sweep = left.copy()
+        running = np.ones(active.size, dtype=bool)
+        for index in range(nbins):
+            rows = np.flatnonzero(running)
+            if rows.size == 0:
+                break
+            h_rows = h[rows]
+            left_rows = left[rows]
+            under = h_rows < clip_limit
+            step = np.maximum(1, np.count_nonzero(under, axis=1) // left_rows)
+            # Bins index, index + step, ... that are under the limit (skimage:
+            # hist[index::step][under_mask[index::step]] += 1).
+            picked = under & (positions >= index) & ((positions - index) % step[:, None] == 0)
+            h[rows] = h_rows + picked
+            left[rows] = left_rows - np.count_nonzero(picked, axis=1)
+            # skimage: "if n_excess <= 0: break" ends this row's sweep (and its while loop).
+            running[rows] = left[rows] > 0
+        hist[active] = h
+        n_excess[active] = left
+        # skimage: rows with excess left sweep again unless a full sweep changed nothing.
+        active = active[(left > 0) & (left != before_sweep)]
+    return hist
+
+
 def _clahe(image, kernel_size, clip_limit, nbins):
     """skimage.exposure._adapthist._clahe with batched histograms and threaded,
     chunked interpolation. Comments marked "skimage:" follow the original's steps."""
-    from skimage.exposure._adapthist import NR_OF_GRAY, clip_histogram, map_histogram
+    from skimage.exposure._adapthist import NR_OF_GRAY, map_histogram
 
     ndim = image.ndim
     dtype = image.dtype
@@ -296,9 +373,14 @@ def _clahe(image, kernel_size, clip_limit, nbins):
 
     _run(count, hist_starts, plan_threads(len(hist_starts), tiles_per_chunk * tile_elements))
     del hist_blocks
-    # skimage: clip and redistribute each tile's histogram (same function, same order).
-    for t in range(n_tiles):
-        clip_histogram(hist[t], clip_limit=clim)
+    # skimage: clip and redistribute each tile's histogram. Same steps as skimage's
+    # clip_histogram per tile, done on chunks of tiles at once (clip_histograms below).
+    clip_starts = list(range(0, n_tiles, _CLIP_TILES_PER_CHUNK))
+
+    def clip(a):
+        clip_histograms(hist[a:a + _CLIP_TILES_PER_CHUNK], clim)
+
+    _run(clip, clip_starts, plan_threads(len(clip_starts), _CLIP_TILES_PER_CHUNK * nbins))
     hist = map_histogram(hist, 0, NR_OF_GRAY - 1, kernel_elements)
     hist = hist.reshape(hist_block_assembled_shape[:ndim] + (-1,))
 
@@ -806,3 +888,47 @@ def binary_erosion(mask):
     mask = np.asarray(mask)
     out = _slab_filter(mask, 1, ndi.binary_erosion, bool)
     return out if out is not None else ndi.binary_erosion(mask)
+
+
+# ---------------------------------------------------------------------------
+# Scans side by side (the "Optimized" progress capsule)
+# ---------------------------------------------------------------------------
+# Batch tools that process whole scans independently run several of them at once on
+# threads. How many is decided in one place for every tool since 2.0.3:
+# pipeline/resourceGovernor.py (plan_workers: free RAM above a reserve, each tool's formula
+# corrected by what its runs really used on this computer, re-checked while the batch
+# runs). plan_scan_workers is kept as the name the tools already call; it only forwards.
+
+def plan_scan_workers(n_scans, peak_bytes_per_scan, max_workers, env_var, task='scan', tool=None,
+                      shared_bytes=0):
+    """How many scans a batch tool processes at once, and its resource tier.
+
+    n_scans: scans to process; peak_bytes_per_scan: estimated working memory of the largest
+    one (0 or less = unknown); max_workers: the tool's cap; env_var: name of the variable
+    that forces N (1 = one at a time); task: word for the tier reason ("scan to clean");
+    tool: the key the tool's memory measurements are kept under (default: derived from
+    env_var, e.g. AURORA_REGISTERED_CLEANUP_WORKERS -> "registered_cleanup"); shared_bytes:
+    memory the batch holds once, whatever the number of scans (a shared reference).
+    Returns ``(workers, tier)``; tier ``{level, reason}`` uses the DINO-Reg levels for the
+    "Optimized" capsule: generous = RAM allows every scan the cores and the cap allow,
+    standard = RAM lowers it but still more than one at a time, limited = one at a time
+    because of RAM or a single core. Only speed differs between levels.
+
+    The rule itself is resourceGovernor.plan_workers (see there). Run the batch inside
+    ``resourceGovernor.batch(tool, workers, tier, peak_bytes_per_scan, n_scans)`` so each
+    scan's start is re-checked against the memory free at that moment.
+    """
+    from . import resourceGovernor
+    return resourceGovernor.plan_workers(
+        tool or scan_tool_key(env_var), n_scans, peak_bytes_per_scan, max_workers, env_var, task,
+        shared_bytes=shared_bytes)
+
+
+def scan_tool_key(env_var):
+    """The governor's key for a tool known only by its worker variable."""
+    name = str(env_var or 'scan_batch').lower()
+    if name.startswith('aurora_'):
+        name = name[len('aurora_'):]
+    if name.endswith('_workers'):
+        name = name[:-len('_workers')]
+    return name or 'scan_batch'

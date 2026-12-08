@@ -105,6 +105,7 @@ LEASE_FREE_PATH_PREFIXES = (
     "/engine-terminal/",
     "/engine-report/",   # the report button works even while someone else uses Aurora
     "/engine-cancel/",   # the owner or a manager may cancel a member's task (engineCancel)
+    "/engine-recovery/", # the "Aurora stopped unexpectedly" notice (engineRecovery)
 )
 # Reads that do not use the computer: they neither need the lease nor refresh it (the
 # header's servers icon asks /engine-sharing/ every minute, which must not keep an idle

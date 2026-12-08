@@ -86,6 +86,11 @@ import numpy as np
 
 from . import gpuElastic as ge
 
+# FireANTs 1.5.0 imports POSIX-only fcntl; make it importable on Windows (fireantsCompat.py).
+from .fireantsCompat import install_fireants_windows_shim
+
+install_fireants_windows_shim()
+
 TAG = "DINOv3 elastic"
 ENGINE_LABEL = "DINOv3 elastic (FireANTs SyN)"
 DEFAULT_DINO_ELASTIC_SCALES = (8, 4, 2, 1)
@@ -646,6 +651,8 @@ def run_dino_elastic_registration(
             init_affine = None
             if affine_initialization:
                 # Affine on the intensity channel only (same as GPU elastic), features stay for SyN.
+                # Since 2026-12-07 gpuElastic._run_affine_init runs it as the ANTs affine does:
+                # global correlation, unmasked (a mask channel is ignored), field-of-view units.
                 aff_fixed = ge.ants_to_fireants_image(fixed_g, device, minus1_to_unit=True)
                 aff_moving = ge.ants_to_fireants_image(moving_g, device, minus1_to_unit=True)
                 if masked:
@@ -715,6 +722,8 @@ def run_dino_elastic_registration(
         "levels": tracker.level_log,
         "loss_schedule": loss.schedule_log,
         "affine_initialization": bool(affine_initialization),
+        # How the affine was found (gpuElastic.affine_init_record; since 2026-12-07).
+        "affine_init": ge.affine_init_record(init_affine, "cc"),
         "masked": bool(masked),
         "inverse": "ITK fixed-point inversion of the forward field (initial estimate -u)",
         "regularity": regularity,

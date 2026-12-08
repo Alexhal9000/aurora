@@ -59,7 +59,6 @@ fastjsonschema==2.20.0
 fastrlock==0.8.3
 filelock==3.32.3
 fireants==1.5.0
-fireants_fused_ops @ https://github.com/Alexhal9000/FireANTs/releases/download/fused-ops-fa1.5.0-torch2.11.0-cu130.cu128-py313-w1/fireants_fused_ops-1.2.0-130-cp313-cp313-linux_x86_64.whl#sha256=ccab4b21e891bd0e409b753c307e42feeda77f497a683d862ef342ad5347e76a
 Flask==3.1.3
 fonttools==4.60.2
 fqdn==1.5.1

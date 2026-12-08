@@ -217,6 +217,12 @@ def _parse_bool_request_flag(value, default=False):
 
 def _slice_worker_init(vertices, faces, plane_sets):
     global _SLICE_WORKER_VERTICES, _SLICE_WORKER_FACES, _SLICE_WORKER_PLANE_SETS
+    try:
+        # The worker ends itself if the engine dies (pipeline/workerGuard.py): no orphan keeps memory.
+        from pipeline import workerGuard
+        workerGuard.guard_worker()
+    except Exception:  # noqa: BLE001 - a worker without the guard still works
+        pass
     _SLICE_WORKER_VERTICES = vertices
     _SLICE_WORKER_FACES = faces
     _SLICE_WORKER_PLANE_SETS = plane_sets

@@ -46,6 +46,7 @@ from .referenceCalibratedThreshold import (  # Align Thresholds: Calibrated to R
 from .niftiVoxels import nifti_voxels  # stored-dtype voxel loads without get_fdata()'s float64 copy (same values)
 from .landmarkSchemes import copy_landmark_files_all_schemes  # Landmark schemes: every edit carries every scheme forward
 from .percentileNormalization import percentiles_like_numpy, percentile_normalize_voxels  # exact, threaded (tests: test_percentile_normalization)
+from . import resourceGovernor  # how many scans run at once, re-checked while a batch runs (2.0.3)
 from .parallelVolumeOps import gaussian_filter as parallel_gaussian_filter  # same array as scipy's gaussian_filter, threaded slabs (tests: test_parallel_gaussian)
 from .parallelGzip import atomic_nib_save_parallel  # same voxels/header as nib.save, gzip on several cores
 from .lowMemoryVolumeOps import first_true_indices, homogenize_unsigned_background, label_sizes  # identical lower-memory volume steps (tests: test_low_memory_volume_ops)
@@ -1657,29 +1658,15 @@ def _plan_percentile_workers(directory, scan_names):
     """How many scans Percentile Normalization maps at once, and its resource tier.
 
     One per logical core, capped by PERCENTILE_MAX_WORKERS, by the number of scans and by
-    free RAM: each running scan holds its loaded volume, the mapped volume and the lossy
-    preview's working copies (max(4 volume copies, 6 bytes per voxel), from the latest
-    edit's NIfTI header), so the largest sets how many fit in 70% of the available memory.
-    AURORA_PERCENTILE_WORKERS=N forces N (1 = one scan at a time, as before).
-    Returns ``(workers, tier)`` with the generous / standard / limited levels of the
-    "Optimized" capsule. The normalized scans are the same at every level.
+    memory: each running scan holds its loaded volume, the mapped volume and the lossy
+    preview's working copies (PERCENTILE_BYTES_PER_VOXEL, from the latest edit's NIfTI
+    header) plus the threaded passes' buffers (percentile_fixed_bytes). Both measured
+    (bench 2026-12-08). The largest goes to resourceGovernor.plan_workers, which
+    corrects it by what the tool really used on this computer and fits it into the free
+    memory above the reserve. AURORA_PERCENTILE_WORKERS=N forces N (1 = one scan at a
+    time, as before). Returns ``(workers, tier)`` with the generous / standard / limited
+    levels of the "Optimized" capsule. The normalized scans are the same at every level.
     """
-    gb = float(1024 ** 3)
-    n_scans = len(scan_names)
-    forced = os.environ.get("AURORA_PERCENTILE_WORKERS", "").strip()
-    if forced:
-        try:
-            workers = max(1, min(int(forced), n_scans))
-        except ValueError:
-            workers = 1
-        level = 'generous' if workers > 1 or n_scans <= 1 else 'limited'
-        return workers, {'level': level,
-                         'reason': f"{workers} scan(s) at a time (forced by AURORA_PERCENTILE_WORKERS)"}
-    cores = os.cpu_count() or 1
-    wanted = max(1, min(PERCENTILE_MAX_WORKERS, cores, n_scans))
-    if wanted == 1:
-        level, why = ('limited', "1 CPU core") if cores == 1 else ('generous', "1 scan to normalize")
-        return 1, {'level': level, 'reason': f"1 scan at a time ({why})"}
     peak = 0
     for scan_name in scan_names:
         scan_dir = os.path.join(directory, "extracted", scan_name)
@@ -1693,67 +1680,67 @@ def _plan_percentile_workers(directory, scan_names):
             voxels = int(np.prod([int(n) for n in header.get_data_shape()[:3]]))
             itemsize = int(header.get_data_dtype().itemsize)
         except Exception:
-            return 1, {'level': 'limited', 'reason': "one scan at a time (scan size unknown)"}
-        peak = max(peak, max(4 * voxels * itemsize, 6 * voxels))
-    try:
-        available = psutil.virtual_memory().available
-    except Exception:
-        available = None
-    if available is None or peak <= 0:
-        return 1, {'level': 'limited', 'reason': "one scan at a time (free RAM or scan size unknown)"}
-    fit = int(available * 0.7 // peak)
-    workers = max(1, min(wanted, fit))
-    memory = f"~{peak / gb:.1f} GB per scan, {fit} fit in 70% of {available / gb:.1f} GB free RAM"
-    if workers >= wanted:
-        level, why = 'generous', f"{cores} cores, at most {PERCENTILE_MAX_WORKERS} at once"
-    elif workers > 1:
-        level, why = 'standard', f"RAM-limited below {wanted}"
-    else:
-        level, why = 'limited', "RAM allows only one"
-    return workers, {'level': level, 'reason': f"{workers} scan(s) at a time ({why}; {memory})"}
+            peak = 0   # one scan of unknown size: the governor plans one at a time
+            break
+        peak = max(peak, PERCENTILE_BYTES_PER_VOXEL * voxels + percentile_fixed_bytes())
+    return resourceGovernor.plan_workers(
+        'percentile_normalization', len(scan_names), peak, PERCENTILE_MAX_WORKERS,
+        "AURORA_PERCENTILE_WORKERS", 'scan to normalize')
 
+
+# Percentile Normalization's memory per scan, measured (bench 2026-12-08: uint8 9.5,
+# uint16 7.2, float32 7.8 bytes per voxel, and ~1.0 GB with 32 threads / 0.4 GB with 1 for
+# the threaded passes' buffers).
+PERCENTILE_BYTES_PER_VOXEL = 10
+
+
+def percentile_fixed_bytes():
+    """The threaded passes' working buffers of one Percentile Normalization scan."""
+    return int((0.4 + 0.02 * (os.cpu_count() or 1)) * 1024 ** 3)
+
+
+def threshold_scan_peak_bytes(method, voxels, itemsize):
+    """Align Thresholds' memory for one scan, measured (bench 2026-12-08; bytes per voxel,
+    uint8 / uint16 / float32): Histogram Matching 10.7 / 14.1 / 12.3 (it runs Otsu on the
+    whole blurred volume); Percentile Matching 3.9 / 6.8 / 11.8 + ~0.2 GB; Otsu, Li,
+    Kapur 2.5 / 5.3 / 10.8; Calibrated to Reference 2.0 / 4.4 / 8.7 with its edge profile.
+    The reference, loaded before the batch, is not part of it."""
+    if method == 'histogram-matching':
+        return voxels * max(4 * itemsize, 15)
+    if method == 'percentile-matching':
+        return voxels * max(4 * itemsize, 6) + int(0.25 * 1024 ** 3)
+    return voxels * max(3 * itemsize, 3)
 
 # Most scans Align Thresholds analyses at once (each needs one core for its gzip load and
 # most of its analysis; more mainly adds disk contention). Free RAM can lower it
 # (_plan_threshold_workers).
 THRESHOLD_MAX_WORKERS = 4
-# Working arrays of Calibrated to Reference's edge profile per sampled voxel (float32
-# sample, blur, local minimum and maximum; masks of one phi evaluation), on at most
-# referenceCalibratedThreshold.MAX_SAMPLED_VOXELS samples.
-_THRESHOLD_EDGE_BYTES_PER_SAMPLE = 24
-_THRESHOLD_EDGE_MAX_SAMPLES = 12_000_000
 
 
 def _plan_threshold_workers(directory, scan_names, method):
     """How many scans Align Thresholds analyses at once, and its resource tier.
 
     One per logical core, capped by THRESHOLD_MAX_WORKERS, by the number of scans and by
-    free RAM: each running scan holds its loaded volume, the blurred copy and the
-    method's working arrays (max(4 volume copies, 6 bytes per voxel), plus the edge
-    profile for Calibrated to Reference; from the latest edit's NIfTI header), so the
-    largest sets how many fit in 70% of the available memory (the reference, already
-    loaded, is no longer part of it). Same Threshold for All loads no volume, so only
-    the cores limit it. AURORA_THRESHOLD_WORKERS=N forces N (1 = one scan at a time,
-    as before). Returns ``(workers, tier)`` with the generous / standard / limited
-    levels of the "Optimized" capsule. Every scan gets the same threshold at every level.
+    memory: each running scan holds its loaded volume, the blurred copy and the
+    method's working arrays (threshold_scan_peak_bytes, measured; from the latest
+    edit's NIfTI header). The
+    largest goes to resourceGovernor.plan_workers, which corrects it by what the tool
+    really used on this computer and fits it into the free memory above the reserve
+    (the reference, already loaded, is no longer part of it). Same Threshold for All
+    loads no volume, so only the cores limit it. AURORA_THRESHOLD_WORKERS=N forces N
+    (1 = one scan at a time, as before). Returns ``(workers, tier)`` with the generous /
+    standard / limited levels of the "Optimized" capsule. Every scan gets the same
+    threshold at every level.
     """
-    gb = float(1024 ** 3)
     n_scans = len(scan_names)
-    forced = os.environ.get("AURORA_THRESHOLD_WORKERS", "").strip()
-    if forced:
-        try:
-            workers = max(1, min(int(forced), n_scans))
-        except ValueError:
-            workers = 1
-        level = 'generous' if workers > 1 or n_scans <= 1 else 'limited'
-        return workers, {'level': level,
-                         'reason': f"{workers} scan(s) at a time (forced by AURORA_THRESHOLD_WORKERS)"}
-    cores = os.cpu_count() or 1
-    wanted = max(1, min(THRESHOLD_MAX_WORKERS, cores, n_scans))
-    if wanted == 1:
-        level, why = ('limited', "1 CPU core") if cores == 1 else ('generous', "1 scan to threshold")
-        return 1, {'level': level, 'reason': f"1 scan at a time ({why})"}
     if method == 'same-threshold':
+        cores = os.cpu_count() or 1
+        forced = os.environ.get("AURORA_THRESHOLD_WORKERS", "").strip()
+        try:
+            wanted = max(1, min(int(forced), max(1, n_scans))) if forced else max(
+                1, min(THRESHOLD_MAX_WORKERS, cores, max(1, n_scans)))
+        except ValueError:
+            wanted = 1
         return wanted, {'level': 'generous',
                         'reason': f"{wanted} scan(s) at a time (no volume to load; {cores} cores, "
                                   f"at most {THRESHOLD_MAX_WORKERS} at once)"}
@@ -1770,27 +1757,13 @@ def _plan_threshold_workers(directory, scan_names, method):
             voxels = int(np.prod([int(n) for n in header.get_data_shape()[:3]]))
             itemsize = int(header.get_data_dtype().itemsize)
         except Exception:
-            return 1, {'level': 'limited', 'reason': "one scan at a time (scan size unknown)"}
-        scan_peak = max(4 * voxels * itemsize, 6 * voxels)
-        if method == 'reference-calibrated':
-            scan_peak += min(voxels, _THRESHOLD_EDGE_MAX_SAMPLES) * _THRESHOLD_EDGE_BYTES_PER_SAMPLE
-        peak = max(peak, scan_peak)
-    try:
-        available = psutil.virtual_memory().available
-    except Exception:
-        available = None
-    if available is None or peak <= 0:
-        return 1, {'level': 'limited', 'reason': "one scan at a time (free RAM or scan size unknown)"}
-    fit = int(available * 0.7 // peak)
-    workers = max(1, min(wanted, fit))
-    memory = f"~{peak / gb:.1f} GB per scan, {fit} fit in 70% of {available / gb:.1f} GB free RAM"
-    if workers >= wanted:
-        level, why = 'generous', f"{cores} cores, at most {THRESHOLD_MAX_WORKERS} at once"
-    elif workers > 1:
-        level, why = 'standard', f"RAM-limited below {wanted}"
-    else:
-        level, why = 'limited', "RAM allows only one"
-    return workers, {'level': level, 'reason': f"{workers} scan(s) at a time ({why}; {memory})"}
+            peak = 0   # one scan of unknown size: the governor plans one at a time
+            break
+        peak = max(peak, threshold_scan_peak_bytes(method, voxels, itemsize))
+    # One key per method: their working memory per voxel differs.
+    return resourceGovernor.plan_workers(
+        f'align_thresholds_{method}', n_scans, peak, THRESHOLD_MAX_WORKERS,
+        "AURORA_THRESHOLD_WORKERS", 'scan to threshold')
 
 
 def _edit_number_of(path, scan_name):
@@ -1848,6 +1821,12 @@ class _BackgroundBatchProgress:
                 }
             async_to_sync(channel_layer.group_send)('progress_group', event)
 
+    def retried(self):
+        """A scan the resource governor runs again alone (it ran out of memory beside
+        other scans): its first start no longer counts."""
+        with self._lock:
+            self.started_count = max(0, self.started_count - 1)
+
     def finished(self):
         with self._lock:
             self.finished_count += 1
@@ -1869,7 +1848,8 @@ class HomogenizeBackgroundView(APIView):
         directory = request.data['directory']
         background_value = request.data['background_value']
         # Region used by the automatic estimator: 'outside' (Surrounding air,
-        # default) or 'surrounding_tissue' (near band, inside or outside).
+        # default) or 'surrounding_tissue' (closeness-weighted surroundings,
+        # inside or outside, brightest mode).
         background_region = normalize_background_region(request.data.get('background_region'))
         flag_filter = normalize_flag_filter_value(
             request.data.get('flagFilter', 'off') if request.data else 'off',
@@ -2011,6 +1991,10 @@ class HomogenizeBackgroundView(APIView):
         print(f"Background offset correction: {workers} scan(s) at a time "
               f"({resource_tier['level']}: {resource_tier['reason']})")
         batch_progress = _BackgroundBatchProgress(scan_count, resource_tier)
+        # One governed batch (pipeline/resourceGovernor.py): a scan only starts while the memory
+        # free at that moment still allows it, the run is measured, and a scan that runs out of
+        # memory beside others is rolled back by its transaction and run again alone.
+        governed = resourceGovernor.batch_for('background_offset', workers, resource_tier, scan_count)
 
         def run_one(scan_name):
             try:
@@ -2022,18 +2006,24 @@ class HomogenizeBackgroundView(APIView):
                     return self._correct_one_scan(
                         directory, scan_name, optimal_background, background_region, batch_progress)
             except Exception as e:
+                if governed.retry_alone(e):
+                    batch_progress.retried()
+                    raise
                 print(f"Error homogenizing {scan_name}: {str(e)}")
                 import traceback
                 traceback.print_exc()
                 return 'failed'
             finally:
-                batch_progress.finished()
+                if not governed.retrying():
+                    batch_progress.finished()
 
-        if workers <= 1:
-            outcomes = [run_one(name) for name in scan_names]
-        else:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-                outcomes = list(executor.map(run_one, scan_names))
+        with governed:
+            run_governed = governed.guard(run_one)
+            if workers <= 1:
+                outcomes = [run_governed(name) for name in scan_names]
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                    outcomes = list(executor.map(run_governed, scan_names))
         # Lists in the same (alphabetical) order as a serial run.
         for scan_name, outcome in zip(scan_names, outcomes):
             if outcome == 'corrected':
@@ -2295,9 +2285,11 @@ class HomogenizeBackgroundView(APIView):
         One per logical core, capped by BACKGROUND_MAX_WORKERS, by the number of
         scans and by free RAM: each running scan holds its volume a few times over
         (loaded, shifted, int32 copies for signed scans, the lossy preview) plus the
-        estimator's sampled working arrays, so the largest scan's estimate
-        (_background_scan_peak_bytes) sets how many fit in 70% of the available
-        memory. AURORA_BACKGROUND_WORKERS=N forces N (1 = one scan at a time).
+        estimator's sampled working arrays. The largest scan's estimate
+        (_background_scan_peak_bytes) goes to resourceGovernor.plan_workers, which
+        corrects it by what the tool really used on this computer and fits it into
+        the free memory above the reserve. AURORA_BACKGROUND_WORKERS=N forces N
+        (1 = one scan at a time).
 
         Returns ``(workers, tier)``; tier ``{level, reason}`` uses the DINO-Reg levels
         (torchCompute.RESOURCE_TIER_*) for the "Optimized" progress capsule:
@@ -2305,52 +2297,19 @@ class HomogenizeBackgroundView(APIView):
         lowers it but still more than one at a time, limited = one at a time because
         of RAM or a single core. The offsets are the same at every level.
         """
-        gb = float(1024 ** 3)
-        forced = os.environ.get("AURORA_BACKGROUND_WORKERS", "").strip()
-        if forced:
-            try:
-                workers = max(1, min(int(forced), len(scan_names)))
-            except ValueError:
-                workers = 1
-            level = 'generous' if workers > 1 or len(scan_names) <= 1 else 'limited'
-            return workers, {
-                'level': level,
-                'reason': f"{workers} scan(s) at a time (forced by AURORA_BACKGROUND_WORKERS)",
-            }
-        cores = os.cpu_count() or 1
-        wanted = max(1, min(BACKGROUND_MAX_WORKERS, cores, len(scan_names)))
         peak = 0
         for scan_name in scan_names:
             peak = max(peak, self._background_scan_peak_bytes(directory, scan_name))
-        try:
-            available = psutil.virtual_memory().available
-        except Exception:
-            available = None
-        if available is None or peak <= 0:
-            return 1, {'level': 'limited', 'reason': "one scan at a time (free RAM or scan size unknown)"}
-        fit = int(available * 0.7 // peak)
-        workers = max(1, min(wanted, fit))
-        memory = (f"~{peak / gb:.1f} GB per scan, {fit} fit in 70% of "
-                  f"{available / gb:.1f} GB free RAM")
-        if workers >= wanted:
-            if wanted == 1 and cores == 1:
-                level, why = 'limited', "1 CPU core"
-            elif wanted == 1:
-                level, why = 'generous', "1 scan to correct"
-            else:
-                level, why = 'generous', f"{cores} cores, at most {BACKGROUND_MAX_WORKERS} at once"
-        elif workers > 1:
-            level, why = 'standard', f"RAM-limited below {wanted}"
-        else:
-            level, why = 'limited', "RAM allows only one"
-        return workers, {
-            'level': level,
-            'reason': f"{workers} scan(s) at a time ({why}; {memory})",
-        }
+        return resourceGovernor.plan_workers(
+            'background_offset', len(scan_names), peak, BACKGROUND_MAX_WORKERS,
+            "AURORA_BACKGROUND_WORKERS", 'scan to correct')
 
     @staticmethod
     def _background_scan_peak_bytes(directory, scan_name):
-        """Rough peak memory of correcting one scan, from its NIfTI header only."""
+        """Peak memory of correcting one scan, from its NIfTI header only. Measured (bench
+        2026-12-08): uint8 5.0, uint16 4.7, float32 7.8 bytes per voxel (loaded and shifted
+        volumes, the lossy preview) + ~0.4 GB for the estimator, which works on a capped
+        sample whatever the scan's size."""
         scan_dir = os.path.join(directory, "extracted", scan_name)
         latest = sorted(
             glob.glob(os.path.join(scan_dir, f"{scan_name}_edit_*_*.nii.gz")),
@@ -2364,12 +2323,7 @@ class HomogenizeBackgroundView(APIView):
         except Exception:
             return 0
         voxels = int(np.prod(shape))
-        volume_bytes = voxels * itemsize
-        # Loaded + shifted volume, int32 path of signed scans (2 x 4 bytes/voxel), lossy
-        # preview: bounded by 6 volume copies; estimator: <= MAX_SAMPLED_VOXELS samples
-        # (stride >= 2) at ~48 bytes each (blur, masks, two EDTs).
-        estimator_voxels = min(voxels // 8 + 1, 16_000_000)
-        return max(6 * volume_bytes, voxels * 10) + estimator_voxels * 48
+        return voxels * max(2 * itemsize, 5) + int(0.45 * 1024 ** 3)
 
     @staticmethod
     def _skip_summary(backfixed=0, elastic=0, faulty=0, flag_filter=0, linked=0, meshes=0):
@@ -2392,11 +2346,13 @@ class HomogenizeBackgroundView(APIView):
     def _get_background_value(self, data, current_threshold, region=None):
         """Automatic background offset for one scan.
 
-        Uses the distance-guarded peak estimator (see ``backgroundOffsetEstimation``):
-        the histogram peak of blurred below-threshold voxels that lie beyond
-        a 3-sigma edge guard from the specimen and from constant padding
-        (far exterior for 'outside', near band for 'surrounding_tissue'). When too few eligible voxels exist, the
-        legacy sub-threshold histogram mode is used and the reason recorded.
+        Uses the distance-guarded estimator (see ``backgroundOffsetEstimation``)
+        on blurred below-threshold voxels that lie beyond a 3-sigma edge guard
+        from the specimen and from constant padding: 'outside' takes the most
+        common value of the far exterior; 'surrounding_tissue' weights every
+        voxel by its closeness to the specimen and takes the brightest
+        significant mode. When too few eligible voxels exist, the legacy
+        sub-threshold histogram mode is used and the reason recorded.
 
         Returns ``(value, info)``; ``info`` is stored in the scan metadata.
         """
@@ -2740,6 +2696,10 @@ class ApplyThresholdView(APIView):
             workers, resource_tier = _plan_threshold_workers(directory, scan_names, method)
             print(f"Align thresholds: {resource_tier['reason']} [{resource_tier['level']}]")
             batch_progress = _BackgroundBatchProgress(total_scans, resource_tier)
+            # One governed batch (pipeline/resourceGovernor.py): a scan only starts while the memory
+            # free at that moment still allows it, the run is measured, and a scan that runs out of
+            # memory beside others is rolled back by its transaction and run again alone.
+            governed = resourceGovernor.batch_for('align_thresholds', workers, resource_tier, total_scans)
 
             def run_one(scan_name):
                 try:
@@ -2750,16 +2710,22 @@ class ApplyThresholdView(APIView):
                     with subject_transaction(directory, scan_name, 'apply_threshold'):
                         self._threshold_one_scan(directory, scan_name, method, reference, reference_stats, batch_progress)
                 except Exception as e:
+                    if governed.retry_alone(e):
+                        batch_progress.retried()
+                        raise
                     print(f"Error processing {scan_name}: {str(e)}")
                 finally:
-                    batch_progress.finished()
+                    if not governed.retrying():
+                        batch_progress.finished()
 
-            if workers <= 1:
-                for scan_name in scan_names:
-                    run_one(scan_name)
-            else:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-                    list(executor.map(run_one, scan_names))
+            with governed:
+                run_governed = governed.guard(run_one)
+                if workers <= 1:
+                    for scan_name in scan_names:
+                        run_governed(scan_name)
+                else:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                        list(executor.map(run_governed, scan_names))
             
             return Response({"status": "success", "message": "Threshold application completed"})
             
@@ -3787,6 +3753,10 @@ class MatchHistogramView(APIView):
         same as in a serial run. AURORA_PERCENTILE_WORKERS=1 restores one at a time.
         """
         workers, resource_tier = _plan_percentile_workers(directory, scan_names)
+        # One governed batch (pipeline/resourceGovernor.py): a scan only starts while the memory
+        # free at that moment still allows it, the run is measured, and a scan that runs out of
+        # memory beside others is rolled back by its transaction and run again alone.
+        governed = resourceGovernor.batch_for('percentile_normalization', workers, resource_tier, len(scan_names))
         print(f"Percentile normalization: {resource_tier['reason']} [{resource_tier['level']}]")
         batch_progress = _BackgroundBatchProgress(total_scans, resource_tier)
 
@@ -3887,16 +3857,22 @@ class MatchHistogramView(APIView):
                     _release_scan_memory()
 
             except Exception as e:
+                if governed.retry_alone(e):
+                    batch_progress.retried()
+                    raise
                 print(f"Error processing {scan_name}: {str(e)}")
             finally:
-                batch_progress.finished()
+                if not governed.retrying():
+                    batch_progress.finished()
 
-        if workers <= 1:
-            for scan_name in scan_names:
-                _normalize_one(scan_name)
-        else:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-                list(executor.map(_normalize_one, scan_names))
+        with governed:
+            normalize_governed = governed.guard(_normalize_one)
+            if workers <= 1:
+                for scan_name in scan_names:
+                    normalize_governed(scan_name)
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                    list(executor.map(normalize_governed, scan_names))
     
     # CRASH-SAFE PROTOCOL (see pipeline/crashSafety.py): every file this writes goes through
     # an atomic_* helper, so a crash never leaves a half-written file. Subject data written
@@ -4864,6 +4840,29 @@ class BatchCleanupMeshView(APIView):
         }, status=status.HTTP_200_OK)
 
 
+def _n4_resource_tier():
+    """Resource tier of N4 bias correction for the "Optimized" progress capsule.
+
+    N4 runs one scan at a time with ITK's threads on every logical core
+    (ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS, set at import above). Measured 2026-12-03
+    (ANTsPy 0.6.3, 4 cores, 160^3): one N4 used ~3.1 of 4 cores, and four scans side by
+    side in threads took the same total time as one after another, so a batch gains
+    nothing from running scans at once. Splitting the cores between scans would also
+    change the result: N4's B-spline fit sums per thread, and 1 vs 4 ITK threads gave
+    outputs up to ~0.01 apart. Keeping all threads on one scan keeps results identical to
+    before. The full-res save is compressed on several cores (parallelGzip).
+    """
+    try:
+        threads = int(os.environ.get("ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS", "") or 0)
+    except ValueError:
+        threads = 0
+    threads = threads or (os.cpu_count() or 1)
+    if threads <= 1:
+        return {'level': 'limited', 'reason': "1 scan at a time, N4 on 1 CPU core"}
+    return {'level': 'generous',
+            'reason': f"1 scan at a time, N4 threaded on {threads} cores, multi-core save"}
+
+
 class N4BiasCorrectionView(APIView):
     def post(self, request):
         directory = request.data.get('directory')
@@ -4935,25 +4934,27 @@ class N4BiasCorrectionView(APIView):
             if skipped_preserved_meshes:
                 print(f"Skipping preserved mesh subjects for N4 bias correction: {skipped_preserved_meshes}")
 
-        # Initialize WebSocket progress tracking
-        if filename is None:
-            total_scans = len(scan_names)
-            channel_layer = get_channel_layer()
-            if channel_layer is not None and total_scans > 0:
-                print("Sending progress update")
-                async_to_sync(channel_layer.group_send)(
-                    'progress_group',
-                    {
-                        'type': 'send_progress',
-                        'progress': 0,
-                        'scan_name': scan_names[0] if scan_names else "",
-                        'custom_message': 'Starting N4 bias correction for all scans...',
-                        'total': total_scans,
-                        'current': 0,
-                    }
-                )
-        else:
-            channel_layer = None
+        # Initialize WebSocket progress tracking (also for a single scan, so its progress
+        # bar shows the scan and the "Optimized" capsule like the batch does).
+        total_scans = len(scan_names)
+        channel_layer = get_channel_layer()
+        resource_tier = _n4_resource_tier()
+        print(f"N4 bias correction: {resource_tier['reason']} [{resource_tier['level']}]")
+        if channel_layer is not None and total_scans > 0:
+            print("Sending progress update")
+            async_to_sync(channel_layer.group_send)(
+                'progress_group',
+                {
+                    'type': 'send_progress',
+                    'progress': 0,
+                    'scan_name': scan_names[0] if scan_names else "",
+                    'custom_message': ('Starting N4 bias correction for all scans...' if filename is None
+                                       else f'Starting N4 bias correction for {filename}...'),
+                    'total': total_scans,
+                    'current': 0,
+                    'resource_tier': dict(resource_tier),
+                }
+            )
         
         processed_scans = []
         # Process each scan
@@ -4971,7 +4972,7 @@ class N4BiasCorrectionView(APIView):
                     latest_edit -= 1
                 
                     # Send progress update
-                    if channel_layer is not None and filename is None:
+                    if channel_layer is not None:
                         progress = ((idx) / total_scans)
                         async_to_sync(channel_layer.group_send)(
                             'progress_group',
@@ -4982,6 +4983,7 @@ class N4BiasCorrectionView(APIView):
                                 'custom_message': f'Applying N4 bias correction to {scan_name}...',
                                 'total': total_scans,
                                 'current': idx + 1,
+                                'resource_tier': dict(resource_tier),
                             }
                         )
                 
@@ -5023,7 +5025,8 @@ class N4BiasCorrectionView(APIView):
                 
                                     # Save the corrected image
                     output_path = os.path.join(directory, "extracted", scan_name, f"{scan_name}_edit_{edit_number}_n4corrected.nii.gz")
-                    atomic_nib_save(new_nifti, output_path)
+                    # Compressed on several cores; decompresses to the same bytes as nib.save.
+                    atomic_nib_save_parallel(new_nifti, output_path)
                 
                     # Load the metadata JSON
                     json_path = os.path.join(directory, "extracted", scan_name, f"{scan_name}.json")
@@ -5114,16 +5117,17 @@ class N4BiasCorrectionView(APIView):
                 print(f"Error processing {scan_name}: {str(e)}")
         
         # Send final progress update
-        if channel_layer is not None and filename is None:
+        if channel_layer is not None:
             async_to_sync(channel_layer.group_send)(
                 'progress_group',
                 {
                     'type': 'send_progress',
                     'progress': 1.0,
-                    'scan_name': "All scans",
+                    'scan_name': "All scans" if filename is None else filename,
                     'custom_message': 'N4 bias correction completed',
                     'total': total_scans,
                     'current': total_scans,
+                    'resource_tier': dict(resource_tier),
                 }
             )
 

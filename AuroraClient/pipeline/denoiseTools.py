@@ -94,6 +94,16 @@ from .coordinateFrames import (
 # ============================================================================
 
 
+def _guard_denoise_worker():
+    """Pool initializer: the worker ends itself if the engine dies
+    (pipeline/workerGuard.py), so no orphan keeps its slabs in memory."""
+    try:
+        from pipeline import workerGuard
+        workerGuard.guard_worker()
+    except Exception:  # noqa: BLE001 - a worker without the guard still works
+        pass
+
+
 def _denoise_slab_batch_worker_shared(worker_id, batch_indices, shm_name, array_shape, array_dtype, h, template_size, search_size, progress_dict, lock):
     """
     Worker function that processes a batch of slabs using shared memory.
@@ -459,7 +469,8 @@ class DenoiseAllScansView(APIView):
                         completed_batches = 0
                         batch_completion_times = []
                         
-                        with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers) as executor:
+                        with concurrent.futures.ProcessPoolExecutor(
+                                max_workers=max_workers, initializer=_guard_denoise_worker) as executor:
                             # Submit all batches with progress tracking
                             future_to_batch = {
                                 executor.submit(
@@ -626,7 +637,8 @@ class DenoiseAllScansView(APIView):
                 print(f"Created shared memory for cubes: {shm_data.name} ({data_normalized.nbytes / 1024**2:.1f} MB)")
 
                 try:
-                    with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers) as executor:
+                    with concurrent.futures.ProcessPoolExecutor(
+                                max_workers=max_workers, initializer=_guard_denoise_worker) as executor:
                         future_to_batch = {
                             executor.submit(
                                 _denoise_cube_batch_worker_shared,

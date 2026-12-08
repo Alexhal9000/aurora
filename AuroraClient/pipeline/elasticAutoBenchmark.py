@@ -38,23 +38,32 @@ Tissue-agnostic: "foreground" is everything above each edit's own threshold
    (reference foreground dilated 20 voxels, reference-only) and affine initialization as
    configured. Pilot warps live in the engine's temp run folders and are deleted after
    scoring; nothing is written into the subjects.
-4. Scoring, with Aurora's own metrics (the ones stored as elastic_dice, elastic_ncc and
-   elastic_surface_distance, so the numbers mean what the app shows), on the pilot grid:
-     quick     Dice of the thresholded foregrounds and the union-mask NCC
-               (views.compute_union_mask_ncc); quick score = (Dice + NCC) / 2. Every pilot.
-     surface   1 - share of the subject's outer-shell vertices farther than 6 voxels (of
-               the subject's voxel size) from the reference shell
-               (views.elastic_surface_distance_portion: marching cubes + outer shell,
-               slower). Only for the top 2 candidates, as the tie-break, and for the
-               confirmation run.
-     regularity folding above MAX_FOLDING_PCT disqualifies; when accuracy (quick and
-               surface) cannot separate the top 2, the one with the clearly smaller SD log|J|
-               (> REGULARITY_MARGIN relative) is preferred over the simpler one.
+4. Scoring on the pilot grid, every pilot (owner's choice 2026-12-03: measured from the
+   REFERENCE side, so extra anatomy in a subject, which biases Dice and the union-mask NCC,
+   does not decide; Dice is still reported, never used):
+     ncc       Pearson NCC of the intensities inside the reference foreground
+               (reference > its threshold), ncc_in_reference.
+     surface   mean distance surface_mean_mm of the reference's outer-shell vertices to the
+               warped subject's surface, as surface_score = 1 / (1 + surface_mean_mm /
+               subject voxel size) (1 = perfect; in subject voxels, so resolution-independent),
+               and, reported only, the share of those vertices within 6 subject voxels
+               ("surface"; surface_from_reference). The reference shell is the
+               app's (marching cubes, Gaussian sigma 0.3, ALPACA outer shell), built once per
+               grid; the subject surface is its whole mesh, so subject-only structures
+               neither add error nor hide the reference surface. Note: the app's stored
+               elastic_surface_distance measures the other direction (subject shell to
+               reference shell).
+     quick     (ncc + surface_score) / 2, the main score. Since 2026-12-03 (owner): the
+               6-voxel share used before saturated at 1.0 on every run and so never separated
+               candidates; the mean distance does.
+     regularity folding above MAX_FOLDING_PCT disqualifies; when accuracy cannot separate
+               the top setups, the user's priority decides (final_tiebreak).
    The best mean quick score wins if it beats the runner-up by more than the
-   between-subject spread of the paired differences (mean > SD). Otherwise the surface
-   score of the top 2 decides by the same rule, and if that is not clear either the
-   simpler configuration (base first) is kept. Landmarks are never used: in Aurora they
-   are the downstream product of registration-based propagation, so they cannot judge it.
+   between-subject spread of the paired differences (mean > SD). Otherwise the mean
+   reference-surface distance of the top 2 decides by the same rule (lower wins), and if
+   that is not clear either, the priority among the equally accurate setups. Landmarks are
+   never used: in Aurora they are the downstream product of registration-based
+   propagation, so they cannot judge it.
 5. Optional confirmation: the winner once on one subject at full resolution (or
    downscaled if full resolution does not fit), scored exactly like the app (full grid).
 
@@ -392,39 +401,52 @@ def resolve_from_facts(f):
 
 def _candidate(level, loss, affine, mask, fused, label, double_pass=False):
     return {"label": label, "level": int(level), "loss_type": loss, "affine_initialization": bool(affine),
-            "use_mask": bool(mask), "use_fused_kernels": bool(fused and not mask), "double_pass": bool(double_pass)}
+            "use_mask": bool(mask), "use_fused_kernels": bool(fused), "double_pass": bool(double_pass)}
 
 
 def build_candidates(facts, fused_available):
     """Base configuration from the questionnaire rules plus up to three one-step neighbours."""
-    from .gpuElastic import FUSED_KERNELS_DEFAULT_ON
+    from .gpuElastic import FUSED_KERNELS_DEFAULT_ON, masked_fused_supported
 
     r = resolve_from_facts(facts)
     mask = bool(facts.get("maskNeeded"))
     fused_ok = fused_available and r["loss_type"] == "cc"
     # The base follows the app's default (gpuElastic.FUSED_KERNELS_DEFAULT_ON, on since
-    # 2026-12-01; else only for the Speed priority); the "fused kernels on/off" neighbour below
-    # still pilots the other path.
-    fused = fused_ok and not mask and (FUSED_KERNELS_DEFAULT_ON or facts.get("priority") == "speed")
-    base = _candidate(r["level"], r["loss_type"], r["affine"], mask, fused, "base (questionnaire rules)")
+    # 2026-12-01; else only for the Speed priority); a "fused kernels on" neighbour below
+    # still pilots the other path. With or without "Use mask" since 2026-12-03 (masked fused
+    # CC fixed by the PR #117 gradient scaling, gpuElastic.masked_fused_supported), so every
+    # candidate, the "Use mask on/off" neighbour included, runs the same kernels as the base.
+    # Without the fix a masked candidate stays lean (the engine's plan would fall back anyway).
+    fused = fused_ok and (FUSED_KERNELS_DEFAULT_ON or facts.get("priority") == "speed")
+    mask_fused_ok = masked_fused_supported() if fused_ok else False
+
+    def fused_with(m):
+        return fused and (not m or mask_fused_ok)
+    base = _candidate(r["level"], r["loss_type"], r["affine"], mask, fused_with(mask), "base (questionnaire rules)")
     out = [base]
     lv = base["level"]
     # Extreme shape differences (measured variability "high", not just size): pilot a FireANTs
     # double pass of the base (gpuElastic.run_gpu_elastic_double_pass), second in the list so
     # the time budget keeps it.
     if facts.get("variability") == "high" and facts.get("highKind") != "size":
-        out.append(_candidate(lv, base["loss_type"], base["affine_initialization"], mask, fused,
+        out.append(_candidate(lv, base["loss_type"], base["affine_initialization"], mask, fused_with(mask),
                               "double pass", double_pass=True))
     alt = lv + 1 if facts.get("variability") != "low" else lv - 1
     if alt not in VALIDATED_LEVELS:
         alt = lv - 1 if (lv - 1) in VALIDATED_LEVELS else lv + 1
     if alt in VALIDATED_LEVELS and alt != lv:
-        out.append(_candidate(alt, base["loss_type"], base["affine_initialization"], mask, fused, f"level {alt}"))
+        out.append(_candidate(alt, base["loss_type"], base["affine_initialization"], mask, fused_with(mask),
+                              f"level {alt}"))
     out.append(_candidate(lv, base["loss_type"], base["affine_initialization"], not mask,
-                          fused_ok and mask, "Use mask " + ("off" if mask else "on")))
-    if fused_ok and not mask:
-        out.append(_candidate(lv, base["loss_type"], base["affine_initialization"], False, not fused,
-                              "fused kernels " + ("off" if fused else "on")))
+                          fused_with(not mask), "Use mask " + ("off" if mask else "on")))
+    # Fused kernels: since the PR #117 gradient fix they are as smooth and accurate as the lean
+    # path (gpuElastic.FUSED_KERNELS_DEFAULT_ON, owner's decision 2026-12-01), so a "fused
+    # kernels off" pilot would only spend the budget re-measuring that (2026-12-03). The "on"
+    # neighbour is still piloted when the base runs lean (default switched off), with the base's
+    # mask (masked only when masked_fused_supported, 2026-12-03).
+    if fused_ok and not base["use_fused_kernels"] and (not mask or mask_fused_ok):
+        out.append(_candidate(lv, base["loss_type"], base["affine_initialization"], mask, True,
+                              "fused kernels on"))
     seen, uniq = set(), []
     for c in out:
         key = (c["level"], c["loss_type"], c["affine_initialization"], c["use_mask"], c["use_fused_kernels"],
@@ -498,29 +520,109 @@ def _cleanup(out):
             shutil.rmtree(os.path.dirname(path), ignore_errors=True)
 
 
-def quick_metrics(ref_arr, ref_thr, warped, mov_thr):
-    """Dice and union-mask NCC as ElasticRegistrationView computes elastic_dice / elastic_ncc."""
-    from .views import compute_union_mask_ncc
+def ncc_in_reference(ref_arr, ref_thr, warped):
+    """Pearson NCC of the intensities inside the reference foreground (reference > its threshold)."""
+    fg = ref_arr > ref_thr
+    if int(np.count_nonzero(fg)) <= 1:
+        return 0.0
+    a = ref_arr[fg].astype(np.float64)
+    b = warped[fg].astype(np.float64)
+    a -= a.mean()
+    b -= b.mean()
+    denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+    return float(np.dot(a, b) / denom) if denom > 0 else 0.0
 
+
+def quick_metrics(ref_arr, ref_thr, warped, mov_thr):
+    """
+    Volume metrics of one pilot: ncc inside the reference foreground (decides, with the
+    surface_score) and Dice of the thresholded foregrounds (reported only; biased by extra
+    anatomy). The surface part comes from surface_from_reference; combine_quick adds it.
+    """
     rf, mf = ref_arr > ref_thr, warped > mov_thr
     dice = float(2.0 * np.logical_and(rf, mf).sum() / max(rf.sum() + mf.sum(), 1))
-    ncc = float(compute_union_mask_ncc(ref_arr, warped, ref_thr, mov_thr))
-    return {"dice": round(dice, 4), "ncc": round(ncc, 4), "quick": round((dice + ncc) / 2.0, 4)}
+    return {"dice": round(dice, 4), "ncc": round(ncc_in_reference(ref_arr, ref_thr, warped), 4)}
 
 
-def surface_metric(ref_arr, ref_thr, warped, mov_thr, spacing_mm, subject_voxel_mm):
-    """elastic_surface_distance as the app stores it: 1 - share of shell vertices beyond 6 voxels."""
+_ALPACA = None
+
+
+def _alpaca():
+    """One ALPACA instance for the surface scores (pipeline/ALPACA.py, the class the view uses),
+    imported directly so standalone scripts need no Django settings (2026-12-03)."""
+    global _ALPACA
+    if _ALPACA is None:
+        from .ALPACA import ALPACA
+        _ALPACA = ALPACA()
+    return _ALPACA
+
+
+def _surface_mesh(volume, threshold, spacing_mm):
+    """The app's surface: marching cubes of the Gaussian-smoothed (sigma 0.3) volume at its threshold."""
+    from scipy.ndimage import gaussian_filter
+    from skimage import measure
+
+    spacing = (float(spacing_mm),) * 3 if np.isscalar(spacing_mm) else tuple(float(x) for x in spacing_mm)
+    v, f, _, _ = measure.marching_cubes(gaussian_filter(volume, sigma=0.3), level=threshold, spacing=spacing)
+    return v, f[:, ::-1]
+
+
+def reference_outer_shell(ref_arr, ref_thr, spacing_mm):
+    """Vertices of the reference's outer shell (ALPACA.get_outer_mesh), once per grid; None on failure."""
     import contextlib
     import io
 
-    from .views import elastic_surface_distance_portion
+    alpaca = _alpaca()
 
-    # ALPACA's outer-shell extraction prints its visibility votes and hole-healing waves
-    # (hundreds of lines per mesh); keep the engine log readable during the benchmark.
-    with contextlib.redirect_stdout(io.StringIO()):
-        portion = elastic_surface_distance_portion(warped, ref_arr, mov_thr, ref_thr,
-                                                   spacing_mm=spacing_mm, error_threshold_mm=6 * subject_voxel_mm)
-    return round(1.0 - float(portion), 4)
+    try:
+        # ALPACA's outer-shell extraction prints its visibility votes (hundreds of lines).
+        with contextlib.redirect_stdout(io.StringIO()):
+            v, f = _surface_mesh(ref_arr, ref_thr, spacing_mm)
+            ov, _of = alpaca.get_outer_mesh(v, f)
+        return np.asarray(ov, dtype=np.float64)
+    except Exception as exc:  # noqa: BLE001 - scored as 0 below, and logged
+        log(f"reference outer shell failed: {exc}")
+        return None
+
+
+def surface_from_reference(ref_shell, warped, mov_thr, spacing_mm, subject_voxel_mm):
+    """
+    Reference-side surface agreement of one warped subject: distance of every reference
+    outer-shell vertex to the subject's whole surface. Returns {"surface": share of the
+    reference vertices within 6 subject voxels (reported only), "surface_mean_mm": mean
+    distance, "surface_score": 1 / (1 + surface_mean_mm / subject_voxel_mm) (main score,
+    2026-12-03)}; {"surface": 0.0, "surface_mean_mm": None, "surface_score": 0.0} on failure
+    (as the app scores a failure).
+
+    surface_score (2026-12-03): 1 = perfect, 0.5 at a mean distance of one subject voxel,
+    -> 0 as the distance grows. Measured in subject voxels so pilots on a downscaled grid and
+    the full-resolution confirmation are on the same footing. Replaced the 6-voxel share in
+    the main score because that share saturated at 1.0 on every run.
+    """
+    alpaca = _alpaca()
+
+    try:
+        if ref_shell is None or not len(ref_shell):
+            raise ValueError("no reference shell")
+        v, f = _surface_mesh(warped, mov_thr, spacing_mm)
+        d = np.asarray(alpaca.calculate_landmark_distances(ref_shell, v, f), dtype=np.float64)
+        mean_mm = float(np.mean(d))
+        return {"surface": round(1.0 - float(np.mean(d > 6.0 * float(subject_voxel_mm))), 4),
+                "surface_mean_mm": round(mean_mm, 5),
+                "surface_score": round(1.0 / (1.0 + mean_mm / float(subject_voxel_mm)), 4)}
+    except Exception as exc:  # noqa: BLE001
+        log(f"surface score failed: {exc}")
+        return {"surface": 0.0, "surface_mean_mm": None, "surface_score": 0.0}
+
+
+def combine_quick(q):
+    """
+    The main score: (ncc inside the reference foreground + reference surface_score) / 2.
+    Since 2026-12-03 surface_score (mean reference-surface distance in subject voxels, see
+    surface_from_reference) instead of the 6-voxel share ("surface", reported only).
+    """
+    q["quick"] = round((q["ncc"] + q.get("surface_score", 0.0)) / 2.0, 4)
+    return q
 
 
 def _paired(results, a_idx, b_idx, key):
@@ -547,8 +649,13 @@ def summarize(results, candidates):
             continue
         m = lambda k: round(float(np.mean([r["metrics"][k] for r in rows])), 4)
         fold = float(np.max([r["folding_pct"] for r in rows]))
+        dists = [r["metrics"].get("surface_mean_mm") for r in rows if r["metrics"].get("surface_mean_mm") is not None]
         table.append({**c, "index": ci, "n": len(rows), "quick": m("quick"), "dice": m("dice"), "ncc": m("ncc"),
-                      "surface": None, "max_folding_pct": round(fold, 4),
+                      "surface": m("surface"),
+                      # main-score surface term since 2026-12-03 (mean over the pilots)
+                      "surface_score": m("surface_score"),
+                      "surface_mean_mm": round(float(np.mean(dists)), 5) if dists else None,
+                      "max_folding_pct": round(fold, 4),
                       "sd_log_jacobian": round(float(np.mean([r["sd_log_jacobian"] for r in rows])), 4),
                       "seconds_per_subject": round(float(np.mean([r["seconds"] for r in rows])), 1),
                       "disqualified": f"folding {fold:.2f}% > {MAX_FOLDING_PCT}%" if fold > MAX_FOLDING_PCT else None})
@@ -566,21 +673,25 @@ def decide_quick(table, results):
     best, runner = ok[0], ok[1]
     mean_d, sd_d, n = _paired(results, best["index"], runner["index"], "quick")
     if n and mean_d > 0 and mean_d > sd_d:
-        return best, ok[:2], (f"'{best['label']}' beat '{runner['label']}' on Dice + NCC beyond the between-subject "
+        return best, ok[:2], (f"'{best['label']}' beat '{runner['label']}' on NCC + surface beyond the between-subject "
                               f"spread (paired difference {mean_d:.4f} > SD {sd_d:.4f}, n={n})")
-    return None, ok[:2], (f"Dice + NCC did not separate '{best['label']}' and '{runner['label']}' "
+    return None, ok[:2], (f"NCC + surface did not separate '{best['label']}' and '{runner['label']}' "
                           f"(paired difference {mean_d:.4f}, SD {sd_d if math.isfinite(sd_d) else float('nan'):.4f}, n={n})")
 
 
 def decide_surface(table, results, top2):
-    """Surface score of the top 2: (winner, note) when it separates them beyond the spread, else (None, note)."""
+    """
+    Tie-break of the top 2 by the mean distance of the reference's outer shell to the warped
+    subject surface (surface_mean_mm, lower is better), same paired rule: (winner, note) when
+    it separates them beyond the between-subject spread, else (None, note).
+    """
     a, b = top2
-    mean_d, sd_d, n = _paired(results, a["index"], b["index"], "surface")
+    mean_d, sd_d, n = _paired(results, a["index"], b["index"], "surface_mean_mm")
     if n and abs(mean_d) > 0 and abs(mean_d) > sd_d:
-        win, lose = (a, b) if mean_d > 0 else (b, a)
-        return win, (f"surface tie-break: '{win['label']}' beat '{lose['label']}' (paired difference "
-                     f"{abs(mean_d):.4f} > SD {sd_d:.4f}, n={n})")
-    return None, (f"surface tie-break not clear either (paired difference {mean_d:.4f}, "
+        win, lose = (a, b) if mean_d < 0 else (b, a)
+        return win, (f"surface-distance tie-break: '{win['label']}' closer than '{lose['label']}' by "
+                     f"{abs(mean_d):.4f} mm on average (> SD {sd_d:.4f}, n={n})")
+    return None, (f"surface-distance tie-break not clear either (paired difference {mean_d:.4f} mm, "
                   f"SD {sd_d if math.isfinite(sd_d) else float('nan'):.4f}, n={n})")
 
 
@@ -605,7 +716,7 @@ def accuracy_tied(table, results):
 
 def final_tiebreak(tied, priority):
     """
-    Choice among accuracy-tied candidates (Dice + NCC and the surface score could not
+    Choice among accuracy-tied candidates (NCC + surface and the surface distance could not
     separate them), by the user's priority. Rows carry predicted_full_seconds and
     fits_full_resolution (attached by the driver).
       hard preference: a candidate that runs at full resolution on this machine
@@ -650,6 +761,23 @@ def final_tiebreak(tied, priority):
                                        f"'{fastest['label']}' ({sec(fastest)})"])
 
 
+def decided_by(stage, metric, winner, other, results, **extra):
+    """
+    Which rule of the decision order chose the winner, for the menu (2026-12-03): stage
+    'quick' (NCC + surface separated the top 2), 'only' (one valid candidate), 'surface' (the
+    mean surface distance separated them) or 'priority' (accuracy tied: the user's priority, see
+    final_tiebreak). For 'quick' and 'surface', the deciding metric's paired per-subject
+    difference winner - other, its SD and n (the same statistics the rule compared).
+    """
+    out = {"stage": stage, "metric": metric, "winner": winner["label"],
+           "runner_up": other["label"] if other is not None else None, **extra}
+    if other is not None and metric:
+        mean_d, sd_d, n = _paired(results, winner["index"], other["index"], metric)
+        out.update({"paired_difference": round(mean_d, 4),
+                    "paired_sd": round(sd_d, 4) if math.isfinite(sd_d) else None, "n": n})
+    return out
+
+
 def same_level_fused_vs_lean(table):
     """Fused vs lean at the same level, mask and affine (when both were piloted), for the reason text."""
     for a in table:
@@ -660,8 +788,10 @@ def same_level_fused_vs_lean(table):
                     and a.get("double_pass") == b.get("double_pass")):
                 return {
                     "level": a["level"],
-                    "fused": {k: a.get(k) for k in ("label", "quick", "surface", "sd_log_jacobian", "predicted_full_seconds")},
-                    "lean": {k: b.get(k) for k in ("label", "quick", "surface", "sd_log_jacobian", "predicted_full_seconds")},
+                    "fused": {k: a.get(k) for k in ("label", "quick", "surface_score", "surface", "sd_log_jacobian",
+                                                "predicted_full_seconds")},
+                    "lean": {k: b.get(k) for k in ("label", "quick", "surface_score", "surface", "sd_log_jacobian",
+                                                "predicted_full_seconds")},
                     "text": (f"same level {a['level']}: fused quick {a['quick']} vs lean {b['quick']}, SD log|J| "
                              f"{a.get('sd_log_jacobian')} vs {b.get('sd_log_jacobian')}, "
                              f"~{int(round(a.get('predicted_full_seconds') or 0))} vs "
@@ -711,7 +841,8 @@ def _normalized(img):
 #               (export, inverse and Jacobian scale with the grid only), x1.75 for a
 #               double pass
 #   eval        warping + Dice / NCC + Jacobian of one pilot (s per Mvox)
-#   surface     one surface score (marching cubes + outer shell) on the pilot grid (s per Mvox)
+#   surface     one surface score on the pilot grid (s per Mvox); since 2026-12-03 every
+#               pilot (reference shell built once, subject mesh only), no separate stage
 #   confirm     the full-resolution registration, s per Mvox per unit of work, per tier
 #   confirm_eval  scoring the confirmation on the full grid, surface included (s per Mvox)
 #
@@ -908,9 +1039,11 @@ def estimate_stages(calib, gpu, candidates, n_pilot_subjects, pilot_voxels, full
     stages = {
         "load": rate("load") * (1 + n_pilot_subjects),
         "measure": rate("measure") * n_measure,
-        "pilots": n_pilot_subjects * (pilot_reg + len(candidates) * rate("eval", pilot_voxels) * mv_p),
-        # Tie-break: the top 2 candidates on every pilot subject (only when needed).
-        "surface": (2 * n_pilot_subjects * rate("surface", pilot_voxels) * mv_p) if len(candidates) > 1 else 0.0,
+        "pilots": n_pilot_subjects * (pilot_reg + len(candidates) * (rate("eval", pilot_voxels)
+                                                                     + rate("surface", pilot_voxels)) * mv_p),
+        # The surface score is part of every pilot since 2026-12-03 (main score); the key stays
+        # for the stage bookkeeping (live progress, saved calibrations).
+        "surface": 0.0,
         "confirm": 0.0,
     }
     if confirm and candidates:
@@ -1204,10 +1337,13 @@ def run_auto_benchmark(directory, reference, subjects=None, priority=None, time_
                           "mode": "fused kernels, Gaussian pyramid"},
         "thresholds": dict(THRESHOLDS),
         "tolerances": dict(TOLERANCES),
-        "scoring": ("quick = (Dice + union-mask NCC) / 2 on every pilot (Aurora's elastic_dice / elastic_ncc); "
-                    "surface = Aurora's elastic_surface_distance, top 2 only, as tie-break; folding > "
-                    f"{MAX_FOLDING_PCT}% disqualifies; a winner must beat the runner-up by more than the "
-                    "between-subject SD of the paired differences, else the simpler configuration"),
+        "scoring": ("quick = (NCC inside the reference foreground + reference surface score) / 2 on every pilot; "
+                    "reference surface score = 1 / (1 + mean distance of the reference outer-shell vertices to "
+                    "the warped subject surface / subject voxel size) (1 = perfect); the share of those "
+                    "vertices within 6 subject voxels is reported only; tie-break of the top 2 = mean "
+                    f"reference-surface distance (mm); Dice reported only; folding > {MAX_FOLDING_PCT}% disqualifies; a winner "
+                    "must beat the runner-up by more than the between-subject SD of the paired differences, "
+                    "else the user's priority among the equally accurate setups"),
         "computed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
     if dry_run:
@@ -1216,12 +1352,13 @@ def run_auto_benchmark(directory, reference, subjects=None, priority=None, time_
         return result
 
     # Stage 3: pilots (same code path as a real run). Warps stay in their temp run folders
-    # until the surface tie-break is done, then every one is deleted.
+    # until scoring is done, then every one is deleted.
     fixed_n = _normalized(ref_img)
     fixed_mask = _fixed_mask_like_view(ref_img, ref_thr)
     fixed_eval = shrink_ants_image(ref_img, pilot_factor)
     ref_eval = fixed_eval.numpy()
     eval_spacing = tuple(float(s) for s in fixed_eval.spacing)
+    ref_shell_eval = reference_outer_shell(ref_eval, ref_thr, eval_spacing)   # once for every pilot
     runs, warp_dirs, subject_info = [], [], {}
     total = len(candidates) * len(pilot_subjects)
     k = 0
@@ -1270,6 +1407,11 @@ def run_auto_benchmark(directory, reference, subjects=None, priority=None, time_
                     })
                     row["eval_seconds"] = round(time.time() - t_e, 1)
                     sample("eval", row["eval_seconds"] / mv_p, pilot_voxels)
+                    t_s = time.time()
+                    row["metrics"].update(surface_from_reference(ref_shell_eval, warped, mov_thr,
+                                                                 eval_spacing, mov_voxel))
+                    combine_quick(row["metrics"])
+                    sample("surface", (time.time() - t_s) / mv_p, pilot_voxels)
                     del warped
                 except Exception as exc:  # noqa: BLE001 - one failed pilot must not stop the benchmark
                     row.update({"seconds": round(time.time() - t0, 1), "error": str(exc)[:300]})
@@ -1281,7 +1423,7 @@ def run_auto_benchmark(directory, reference, subjects=None, priority=None, time_
         # Full-resolution predictions per candidate: time (this machine's calibrated
         # full-resolution rate for its tier x grid voxels x the candidate's work, see the time
         # model; double pass x1.75; corrected below by the confirmation run) and whether it
-        # fits this GPU (gpuElastic planner figures vs free VRAM - 1 GB).
+        # fits this GPU (gpuElastic planner figures vs free VRAM - VRAM_RESERVE_BYTES).
         from .gpuElastic import TIER_FUSED, TIER_LEAN, VRAM_RESERVE_BYTES, gpu_elastic_memory, gpu_free_vram
         free_b, _total_b = gpu_free_vram(device)
         budget_b = max(0, int(free_b or 0) - VRAM_RESERVE_BYTES)
@@ -1294,38 +1436,26 @@ def run_auto_benchmark(directory, reference, subjects=None, priority=None, time_
             t["fits_full_resolution"] = bool(free_b) and need["vram"] <= budget_b
         priority = facts.get("priority", "balanced")
         winner, top2, why = decide_quick(table, runs)
+        decision_rule = None   # decided_by(): which rule chose the winner (menu summary)
+        if winner is not None:
+            decision_rule = (decided_by("quick", "quick", winner, top2[1], runs) if len(top2) == 2
+                             else decided_by("only", None, winner, None, runs))
         if winner is None and len(top2) == 2:
-            # Surface tie-break (slower): the top 2 candidates on every pilot subject.
-            log(f"Surface tie-break: {top2[0]['label']} vs {top2[1]['label']}")
-            t_s = time.time()
-            surf_rows = [row for row in runs
-                         if row.get("metrics") and row["candidate"] in (top2[0]["index"], top2[1]["index"])]
-            surf_expected = timing_rate(calib, gpu, "surface", pilot_voxels)[0] * mv_p
-            for j, row in enumerate(surf_rows):
-                live.begin("surface", surf_expected,
-                           f"Comparing the top 2 setups' surfaces · {j + 1} of {len(surf_rows)}", total, total)
-                t_one = time.time()
-                mov_img, mov_thr, mov_voxel = subject_info[row["subject"]]
-                warped = _warp_to(fixed_eval, mov_img, row["fwd"])
-                row["metrics"]["surface"] = surface_metric(ref_eval, ref_thr, warped, mov_thr,
-                                                           eval_spacing, mov_voxel)
-                sample("surface", (time.time() - t_one) / mv_p, pilot_voxels)
-                log(f"surface {candidates[row['candidate']]['label']} on {row['subject']}: "
-                    f"{row['metrics']['surface']}")
-            for t in table:
-                vals = [r["metrics"]["surface"] for r in runs
-                        if r["candidate"] == t["index"] and r.get("metrics", {}).get("surface") is not None]
-                if vals:
-                    t["surface"] = round(float(np.mean(vals)), 4)
+            # Tie-break: mean reference-surface distance of the top 2 (already measured).
+            log(f"Surface-distance tie-break: {top2[0]['label']} vs {top2[1]['label']}")
             winner, why2 = decide_surface(table, runs, top2)
             why = f"{why}; {why2}"
-            result["surface_seconds"] = round(time.time() - t_s, 1)
+            if winner is not None:
+                decision_rule = decided_by("surface", "surface_mean_mm", winner,
+                                           top2[1] if winner is top2[0] else top2[0], runs)
         live.finish_stage("surface")   # no tie-break needed: its share of the plan is dropped
         if winner is None:
             tied = accuracy_tied(table, runs)
             if tied:
                 winner, why3 = final_tiebreak(tied, priority)
                 why = f"{why}; {why3}"
+                decision_rule = decided_by("priority", None, winner, None, runs, priority=priority,
+                                           tied=[t["label"] for t in tied], reason=why3)
                 result["accuracy_tied"] = [t["label"] for t in tied]
         pair = same_level_fused_vs_lean(table)
         if pair:
@@ -1340,10 +1470,12 @@ def run_auto_benchmark(directory, reference, subjects=None, priority=None, time_
     result.update({"priority": priority,
                    "rules": {"balanced_regularity_margin": BALANCED_REGULARITY_MARGIN,
                              "regularity_margin": REGULARITY_MARGIN, "max_folding_pct": MAX_FOLDING_PCT,
-                             "order": "quick (Dice+NCC) > surface (top 2) > full-resolution fit > priority "
+                             "order": "quick (NCC in reference foreground + reference surface score from the mean distance) "
+                                      "> mean surface distance (top 2) "
+                                      "> full-resolution fit > priority "
                                       "(speed: fastest; balanced: fastest unless materially rougher; "
                                       "accuracy: most regular) > simpler"},
-                   "pilots": runs, "table": table, "decision": why,
+                   "pilots": runs, "table": table, "decision": why, "decided_by": decision_rule,
                    "winner": None if winner is None else {key: winner[key] for key in
                                                           ("label", "level", "loss_type", "affine_initialization",
                                                            "use_mask", "use_fused_kernels", "double_pass")}})
@@ -1388,7 +1520,10 @@ def run_auto_benchmark(directory, reference, subjects=None, priority=None, time_
             warped = _warp_to(ref_img, mov_img, out["fwdtransforms"])
             ref_full = ref_img.numpy()
             q = quick_metrics(ref_full, ref_thr, warped, mov_thr)
-            q["surface"] = surface_metric(ref_full, ref_thr, warped, mov_thr, mov_voxel, mov_voxel)
+            full_spacing = tuple(float(x) for x in ref_img.spacing)
+            q.update(surface_from_reference(reference_outer_shell(ref_full, ref_thr, full_spacing), warped,
+                                            mov_thr, full_spacing, mov_voxel))
+            combine_quick(q)
             result["confirmation"] = {
                 "subject": scan, "seconds": seconds, "grid": er["optimization_grid"],
                 "shrink": er["optimization_shrink"], "tier": er["tier"],

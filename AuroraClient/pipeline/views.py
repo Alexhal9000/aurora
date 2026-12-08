@@ -201,6 +201,7 @@ from .resampleAnisotropicVoxels import DeformationBasedMRIInterpolator
 from . import isotropicResampling  # anisotropic voxels the registration-based path does not cover
 from .averagePooling import apply_extract_scaling, normalize_scaling_factor
 from . import parallelVolumeOps  # exact threaded blur/block mean for the extraction threshold
+from . import resourceGovernor  # how many scans run at once, re-checked while a batch runs (2.0.3)
 from .parallelGzip import atomic_nib_save_parallel  # same voxels/header as nib.save, gzip on several cores
 from .maskOperations import *
 from .denoiseTools import *
@@ -235,6 +236,9 @@ from .atlas_paths import (
     read_selected_reference,
     LINKED_ATLAS_CHANNELS_DIRNAME,
     elastic_target_reason,
+    write_project_reference,
+    remove_reference_atlas,
+    ReferenceAtlasRemovalError,
 )
 
 
@@ -354,7 +358,17 @@ LANDMARK_UPLOAD_COORDINATE_SUGGESTION = "Use x,y,z columns only"
 
 def load_image_from_bytes(file_bytes):
     image = Image.open(io.BytesIO(file_bytes))
-    return np.array(image)
+    array = np.array(image)
+    # Pillow widens signed 16-bit TIFF slices to int32 (same values). Keep them int16 so a
+    # TIFF folder standardises like the same scan as NIfTI or multi-page TIFF (native
+    # range, v + 32768) instead of being stretched per scan as a 32-bit source; half the
+    # memory too. Until 2026-12-08 these folders were stretched; scans extracted then
+    # keep their stored value mapping.
+    if array.dtype == np.int32:
+        with tifffile.TiffFile(io.BytesIO(file_bytes)) as tif:
+            if tif.pages[0].dtype == np.int16:
+                array = array.astype(np.int16)
+    return array
 
 
 # ImageJ/Fiji TIFFs state their physical unit in the ImageJ metadata ('unit'); the
@@ -2214,8 +2228,9 @@ class getDataSizeDirectoryView(APIView):
 
 # Most scans extraction processes at once. Each running scan mostly needs one core
 # (loading, the gzip save gets the cores left over) and holds its volume a few times
-# over; more mainly adds disk contention. Free RAM can lower it
-# (ExtractScansView._plan_extract_workers). AURORA_EXTRACT_WORKERS=N forces N.
+# over; more mainly adds disk contention. Free RAM lowers it, at the start and while the
+# batch runs (ExtractScansView._plan_extract_workers -> pipeline/resourceGovernor.py).
+# AURORA_EXTRACT_WORKERS=N forces N.
 EXTRACT_MAX_WORKERS = 4
 
 # Registration-based interslice interpolation (ANTs SyN, all cores on its own) runs one
@@ -2294,6 +2309,12 @@ class _ExtractBatchProgress:
         print("Extracting scan number " + str(current) + " of " + str(self.total) + " - "
               + scan_name + "... " + str(progress))
         self.send(progress, scan_name, 'Extracting ' + scan_name + '...', current)
+
+    def retried(self):
+        """A scan the resource governor runs again alone (it ran out of memory beside
+        other scans): its first start no longer counts."""
+        with self._lock:
+            self.started_count = max(0, self.started_count - 1)
 
     def finished(self):
         with self._lock:
@@ -3016,33 +3037,38 @@ class ExtractScansView(APIView):
         return summary
 
     def _plan_preflight_workers(self, directory, volume_scans):
-        """Scans the preflight reads at once: like _plan_extract_workers, but a probe only
-        holds the loaded volume (twice for the stats' copies; float/32-bit ones a float64
-        sample more). AURORA_EXTRACT_WORKERS=N forces N."""
-        n_scans = len(volume_scans)
-        forced = os.environ.get("AURORA_EXTRACT_WORKERS", "").strip()
-        if forced:
-            try:
-                return max(1, min(int(forced), n_scans))
-            except ValueError:
-                return 1
-        wanted = max(1, min(EXTRACT_MAX_WORKERS, os.cpu_count() or 1, n_scans))
-        if wanted <= 1:
-            return 1
+        """Scans the preflight reads at once, and its resource tier: like
+        _plan_extract_workers, but a probe only holds the loaded volume (twice for the
+        stats' copies; float/32-bit ones a float64 sample more). The rule is
+        resourceGovernor.plan_workers. AURORA_EXTRACT_WORKERS=N forces N."""
         peak = 0
         for scan in volume_scans:
             facts = self._extract_scan_size_facts(directory, scan)
             if not facts:
-                return 1
-            voxels, itemsize, wide, channels, _ = facts
-            peak = max(peak, voxels * itemsize * channels * 2 + (voxels * 8 if wide else 0))
-        try:
-            available = psutil.virtual_memory().available
-        except Exception:
-            return 1
-        if peak <= 0:
-            return 1
-        return max(1, min(wanted, int(available * 0.7 // peak)))
+                peak = 0   # one scan of unknown size: the governor plans one at a time
+                break
+            peak = max(peak, self._preflight_scan_peak_bytes(facts, self._is_slice_folder(scan)))
+        return resourceGovernor.plan_workers(
+            'extract_preflight', len(volume_scans), peak, EXTRACT_MAX_WORKERS,
+            "AURORA_EXTRACT_WORKERS", 'scan to read')
+
+    @staticmethod
+    def _preflight_scan_peak_bytes(facts, slice_folder=False):
+        """Formula for one preflight probe's working memory (see _plan_preflight_workers).
+
+        Measured (bench 2026-12-08: ~/Documents/resource_bench_20261208/RESULTS.md): a volume file holds the
+        loaded volume and one copy for the stats (2 x its bytes; multi-page TIFF needs 1);
+        a slice folder holds the files' bytes, the decoded slices and the stacked volume
+        (3 x its decoded bytes)."""
+        voxels, itemsize, wide, channels, _ = facts
+        return voxels * itemsize * channels * (3 if slice_folder else 2)
+
+    _SLICE_FOLDER_SUBTYPES = ("TIFF Folder", "DICOM", skyscanReconstruction.SUBTYPE)
+
+    @classmethod
+    def _is_slice_folder(cls, scan):
+        """True for scans read as a folder of 2D slice files (loaded, decoded, stacked)."""
+        return scan.get('subtype') in cls._SLICE_FOLDER_SUBTYPES
 
     def _collect_intensity_scan_stats(self, directory, volume_scans, on_scan=None):
         """Per-scan intensity stats for the extract preflight. on_scan(scan_name), if given,
@@ -3052,7 +3078,7 @@ class ExtractScansView(APIView):
         (_plan_preflight_workers); the stats come back in the scans' order either way."""
         on_scan_lock = threading.Lock()
         named_scans = [scan for scan in volume_scans if scan.get('name')]
-        workers = self._plan_preflight_workers(directory, named_scans)
+        workers, preflight_tier = self._plan_preflight_workers(directory, named_scans)
         if workers > 1:
             print(f"Extract preflight: reading {workers} scans at a time")
         def _probe_one(scan):
@@ -3062,8 +3088,10 @@ class ExtractScansView(APIView):
                 with on_scan_lock:
                     on_scan(scan_name)
             image_data, error, voxel_sizes = self._load_raw_volume_for_probe(directory, scan)
-            if not error and image_data is not None:
-                # Sizes for extraction's worker planning (_plan_extract_workers).
+            # Sizes for extraction's worker planning (_plan_extract_workers). Not a SkyScan
+            # folder read as a sample of its slices (no voxel sizes): too few voxels.
+            sampled = scan.get('subtype') == skyscanReconstruction.SUBTYPE and voxel_sizes is None
+            if not error and image_data is not None and not sampled:
                 _remember_extract_probe(directory, scan_name, scan.get('subtype'), image_data, voxel_sizes)
             if error or image_data is None:
                 stats.append({
@@ -3106,11 +3134,19 @@ class ExtractScansView(APIView):
                 image_data = None
             return stats
 
-        if workers <= 1:
-            per_scan = [_probe_one(scan) for scan in named_scans]
-        else:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-                per_scan = list(executor.map(_probe_one, named_scans))
+        def _probe_peak(scan):
+            facts = self._extract_scan_size_facts(directory, scan)
+            return self._preflight_scan_peak_bytes(facts, self._is_slice_folder(scan)) if facts else 0
+
+        # One governed batch (pipeline/resourceGovernor.py): a scan is only read while the
+        # memory free at that moment still allows it, and the run is measured.
+        with resourceGovernor.batch_for('extract_preflight', workers, preflight_tier, len(named_scans)) as governed:
+            probe = governed.guard(_probe_one, peak_of=_probe_peak)
+            if workers <= 1:
+                per_scan = [probe(scan) for scan in named_scans]
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                    per_scan = list(executor.map(probe, named_scans))
         return [entry for entries in per_scan for entry in entries]
 
     def _group_intensity_stats_by_value_family(self, intensity_stats):
@@ -3708,6 +3744,10 @@ class ExtractScansView(APIView):
                 voxels = int(np.prod([int(n) for n in header['dimensions']]))
                 itemsize = 1 if 'char' in str(header.get('aim_type', '')).lower() else 2
                 return voxels, itemsize, False, 1, [float(v) for v in header['element_size']]
+            if scan_subtype in ("TIFF Folder", "Multi-page TIFF"):
+                facts = self._tiff_size_facts(directory, scan_name, scan_subtype)
+                if facts:
+                    return facts
         except Exception:
             pass
         # Bytes on disk: a file, or every file in the scan's folder.
@@ -3735,16 +3775,47 @@ class ExtractScansView(APIView):
             stored = total * 3  # gzip-compressed volume whose header could not be read
         return int(stored // 2), 2, False, 1, None
 
-    def _extract_scan_peak_bytes(self, directory, scan, anisotropy_target='finest'):
-        """Rough peak memory of extracting one scan (bytes), or 0 when unknown.
+    @staticmethod
+    def _tiff_size_facts(directory, scan_name, scan_subtype):
+        """(voxels, itemsize, wide, channels, None) of a TIFF scan from its headers only,
+        or None. A slice folder counts its slice files."""
+        if scan_subtype == "TIFF Folder":
+            folder = os.path.join(directory, scan_name)
+            names = sorted(f for f in os.listdir(folder) if f.endswith(('.tif', '.tiff')))
+            if not names:
+                return None
+            with tifffile.TiffFile(os.path.join(folder, names[0])) as tif:
+                page = tif.pages[0]
+                shape, dtype = tuple(int(n) for n in page.shape), np.dtype(page.dtype)
+            channels = shape[2] if len(shape) == 3 else 1
+            voxels = shape[0] * shape[1] * len(names)
+        else:
+            path = os.path.join(directory, scan_name + ".tiff")
+            if not os.path.exists(path):
+                path = os.path.join(directory, scan_name + ".tif")
+            with tifffile.TiffFile(path) as tif:
+                series = tif.series[0]
+                shape, dtype = tuple(int(n) for n in series.shape), np.dtype(series.dtype)
+            channels = 1
+            voxels = int(np.prod(shape))
+        wide = bool(np.issubdtype(dtype, np.floating) or dtype.itemsize >= 4)
+        return int(voxels), int(dtype.itemsize), wide, int(channels), None
 
-        The loaded volume (all channels) + its standardisation (float/32-bit sources go
-        through float64: ~24 bytes per voxel; 8/16-bit ones one copy) + the output stage
-        on the isotropic grid (~8 bytes per output voxel: uint16 volume, the threshold
-        blur, the lossy preview's float copies). The isotropic grid has more voxels than
-        the source when an anisotropic scan is resampled to its finest spacing; the
-        registration-based path adds ANTs' float32 images (~16 bytes per output voxel).
-        Meshes: the voxelized grid is at most MESH_MAX_VOXEL_CUBE^3.
+    # Extraction's memory, measured (bench 2026-12-08: ~/Documents/resource_bench_20261208/RESULTS.md):
+    # per input voxel its loaded bytes (twice for a slice folder: files + stacked volume)
+    # plus the standardisation (float/32-bit sources go through float64: 26 bytes; 8/16-bit
+    # ones one more copy of their bytes); per output voxel 4 bytes on the isotropic grid
+    # (uint16 output, threshold blur, gzip writer's Fortran-order copy) or 12 when an
+    # anisotropic scan is resampled or registered onto it; plus a fixed part (thread
+    # buffers, the projection render).
+    EXTRACT_WIDE_STANDARDISE_BYTES = 26
+    EXTRACT_OUT_BYTES = 4
+    EXTRACT_OUT_BYTES_RESAMPLED = 12
+    EXTRACT_FIXED_BYTES = int(0.4 * 1024 ** 3)
+
+    def _extract_scan_peak_bytes(self, directory, scan, anisotropy_target='finest'):
+        """Peak memory of extracting one scan (bytes), or 0 when unknown. The measured
+        model above; meshes: the voxelized grid is at most MESH_MAX_VOXEL_CUBE^3.
         """
         if self._is_mesh_subtype(scan.get('subtype')):
             return int(self.MESH_MAX_VOXEL_CUBE ** 3 * 4)
@@ -3753,7 +3824,7 @@ class ExtractScansView(APIView):
             return 0
         voxels, itemsize, wide, channels, voxel_sizes = facts
         out_voxels = voxels
-        registration = False
+        resampled = False
         try:
             sizes = [float(v) for v in voxel_sizes]
             path = isotropicResampling.classify_voxel_sizes(sizes)
@@ -3761,20 +3832,22 @@ class ExtractScansView(APIView):
                 spacing = min(sizes) if path == 'registration' else isotropicResampling.target_spacing(
                     sizes, anisotropy_target)
                 out_voxels = int(voxels * float(np.prod(sizes)) / (spacing ** 3))
-                registration = path == 'registration'
+                resampled = True
         except (TypeError, ValueError):
             pass
-        load_bytes = voxels * itemsize * channels + voxels * (24 if wide else 2)
-        output_bytes = out_voxels * (8 + (16 if registration else 0))
-        return int(load_bytes + output_bytes)
+        loaded = voxels * itemsize * channels * (2 if self._is_slice_folder(scan) else 1)
+        standardise = voxels * (self.EXTRACT_WIDE_STANDARDISE_BYTES if wide else itemsize)
+        output = out_voxels * (self.EXTRACT_OUT_BYTES_RESAMPLED if resampled else self.EXTRACT_OUT_BYTES)
+        return int(loaded + standardise + output + self.EXTRACT_FIXED_BYTES)
 
     def _plan_extract_workers(self, directory, scans, anisotropy_target='finest'):
         """How many scans to extract at once on this machine, and its resource tier.
 
         One per logical core, capped by EXTRACT_MAX_WORKERS, by the number of scans and
-        by free RAM: the largest scan's peak (_extract_scan_peak_bytes) sets how many fit
-        in 70% of the available memory. AURORA_EXTRACT_WORKERS=N forces N (1 = one scan
-        at a time, as before).
+        by memory: the largest scan's formula (_extract_scan_peak_bytes) goes to
+        resourceGovernor.plan_workers, which corrects it by what extractions really
+        used on this computer and fits it into the free memory above the reserve.
+        AURORA_EXTRACT_WORKERS=N forces N (1 = one scan at a time, as before).
 
         Returns ``(workers, tier)``; tier ``{level, reason}`` uses the DINO-Reg levels for
         the "Optimized" progress capsule: generous = RAM allows every scan the cores and
@@ -3782,46 +3855,11 @@ class ExtractScansView(APIView):
         limited = one at a time because of RAM (or unknown sizes) or a single core. The
         extracted files are the same at every level.
         """
-        gb = float(1024 ** 3)
-        n_scans = len(scans)
-        forced = os.environ.get("AURORA_EXTRACT_WORKERS", "").strip()
-        if forced:
-            try:
-                workers = max(1, min(int(forced), n_scans))
-            except ValueError:
-                workers = 1
-            level = 'generous' if workers > 1 or n_scans <= 1 else 'limited'
-            return workers, {
-                'level': level,
-                'reason': f"{workers} scan(s) at a time (forced by AURORA_EXTRACT_WORKERS)",
-            }
-        cores = os.cpu_count() or 1
-        wanted = max(1, min(EXTRACT_MAX_WORKERS, cores, n_scans))
         peaks = [self._extract_scan_peak_bytes(directory, scan, anisotropy_target) for scan in scans]
-        try:
-            available = psutil.virtual_memory().available
-        except Exception:
-            available = None
-        if wanted == 1:
-            level, why = ('limited', "1 CPU core") if cores == 1 else ('generous', "1 scan to extract")
-            return 1, {'level': level, 'reason': f"1 scan at a time ({why})"}
-        if available is None or not peaks or min(peaks) <= 0:
-            return 1, {'level': 'limited', 'reason': "one scan at a time (free RAM or scan size unknown)"}
-        peak = max(peaks)
-        fit = int(available * 0.7 // peak)
-        workers = max(1, min(wanted, fit))
-        memory = (f"~{peak / gb:.1f} GB for the largest scan, {fit} fit in 70% of "
-                  f"{available / gb:.1f} GB free RAM")
-        if workers >= wanted:
-            level, why = 'generous', f"{cores} cores, at most {EXTRACT_MAX_WORKERS} at once"
-        elif workers > 1:
-            level, why = 'standard', f"RAM-limited below {wanted}"
-        else:
-            level, why = 'limited', "RAM allows only one"
-        return workers, {
-            'level': level,
-            'reason': f"{workers} scan(s) at a time ({why}; {memory})",
-        }
+        # One scan of unknown size makes the plan unknown: one at a time.
+        peak = max(peaks) if peaks and min(peaks) > 0 else 0
+        return resourceGovernor.plan_workers(
+            'extract', len(scans), peak, EXTRACT_MAX_WORKERS, "AURORA_EXTRACT_WORKERS", 'scan to extract')
 
     def _is_fully_extracted(self, extracted_dir, scan_name):
         """Return True only when extracted metadata is complete enough to use."""
@@ -4667,29 +4705,44 @@ class ExtractScansView(APIView):
                             print(f"Warning: Could not process segmentation for {scan_name}: {e}")
                 return extraction_warnings
 
+            # One governed batch (pipeline/resourceGovernor.py): a scan only starts while the
+            # memory free at that moment still allows it, the run is measured (so the next
+            # plan uses what extraction really needs on this computer), and a scan that runs
+            # out of memory beside others is rolled back by its transaction and run again alone.
+            governed = resourceGovernor.batch_for('extract', workers, resource_tier, total_scans)
+
             def _run_one(scan):
                 try:
                     return _extract_one_scan(scan)
+                except BaseException as exc:
+                    if governed.retry_alone(exc):
+                        batch_progress.retried()
+                    raise
                 finally:
-                    batch_progress.finished()
+                    if not governed.retrying():
+                        batch_progress.finished()
 
-            if workers <= 1:
-                # One at a time, as before: an error stops the extraction at that scan.
-                per_scan_warnings = [_run_one(scan) for scan in scans]
-            else:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-                    futures = [executor.submit(_run_one, scan) for scan in scans]
-                    # A failed scan (rolled back by its transaction) stops the scans that have
-                    # not started yet; the ones running finish and stay extracted.
-                    concurrent.futures.wait(futures, return_when=concurrent.futures.FIRST_EXCEPTION)
-                    if any(f.done() and not f.cancelled() and f.exception() is not None for f in futures):
-                        for future in futures:
-                            future.cancel()
-                # The first failed scan in the list reports, as in a serial run.
-                for future in futures:
-                    if not future.cancelled() and future.exception() is not None:
-                        raise future.exception()
-                per_scan_warnings = [f.result() for f in futures if not f.cancelled()]
+            _run_governed = governed.guard(
+                _run_one,
+                peak_of=lambda scan: self._extract_scan_peak_bytes(directory, scan, anisotropy_target))
+            with governed:
+                if workers <= 1:
+                    # One at a time, as before: an error stops the extraction at that scan.
+                    per_scan_warnings = [_run_governed(scan) for scan in scans]
+                else:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                        futures = [executor.submit(_run_governed, scan) for scan in scans]
+                        # A failed scan (rolled back by its transaction) stops the scans that have
+                        # not started yet; the ones running finish and stay extracted.
+                        concurrent.futures.wait(futures, return_when=concurrent.futures.FIRST_EXCEPTION)
+                        if any(f.done() and not f.cancelled() and f.exception() is not None for f in futures):
+                            for future in futures:
+                                future.cancel()
+                    # The first failed scan in the list reports, as in a serial run.
+                    for future in futures:
+                        if not future.cancelled() and future.exception() is not None:
+                            raise future.exception()
+                    per_scan_warnings = [f.result() for f in futures if not f.cancelled()]
             # Warnings in scan order, as in a serial run.
             extraction_warnings = [warning for warnings in per_scan_warnings for warning in warnings]
 
@@ -4872,11 +4925,16 @@ class ExtractScansView(APIView):
                 file_bytes_list.append(f.read())
 
         # Load images in parallel using ProcessPoolExecutor
-        with concurrent.futures.ProcessPoolExecutor() as executor:
+        from . import workerGuard  # workers end themselves if the engine dies
+        with concurrent.futures.ProcessPoolExecutor(initializer=workerGuard.guard_worker) as executor:
             slices = list(executor.map(load_image_from_bytes, file_bytes_list))
 
         # Stack all slices along a new axis to create the 3D volume
         extracted_image = np.stack(slices, axis=0)
+        if extracted_image.dtype == np.int16:
+            print(f"[extract] {os.path.basename(scan_folder)}: signed 16-bit TIFF slices kept as "
+                  "16-bit (native range, as NIfTI). Folders extracted before 2026-12-08 were "
+                  "stretched to their own min-max instead; their stored mapping still applies.")
 
         return extracted_image, voxel_size  # Return both image and voxel size
     
@@ -5870,6 +5928,52 @@ def elastic_surface_distance_portion(moving_volume, fixed_volume, threshold_movi
     except Exception:  # noqa: BLE001 - same as the original: a failure counts as 0
         portion = 0
     return portion
+
+
+# Unmatched Percentage (Alejandro 2026-12-04, from papps2 brach_12 whose elastic
+# registration distorted one ear): reference bone farther than this many voxels from any
+# bone of the registered subject counts as unmatched.
+UNMATCHED_DISTANCE_VOXELS = 3
+
+
+def compute_unmatched_percentage(fixed_volume, moving_volume, reference_threshold, moving_threshold,
+                                 distance_voxels=UNMATCHED_DISTANCE_VOXELS):
+    """
+    Unmatched Percentage of an elastic registration, in % (0 = best).
+
+    The largest connected block of reference bone (fixed > reference_threshold) lying more
+    than ``distance_voxels`` from any bone of the registered subject (moving >
+    moving_threshold), as a share of all reference bone. Both volumes are on the reference
+    grid (the elastic edit), with the thresholds Dice uses.
+
+    Why one-sided: Dice and NCC also count anatomy the SUBJECT has and the reference lacks
+    (a jaw, vertebrae, a longer tail), so they drop even when the registration is good.
+    This counts only reference anatomy that lands where the subject has no bone at all,
+    which happens when the registration missed or distorted a structure (or the subject
+    truly lacks it: broken, cropped). The LARGEST block is used, not the total, so thin
+    partial-volume rims scattered along every surface do not add up; one missed structure
+    does. papps2 (28 rodent skulls): 0-0.8 % on 23 scans, 2.9-11.7 % on the 5 with a
+    distorted or missed region (brach_12: one ear), while their Dice (0.69-0.74) matched
+    the good scans (0.69-0.79).
+    Returns 0.0 when the reference has no bone above its threshold.
+    """
+    from .lowMemoryVolumeOps import label_sizes
+
+    reference_bone = fixed_volume > reference_threshold
+    total = int(np.count_nonzero(reference_bone))
+    if total == 0:
+        return 0.0
+    boxes = ndimage.find_objects(reference_bone.astype(np.uint8, copy=False))
+    pad = int(distance_voxels) + 1
+    box = tuple(slice(max(0, s.start - pad), min(n, s.stop + pad)) for s, n in zip(boxes[0], reference_bone.shape))
+    near_subject = ndimage.binary_dilation(moving_volume[box] > moving_threshold, iterations=int(distance_voxels))
+    unmatched = reference_bone[box] & ~near_subject
+    del near_subject
+    labels, count = ndimage.label(unmatched)
+    if not count:
+        return 0.0
+    largest = int(label_sizes(labels, count)[1:].max())
+    return 100.0 * largest / total
 
 
 def compute_union_mask_ncc(fixed_volume, moving_volume, reference_threshold, moving_threshold):
@@ -7909,6 +8013,7 @@ _ELASTIC_METADATA_KEYS_TO_CLEAR = (
     'elastic_to',
     'elastic_dice',
     'elastic_ncc',
+    'elastic_unmatched',  # Unmatched Percentage (compute_unmatched_percentage)
     'elastic_error',
     'elastic_shift',
     'elastic_settings',
@@ -14094,6 +14199,35 @@ class GetLandmarkHistogramView(APIView):
         }, status=status.HTTP_200_OK)
 
 
+def _remove_reference_atlas_response(directory):
+    """
+    Delete the promoted ReferenceAtlas the way atlas_paths.remove_reference_atlas does
+    (back to the atlas when no other atlas exists, else deleted; the project reference
+    returns to the one the promotion replaced) and answer like the delete views.
+    Must run outside any subject transaction: it moves whole subject folders.
+    """
+    try:
+        plan = remove_reference_atlas(directory)
+    except ReferenceAtlasRemovalError as exc:
+        return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        return Response({'error': f'Could not delete {REFERENCE_ATLAS_SUBJECT}: {exc}'},
+                        status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+    return Response({
+        'message': plan['message'],
+        'reference_atlas_removal': {
+            'mode': plan['mode'],
+            'channels': plan['channels'],
+            'previous_reference': plan['previous_reference'],
+            'restore_reference': plan['restore_reference'],
+            'reference_changes': plan['reference_changes'],
+            'notes': plan['notes'],
+        },
+    }, status=status.HTTP_200_OK)
+
+
 class DeleteExtractedScanView(APIView):
     """
     Delete a subject's extracted RAW scan (extracted/<name>/), never the original.
@@ -14102,20 +14236,38 @@ class DeleteExtractedScanView(APIView):
     removed newest to oldest (DeleteEditView), and once none are left the RAW extraction
     is removed here like any other edit. The original file in the project root is not
     touched, so the subject shows up again as not extracted.
+
+    Two exceptions:
+      * the promoted ReferenceAtlas is not deleted but returned to the population atlas
+        (atlas/) when no other atlas exists, and the project reference goes back to the
+        one the promotion replaced (atlas_paths.remove_reference_atlas);
+      * the population atlas ('atlas', the top-level atlas/ folder) has no original
+        elsewhere: deleting its RAW removes the atlas for good.
     """
+
+    def post(self, request):
+        directory = request.data.get('directory')
+        filename = request.data.get('filename')
+        if directory and filename == REFERENCE_ATLAS_SUBJECT and is_reference_atlas_promoted(directory):
+            # Outside the subject transaction below: the removal moves the whole folder.
+            return _remove_reference_atlas_response(directory)
+        return self._delete_raw(request)
 
     # CRASH-SAFE PROTOCOL (see pipeline/crashSafety.py): the subject folder is removed with
     # remove_subject_folder (one atomic move into .aurora_trash, then the slow delete), never
     # shutil.rmtree, so a crash cannot leave a half-deleted subject in extracted/.
     @crash_safe_view('delete_extracted_scan', lambda request: request_subjects(request, 'filename'))
-    def post(self, request):
+    def _delete_raw(self, request):
         directory = request.data.get('directory')
         filename = request.data.get('filename')
         if not directory or not filename:
             return Response({'error': 'Missing directory or filename.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        # Only a plain subject folder name under extracted/ (never the atlas, never a path).
-        if (filename == "atlas" or filename in (".", "..")
+        if filename == "atlas":
+            return self._delete_atlas(directory)
+
+        # Only a plain subject folder name under extracted/ (never a path).
+        if (filename in (".", "..")
                 or os.sep in filename or "/" in filename or (os.altsep and os.altsep in filename)):
             return Response({'error': "Only an extracted subject's RAW scan can be deleted here."},
                             status=status.HTTP_400_BAD_REQUEST)
@@ -14133,6 +14285,29 @@ class DeleteExtractedScanView(APIView):
         print(f"\033[91mdeleting extracted RAW scan {filename} from {directory} (original kept)\033[0m")
         remove_subject_folder(scan_dir)
         return Response({'message': 'Extracted scan deleted.'}, status=status.HTTP_200_OK)
+
+    @staticmethod
+    def _delete_atlas(directory):
+        """
+        Remove the population atlas (atlas/, with its linked channels) for good, once its
+        edits are gone. Runs inside _delete_raw's transaction on atlas/ (subject_dir maps
+        'atlas' there). A legacy project whose reference is the unpromoted atlas loses
+        that reference too.
+        """
+        atlas_dir = resolve_atlas_dir(directory)
+        if not os.path.isdir(atlas_dir):
+            return Response({'error': 'This project has no atlas.'}, status=status.HTTP_400_BAD_REQUEST)
+        edit_re = re.compile(r"^atlas(?:_lossy)?_edit_\d+_")
+        if any(edit_re.match(f) for f in os.listdir(atlas_dir)):
+            return Response({'error': 'The atlas still has edits. Delete them first, then the atlas.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        print(f"\033[91mdeleting the atlas of {directory}\033[0m")
+        remove_subject_folder(atlas_dir)
+        message = 'Atlas deleted.'
+        if read_selected_reference(directory) == 'atlas':
+            write_project_reference(directory, '')
+            message += ' It was the project reference: choose a new one.'
+        return Response({'message': message, 'atlas_deleted': True}, status=status.HTTP_200_OK)
 
 
 def _delete_propagates_linked(request):
@@ -14162,6 +14337,10 @@ class DeleteEditRangeView(APIView):
 
     All steps run in one transaction: if any step fails, the subject is rolled back to how
     it was before the request, so no edit is ever left half deleted.
+
+    "raw" on the promoted ReferenceAtlas deletes its edits in that transaction, then
+    returns it to the atlas (or deletes it) once it has committed; "raw" on the atlas
+    removes the atlas for good (see DeleteExtractedScanView).
     """
 
     # Safety stop for the loop; no subject has anywhere near this many edits.
@@ -14179,13 +14358,38 @@ class DeleteEditRangeView(APIView):
         ]
         return max(slots) if slots else None
 
+    def post(self, request):
+        directory = request.data.get('directory')
+        filename = request.data.get('filename')
+        delete_raw = str(request.data.get('from_edit')).lower() == 'raw'
+        if not (delete_raw and directory and filename == REFERENCE_ATLAS_SUBJECT
+                and is_reference_atlas_promoted(directory)):
+            return self._delete_range(request)
+        # The promoted ReferenceAtlas: delete its edits in the transaction as usual, then,
+        # once that has committed, return it to the atlas (or delete it) outside any
+        # transaction, since that moves the whole folder (_remove_reference_atlas_response).
+        self._defer_raw = True
+        response = self._delete_range(request)
+        if getattr(response, 'status_code', 200) >= 400:
+            return response
+        removal = _remove_reference_atlas_response(directory)
+        if removal.status_code >= 400:
+            deleted = (response.data or {}).get('deleted_edits') or []
+            prefix = f'Edits {deleted} deleted, but ' if deleted else ''
+            return Response({'error': prefix + removal.data.get('error', ''), 'deleted_edits': deleted},
+                            status=removal.status_code)
+        payload = dict(response.data or {})
+        payload.update(removal.data)
+        payload['raw_deleted'] = True
+        return Response(payload, status=status.HTTP_200_OK)
+
     # CRASH-SAFE PROTOCOL (see pipeline/crashSafety.py): the whole range is one transaction
     # (the decorator below). The per-step DeleteEditView / DeleteExtractedScanView calls open
     # their own transaction on the same subject, which joins this one, and an error response
     # from any step is returned from here, so the decorator rolls back every step.
     @crash_safe_view('delete_edit_range', lambda request: request_subjects(
         request, 'filename', linked=_delete_propagates_linked(request)))
-    def post(self, request):
+    def _delete_range(self, request):
         directory = request.data.get('directory')
         filename = request.data.get('filename')
         from_edit = request.data.get('from_edit')
@@ -14205,8 +14409,6 @@ class DeleteEditRangeView(APIView):
         scan_dir = os.path.join(directory, sub_path)
         if not os.path.isdir(scan_dir):
             return Response({'error': f'No scan named {filename} in this project.'}, status=status.HTTP_400_BAD_REQUEST)
-        if delete_raw and filename == "atlas":
-            return Response({'error': "The atlas has no RAW scan to delete here."}, status=status.HTTP_400_BAD_REQUEST)
 
         top = self._top_edit(scan_dir, filename)
         if not delete_raw and (top is None or stop_at > top):
@@ -14233,7 +14435,8 @@ class DeleteEditRangeView(APIView):
             return Response({'error': f'Too many edits to delete for {filename}.'},
                             status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
-        if delete_raw:
+        # The promoted ReferenceAtlas's RAW is handled by post() after this transaction.
+        if delete_raw and not getattr(self, '_defer_raw', False):
             response = DeleteExtractedScanView().post(SimpleNamespace(data={
                 'directory': directory, 'filename': filename,
             }))
@@ -14656,6 +14859,7 @@ class DeleteEditView(APIView):
                     )
                     scan_metadata['elastic_dice'] = None
                     scan_metadata['elastic_ncc'] = None
+                    scan_metadata['elastic_unmatched'] = None
                     scan_metadata['elastic_error'] = None
                     scan_metadata['elastic_to'] = None                        
                     scan_metadata['elastic_shift'] = None
@@ -15050,8 +15254,8 @@ class GpuElasticPlanPreviewView(APIView):
     use_fused_kernels, downscale_to_fit}, reasons: [...], predicted: {tier, need_gb,
     voxel_size, grid, est_seconds_per_subject}, options: {lean, fused, lean_masked:
     predicted memory / fit / downscaled voxel size each}, current: {fits, shortfall_gb,
-    ...} for the menu's present choice, free_vram_gb, budget_gb, fused_available, ...}
-    plus grid_source. 400 when no CUDA GPU / FireANTs or no readable volume.
+    ...} for the menu's present choice, free_vram_gb, budget_gb, reserve_gb (VRAM kept back,
+    gpuElastic.VRAM_RESERVE_BYTES), fused_available, ...} plus grid_source. 400 when no CUDA GPU / FireANTs or no readable volume.
     The first call may take a few seconds (fused-kernel self-test, then cached).
     """
 
@@ -15238,6 +15442,56 @@ class GpuElasticStatusView(APIView):
         except Exception as exc:  # status probe only: never fail the menu
             status_info['reason'] = f"GPU check failed: {exc}"
         return Response(status_info, status=status.HTTP_200_OK)
+
+
+# ---------------------------------------------------------------------------
+# One progress bar across several elastic runs
+# ---------------------------------------------------------------------------
+# RedoElasticToReferenceAtlasView runs ElasticRegistrationView once per stored settings
+# set. Each run counts its own scans ("1 of 4", then "1 of 19") and ends with a 100% bar,
+# which reads as two unrelated jobs. While a batch is set on this thread, the elastic
+# view's progress messages are mapped onto the whole batch instead: scan k of a run that
+# starts after `done` scans becomes scan done+k of `total`, the bar fraction is rescaled
+# the same way, and the "complete for all scans" message of a run that is not the last
+# is dropped. Callbacks fired from worker threads (live ANTs / GPU progress) are covered
+# too, because they hold the layer object handed out here, not the thread-local.
+_ELASTIC_PROGRESS_BATCH = threading.local()
+
+
+class _ElasticBatchProgressLayer:
+    """Channel layer wrapper that rewrites send_progress messages onto a batch total."""
+
+    def __init__(self, layer, done, total):
+        self._layer = layer
+        self._done = int(done)
+        self._total = max(int(total), 1)
+
+    def __getattr__(self, name):
+        return getattr(self._layer, name)
+
+    async def group_send(self, group, message):
+        if isinstance(message, dict) and message.get('type') == 'send_progress':
+            run_total = message.get('total') or 0
+            if message.get('scan_name') == 'all' and self._done + run_total < self._total:
+                return  # end of one settings group, not of the batch
+            message = dict(message)
+            try:
+                fraction = float(message.get('progress') or 0.0)
+            except (TypeError, ValueError):
+                fraction = 0.0
+            message['progress'] = min(1.0, (self._done + fraction * run_total) / self._total)
+            message['current'] = self._done + int(message.get('current') or 0)
+            message['total'] = self._total
+        return await self._layer.group_send(group, message)
+
+
+def _elastic_progress_layer():
+    """get_channel_layer(), mapped onto the current elastic batch when one is set (see above)."""
+    layer = get_channel_layer()
+    batch = getattr(_ELASTIC_PROGRESS_BATCH, 'value', None)
+    if layer is None or not batch:
+        return layer
+    return _ElasticBatchProgressLayer(layer, batch['done'], batch['total'])
 
 
 class ElasticRegistrationView(APIView):
@@ -15430,7 +15684,7 @@ class ElasticRegistrationView(APIView):
             moving_images = [f for f in moving_images if f in wanted]
         # Initialize WebSocket progress tracking
         total_scans = len(moving_images)
-        channel_layer = get_channel_layer()
+        channel_layer = _elastic_progress_layer()
         if channel_layer is not None and total_scans > 0:
             print("Sending progress update")
             async_to_sync(channel_layer.group_send)(
@@ -15563,7 +15817,7 @@ class ElasticRegistrationView(APIView):
 
 
             # Send progress update after each scan is processed
-            channel_layer = get_channel_layer()
+            channel_layer = _elastic_progress_layer()
             if channel_layer is not None:
                 progress = ((idx+(0/4)) / total_scans)
                 async_to_sync(channel_layer.group_send)(
@@ -15744,7 +15998,10 @@ class ElasticRegistrationView(APIView):
                             ref_mask_data = self.registration_tools.load_nifti_mask_data(ref_mask_path)
                             if shrinked:
                                 ref_mask_data = zoom(ref_mask_data, shrink_factor, order=0, mode='nearest')
-                            fixed_image_mask = (ref_mask_data == mask_label)
+                            # Rounded first (2026-12-07): masks saved as scaled integers (e.g. label 1 stored as
+                            # 65535 with scl_slope 1/65535, Human MRI project) read as 0.99999999977
+                            # through get_fdata(), and the exact test selected no voxel at all.
+                            fixed_image_mask = (np.rint(ref_mask_data) == mask_label)
                             # fixed_image_mask = ndimage.binary_dilation(fixed_image_mask, iterations=20)
                             fixed_image_mask = ants.from_numpy(
                                 fixed_image_mask,
@@ -15765,7 +16022,7 @@ class ElasticRegistrationView(APIView):
                             mov_mask_data = self.registration_tools.load_nifti_mask_data(mov_mask_path)
                             if shrinked:
                                 mov_mask_data = zoom(mov_mask_data, shrink_factor, order=0, mode='nearest')
-                            moving_image_mask = (mov_mask_data == mask_label)
+                            moving_image_mask = (np.rint(mov_mask_data) == mask_label)   # rounded, as the reference mask
                             # moving_image_mask = ndimage.binary_dilation(moving_image_mask, iterations=20)
                             moving_image_mask = ants.from_numpy(
                                 moving_image_mask, 
@@ -15829,7 +16086,11 @@ class ElasticRegistrationView(APIView):
                     details.append(f'level {state["level"]}/{state["levels"]}')
                     details.append(f'iteration {state["iteration"]}/{state["iterations"]}')
                     metric_text = antsWorker.describe_metric(state.get("metric"), state.get("value"))
-                    if metric_text.startswith('similarity'):
+                    # Similarity only for masked runs: unmasked, the local correlation is
+                    # averaged over the whole box, and the flat empty background scores ~0,
+                    # so a good registration reads a few percent (seen 2026-12-08: 5% live,
+                    # final NCC 0.97). The value still goes to the engine terminal per level.
+                    if metric_text.startswith('similarity') and use_mask:
                         details.append(metric_text)
                     message = f'Registering {moving_image_name} to {reference}'
                     async_to_sync(channel_layer.group_send)(
@@ -16038,7 +16299,10 @@ class ElasticRegistrationView(APIView):
                         details.append(f'level {state["level"]}/{state["levels"]}')
                         details.append(f'iteration {state["iteration"]}/{state["iterations"]}')
                         metric_text = antsWorker.describe_metric(state.get("metric"), state.get("value"))
-                        if metric_text.startswith('similarity'):
+                        # Masked runs, or unmasked runs whose engine reports the similarity
+                        # inside the reference foreground (gpuElastic.ProgressLoss foreground_similarity);
+                        # never the whole-box average (see registration_progress above).
+                        if metric_text.startswith('similarity') and (use_mask or state.get("foreground")):
                             details.append(metric_text)
                     within = float(state.get("fraction", 0.0))
                     async_to_sync(channel_layer.group_send)(
@@ -16188,7 +16452,7 @@ class ElasticRegistrationView(APIView):
             elastic_staging_dir = _create_elastic_staging_dir(subject_scan_dir)
 
             # Send progress update after each scan is processed
-            channel_layer = get_channel_layer()
+            channel_layer = _elastic_progress_layer()
             if channel_layer is not None:
                 progress = ((idx+ELASTIC_SCAN_SHARE['saving_transforms']) / total_scans)
                 async_to_sync(channel_layer.group_send)(
@@ -16438,7 +16702,7 @@ class ElasticRegistrationView(APIView):
                 fixed_image_numpy = fixed_image.numpy()
 
             # Send progress update after each scan is processed
-            channel_layer = get_channel_layer()
+            channel_layer = _elastic_progress_layer()
             if channel_layer is not None:
                 progress = ((idx+ELASTIC_SCAN_SHARE['threshold']) / total_scans)
                 async_to_sync(channel_layer.group_send)(
@@ -16596,8 +16860,19 @@ class ElasticRegistrationView(APIView):
             )
             print(f"Union-mask NCC: {elastic_ncc}")
 
+            # Unmatched Percentage (2026-12-04): largest block of reference bone landing on no
+            # subject bone. Same volumes and thresholds as Dice/NCC, so every engine (ANTs,
+            # GPU FireANTs, DINOv3 elastic) reports it from this one place.
+            elastic_unmatched = compute_unmatched_percentage(
+                fixed_image_numpy,
+                moving_image_numpy,
+                reference_threshold,
+                best_threshold,
+            )
+            print(f"Unmatched Percentage: {elastic_unmatched:.3f}%")
+
             # Send progress update after each scan is processed
-            channel_layer = get_channel_layer()
+            channel_layer = _elastic_progress_layer()
             if channel_layer is not None:
                 progress = ((idx+ELASTIC_SCAN_SHARE['saving_outputs']) / total_scans)
                 async_to_sync(channel_layer.group_send)(
@@ -16770,6 +17045,7 @@ class ElasticRegistrationView(APIView):
             json_metadata['elastic_to'] = reference
             json_metadata['elastic_dice'] = float(highest_dice_score)
             json_metadata['elastic_ncc'] = float(elastic_ncc)
+            json_metadata['elastic_unmatched'] = float(elastic_unmatched)
             json_metadata['elastic_surface_distance'] = float(1.0 - surface_distance)
             if elastic_regularity:
                 json_metadata['elastic_regularity'] = elastic_regularity
@@ -16944,7 +17220,7 @@ class ElasticRegistrationView(APIView):
             _release_gpu_elastic_cache()
 
         # Send progress update after each scan is processed
-        channel_layer = get_channel_layer()
+        channel_layer = _elastic_progress_layer()
         if channel_layer is not None:
             progress = 1
             async_to_sync(channel_layer.group_send)(
@@ -16988,6 +17264,7 @@ LINKED_ELASTIC_SOURCE_KEY = 'elastic_from_linked'
 _LINKED_ELASTIC_METADATA_KEYS_TO_DROP = (
     'elastic_dice',
     'elastic_ncc',
+    'elastic_unmatched',
     'elastic_error',
     'elastic_settings',
     'elastic_surface_distance',
@@ -17064,7 +17341,7 @@ def _elastic_reference_fixed_image(directory, reference):
 
 
 def _send_linked_elastic_progress(progress, scan_name, message, total, current):
-    channel_layer = get_channel_layer()
+    channel_layer = _elastic_progress_layer()
     if channel_layer is None:
         return
     async_to_sync(channel_layer.group_send)(
@@ -17597,7 +17874,7 @@ def _build_one_linked_atlas_channel(directory, suffix, members, reference_child,
 
     # Metadata: the reference channel's JSON with the atlas's own resets.
     channel_metadata['threshold'] = average_threshold
-    for key in ('elastic_dice', 'elastic_ncc', 'elastic_error', 'elastic_to', 'elastic_surface_distance',
+    for key in ('elastic_dice', 'elastic_ncc', 'elastic_unmatched', 'elastic_error', 'elastic_to', 'elastic_surface_distance',
                 'elastic_regularity', 'alignment_shift', 'alignment_error', 'alignment_to', 'landmarks'):
         channel_metadata[key] = None
     # linked_to is set when the atlas is promoted; link_channel (LINK_CHANNEL_KEY) belonged
@@ -18284,6 +18561,7 @@ class CreateAtlasView(APIView):
         reference_metadata['threshold'] = average_threshold
         reference_metadata['elastic_dice'] = None
         reference_metadata['elastic_ncc'] = None
+        reference_metadata['elastic_unmatched'] = None
         reference_metadata['elastic_error'] = None
         reference_metadata['elastic_to'] = None
         reference_metadata['elastic_surface_distance'] = None
@@ -19987,7 +20265,7 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
                     if os.path.exists(mask_path):
                         temp_mask_path = mask_path.replace('.nii.mask.gz', '_mask_temp.nii.gz')
                         mask_data = load_nifti_readonly(mask_path).get_fdata()
-                        reference_nifti_data = (mask_data == mask_label).astype(float)
+                        reference_nifti_data = (np.rint(mask_data) == mask_label).astype(float)
                         reference_nifti_data = gaussian_filter(reference_nifti_data, sigma=0.3)
                         reference_threshold = 0.5
 
@@ -20219,7 +20497,7 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
                             if os.path.exists(mask_path):
                                 temp_mask_path = mask_path.replace('.nii.mask.gz', '_mask_temp.nii.gz')
                                 mask_data = load_nifti_readonly(mask_path).get_fdata()
-                                current_nifti_data = (mask_data == mask_label).astype(float)
+                                current_nifti_data = (np.rint(mask_data) == mask_label).astype(float)
                                 current_nifti_data = gaussian_filter(current_nifti_data, sigma=0.3)
                                 current_threshold = 0.5
 
@@ -20523,7 +20801,7 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
                             if os.path.exists(mask_path):
                                 temp_mask_path = mask_path.replace('.nii.mask.gz', '_mask_temp.nii.gz')
                                 mask_data = load_nifti_readonly(mask_path).get_fdata()
-                                current_nifti_data = (mask_data == mask_label).astype(float)
+                                current_nifti_data = (np.rint(mask_data) == mask_label).astype(float)
                                 current_nifti_data = gaussian_filter(current_nifti_data, sigma=0.3)
                                 current_threshold = 0.5
 
@@ -20696,7 +20974,7 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
                     if os.path.exists(mask_path):
                         temp_mask_path = mask_path.replace('.nii.mask.gz', '_mask_temp.nii.gz')
                         mask_data = load_nifti_readonly(mask_path).get_fdata()
-                        atlas_nifti_data = (mask_data == mask_label).astype(float)
+                        atlas_nifti_data = (np.rint(mask_data) == mask_label).astype(float)
                         atlas_nifti_data = gaussian_filter(atlas_nifti_data, sigma=0.3)
                         atlas_threshold = 0.5
 
@@ -21006,7 +21284,7 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
                         if os.path.exists(mask_path):
                             temp_mask_path = mask_path.replace('.nii.mask.gz', '_mask_temp.nii.gz')
                             mask_data = load_nifti_readonly(mask_path).get_fdata()
-                            reference_nifti_data = (mask_data == mask_label).astype(float)
+                            reference_nifti_data = (np.rint(mask_data) == mask_label).astype(float)
                             reference_nifti_data = gaussian_filter(
                                 reference_nifti_data, sigma=0.3
                             )
@@ -21203,6 +21481,26 @@ class PropagateMaskView(APIView):
         return kept, skipped + other_reference
 
     @staticmethod
+    def _apply_flag_scope(directory, folders, flag_filter):
+        """
+        Restrict batch targets by the subjects' metadata ``flag`` (Flagged subjects toggle:
+        off / exclude flagged / only flagged), after the standard exclusions (reference,
+        faulty, preserved meshes). Returns the filtered list, or a 400 Response naming the
+        scope when it leaves no subject, so the user is not told "success" for zero writes.
+        """
+        if not flag_filter or flag_filter == 'off':
+            return folders
+        scoped = apply_flag_filter(folders, load_flagged_subject_names(directory), flag_filter)
+        print(f"PropagateMask flag filter '{flag_filter}': {len(scoped)} of {len(folders)} subjects kept")
+        if not scoped:
+            scope_text = 'flagged' if flag_filter == 'only' else 'non-flagged'
+            return Response(
+                {'message': f'Transfer masks: no eligible {scope_text} subjects to receive the mask.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return scoped
+
+    @staticmethod
     def _skipped_suffix(skipped):
         if not skipped:
             return ''
@@ -21394,6 +21692,14 @@ class PropagateMaskView(APIView):
         do_ai = request.data.get('doAI', False)
         ai_model = request.data.get('aiModel', None)
         do_threshold = request.data.get('doThreshold', False)
+        # Metadata flag scope for the batch modes (atlas-to-subjects, reference-to-subjects):
+        # 'off' | 'exclude' | 'only', same convention as the other batch tools
+        # (pipeline/batch_flag_filter.py). Forced to 'off' when only the selected subject is
+        # targeted, since the single-subject choice already defines the scope.
+        flag_filter = normalize_flag_filter_value(
+            request.data.get('flagFilter', 'off'),
+            only_current_scan=bool(only_current_subject and current_subject),
+        )
 
         if not reference:
             return Response({'message': 'No reference scan selected.'}, status=status.HTTP_400_BAD_REQUEST)
@@ -21519,6 +21825,10 @@ class PropagateMaskView(APIView):
                     {'message': voxel_only_no_eligible_targets_message('Transfer masks')},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
+            flag_scope_response = self._apply_flag_scope(directory, extracted_folders, flag_filter)
+            if isinstance(flag_scope_response, Response):
+                return flag_scope_response
+            extracted_folders = flag_scope_response
             
             # Filter to only current subject if specified
             if only_current_subject and current_subject:
@@ -21839,6 +22149,10 @@ class PropagateMaskView(APIView):
                     {'message': voxel_only_no_eligible_targets_message('Transfer masks')},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
+            flag_scope_response = self._apply_flag_scope(directory, extracted_folders, flag_filter)
+            if isinstance(flag_scope_response, Response):
+                return flag_scope_response
+            extracted_folders = flag_scope_response
             
             # Filter to only current subject if specified
             if only_current_subject and current_subject:
@@ -22917,7 +23231,7 @@ class SnapToMeshView(APIView):
                 temp_mask_path = mask_path.replace('.nii.mask.gz', '_mask_temp.nii.gz')
                 try:
                     mask_data = load_nifti_readonly(mask_path).get_fdata()
-                    nifti_data = (mask_data == mask_label).astype(float)
+                    nifti_data = (np.rint(mask_data) == mask_label).astype(float)
                     threshold = 0.5
                     print(f"Using mask to snap")
                 except Exception as e:
@@ -25938,13 +26252,26 @@ class RedoElasticToReferenceAtlasView(APIView):
             return Response({'message': message, 'deleted': deleted, 'delete_failed': delete_failed},
                             status=status.HTTP_200_OK)
 
-        # 2. Re-run, one ElasticRegistrationView request per settings group.
+        # 2. Re-run, one ElasticRegistrationView request per settings group. The groups
+        # share one progress bar (scan k of all redo scans, see _ELASTIC_PROGRESS_BATCH),
+        # so the user sees one job; the groups themselves are listed here in the log.
         failed_names = {f['name'] for f in delete_failed}
         registered, run_errors = [], []
-        for group in plan['groups']:
-            names = [n for n in group['subjects'] if n not in failed_names]
-            if not names:
-                continue
+        run_groups = [
+            (group, [n for n in group['subjects'] if n not in failed_names])
+            for group in plan['groups']
+        ]
+        run_groups = [(group, names) for group, names in run_groups if names]
+        batch_total = sum(len(names) for _, names in run_groups)
+        print(f"  {batch_total} scan(s) in {len(run_groups)} settings group(s), run one group after the other:")
+        for number, (group, names) in enumerate(run_groups, start=1):
+            print(f"    group {number}: {len(names)} scan(s) {names} with {group['settings']}")
+        for note in plan.get('notes', []):
+            print(f"  note: {note}")
+        for child in plan.get('blocked_children', []):
+            print(f"  linked scan {child['name']} (main {child['main']}) keeps its old elastic: {child['reason']}")
+        batch_done = 0
+        for group, names in run_groups:
             settings = group['settings']
             data = {
                 'directory': directory,
@@ -25968,7 +26295,12 @@ class RedoElasticToReferenceAtlasView(APIView):
                 if key in settings:
                     data[key] = settings[key]
             print(f"  re-running elastic for {names} with {settings}")
-            response = ElasticRegistrationView().post(SimpleNamespace(data=data))
+            _ELASTIC_PROGRESS_BATCH.value = {'done': batch_done, 'total': batch_total}
+            try:
+                response = ElasticRegistrationView().post(SimpleNamespace(data=data))
+            finally:
+                _ELASTIC_PROGRESS_BATCH.value = None
+            batch_done += len(names)
             if getattr(response, 'status_code', 200) >= 400:
                 detail = getattr(response, 'data', {}) or {}
                 run_errors.append({'subjects': names, 'error': detail.get('error') or 'elastic registration failed'})

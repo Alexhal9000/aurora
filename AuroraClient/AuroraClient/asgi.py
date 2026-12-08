@@ -72,6 +72,12 @@ _observe_progress_messages()
 from pipeline import engineJobs  # noqa: E402
 engineJobs.load()
 
+# Resources and recovery (pipeline/resourceGovernor.py): end worker processes a dead
+# engine left behind, turn its flight record into a crash notice for the page (and a
+# safer plan for the tool that was running), and start the memory monitor.
+from pipeline import crashSafety, resourceGovernor  # noqa: E402
+resourceGovernor.engine_started(crashSafety.ENGINE_BOOT_ID)
+
 
 def _ensure_django_schema():
     """Create/update Django's own tables. Safe no-op when the schema is current."""

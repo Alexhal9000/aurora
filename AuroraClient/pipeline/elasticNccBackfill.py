@@ -1,6 +1,10 @@
 """
 TEMPORARY — delete this whole file when legacy elastic_ncc backfill is no longer needed.
 
+Since 2026-12-04 it also backfills elastic_unmatched (Unmatched Percentage,
+views.compute_unmatched_percentage) on registrations made before that metric existed:
+same trigger (project open), same volumes, one pass computes whichever of the two is missing.
+
 Also remove:
   - url route `backfill-elastic-ncc/` in AuroraClient/urls.py
   - Aurora/AuroraClient/ui_src/components/aurora/elasticNccBackfillTemp.js
@@ -9,10 +13,12 @@ Also remove:
 
 from __future__ import annotations
 
+import concurrent.futures
 import glob
 import json
 import os
 import re
+import threading
 
 import ants
 import nibabel as nib
@@ -81,8 +87,15 @@ def _resolve_fixed_nifti_path(ref_dir, elastic_to):
     return matches[0] if matches else None
 
 
-def _compute_ncc_for_subject(json_path, json_data):
-    """Full-res union-mask NCC equivalent to ElasticRegistrationView."""
+def load_registration_pair(json_path, json_data):
+    """
+    (fixed_volume, moving_volume, reference_threshold, moving_threshold) of a subject's
+    latest voxel elastic edit on the reference grid, resolved as ElasticRegistrationView
+    does (reference = its latest edit, else its base volume; preserved-mesh references
+    rebuilt as a temporary volume). None when anything is missing or the grids differ.
+    Shared by the NCC and Unmatched Percentage backfills (and the empirical survey of
+    the Unmatched Percentage, 2026-12-04).
+    """
     elastic_to = json_data.get("elastic_to")
     moving_threshold = json_data.get("threshold")
     if not elastic_to or moving_threshold is None:
@@ -139,20 +152,36 @@ def _compute_ncc_for_subject(json_path, json_data):
 
     if moving_volume.shape != fixed_volume.shape:
         print(
-            f"[elastic_ncc backfill] shape mismatch for {subject_name}: "
+            f"[elastic metrics backfill] shape mismatch for {subject_name}: "
             f"moving {moving_volume.shape} vs fixed {fixed_volume.shape}; skipping"
         )
         return None
+    return fixed_volume, moving_volume, reference_threshold, moving_threshold
 
+
+def _compute_ncc_for_subject(json_path, json_data):
+    """Full-res union-mask NCC equivalent to ElasticRegistrationView."""
+    pair = load_registration_pair(json_path, json_data)
+    if pair is None:
+        return None
+    fixed_volume, moving_volume, reference_threshold, moving_threshold = pair
     return _union_mask_ncc(
         fixed_volume, moving_volume, reference_threshold, moving_threshold
     )
 
 
+# Working memory of one subject while it is scored: both volumes as float64 (get_fdata /
+# ants), the threshold masks, the dilation and the labels; rounded up.
+BACKFILL_BYTES_PER_VOXEL = 20   # measured 18.1-18.3 (bench 2026-12-08)
+
+# Elastic quality keys this backfill fills in when missing.
+BACKFILLED_METRIC_KEYS = ("elastic_ncc", "elastic_unmatched")
+
+
 def _needs_backfill(json_data, subject_dir, subject_name):
     if not json_data.get("elastic_to"):
         return False
-    if json_data.get("elastic_ncc") is not None:
+    if all(json_data.get(key) is not None for key in BACKFILLED_METRIC_KEYS):
         return False
     if json_data.get("is_mesh") is True and json_data.get("voxelized") is False:
         return False
@@ -221,37 +250,82 @@ class BackfillElasticNccView(APIView):
             )
 
         channel_layer = get_channel_layer()
-        updated = []
-        failed = []
-        for idx, (json_path, scan_name, metadata) in enumerate(candidates):
+        # Optimized (2026-12-04): subjects are independent, so several are scored at once
+        # (parallelVolumeOps.plan_scan_workers: cores, at most 4, free RAM; each holds the
+        # two float64 volumes and the metric's masks, ~BACKFILL_BYTES_PER_VOXEL per voxel).
+        # Results are the same as one at a time. AURORA_METRICS_BACKFILL_WORKERS forces N.
+        from .parallelVolumeOps import plan_scan_workers
+        peak = 0
+        for json_path, _name, metadata in candidates:
+            moving_path = _latest_voxel_elastic_edit(os.path.dirname(json_path), _name)
+            try:
+                peak = max(peak, int(np.prod(nib.load(moving_path).shape[:3])) * BACKFILL_BYTES_PER_VOXEL)
+            except Exception:
+                peak = 0
+                break
+        workers, tier = plan_scan_workers(total, peak, 4, "AURORA_METRICS_BACKFILL_WORKERS", "scan to score")
+        print(f"[elastic metrics backfill] {workers} scan(s) at a time ({tier['level']}: {tier['reason']})")
+        lock = threading.Lock()
+        counter = {"started": 0}
+
+        def run_one(item):
+            json_path, scan_name, metadata = item
+            with lock:
+                counter["started"] += 1
+                current = counter["started"]
             if channel_layer is not None:
                 async_to_sync(channel_layer.group_send)(
                     "progress_group",
                     {
                         "type": "send_progress",
-                        "progress": idx / total,
+                        "progress": (current - 1) / total,
                         "scan_name": scan_name,
                         "custom_message": (
-                            f"Updating registration quality score (NCC) for {scan_name} "
-                            f"({idx + 1}/{total})..."
+                            f"Updating registration quality scores for {scan_name} "
+                            f"({current}/{total})..."
                         ),
                         "total": total,
-                        "current": idx + 1,
+                        "current": current,
+                        "resource_tier": tier,
                     },
                 )
             try:
-                elastic_ncc = _compute_ncc_for_subject(json_path, metadata)
-                if elastic_ncc is None:
-                    failed.append({"name": scan_name, "error": "could not compute NCC"})
-                    continue
-                metadata["elastic_ncc"] = float(elastic_ncc)
+                pair = load_registration_pair(json_path, metadata)
+                if pair is None:
+                    return None, {"name": scan_name, "error": "could not load the registration volumes"}
+                fixed_volume, moving_volume, reference_threshold, moving_threshold = pair
+                values = {}
+                if metadata.get("elastic_ncc") is None:
+                    values["elastic_ncc"] = float(_union_mask_ncc(
+                        fixed_volume, moving_volume, reference_threshold, moving_threshold))
+                if metadata.get("elastic_unmatched") is None:
+                    from .views import compute_unmatched_percentage  # noqa: lazy (heavy module)
+                    values["elastic_unmatched"] = float(compute_unmatched_percentage(
+                        fixed_volume, moving_volume, reference_threshold, moving_threshold))
+                del pair, fixed_volume, moving_volume
+                metadata.update(values)
                 strip_ephemeral_scan_metadata(metadata)
                 atomic_write_json(json_path, metadata, indent=4)
-                updated.append({"name": scan_name, "elastic_ncc": float(elastic_ncc)})
-                print(f"[elastic_ncc backfill] {scan_name}: {elastic_ncc:.4f}")
+                print(f"[elastic metrics backfill] {scan_name}: {values}")
+                return {"name": scan_name, **values}, None
             except Exception as exc:
-                print(f"[elastic_ncc backfill] failed for {scan_name}: {exc}")
-                failed.append({"name": scan_name, "error": str(exc)})
+                if governed.retry_alone(exc):   # out of memory beside others: run again alone
+                    raise
+                print(f"[elastic metrics backfill] failed for {scan_name}: {exc}")
+                return None, {"name": scan_name, "error": str(exc)}
+
+        # One governed batch (pipeline/resourceGovernor.py): a scan only starts while the
+        # memory free at that moment still allows it, and the run is measured.
+        from . import resourceGovernor
+        with resourceGovernor.batch_for('metrics_backfill', workers, tier, total) as governed:
+            run_governed = governed.guard(run_one)
+            if workers <= 1:
+                outcomes = [run_governed(item) for item in candidates]
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                    outcomes = list(executor.map(run_governed, candidates))
+        updated = [ok for ok, _err in outcomes if ok]
+        failed = [err for _ok, err in outcomes if err]
 
         if channel_layer is not None:
             async_to_sync(channel_layer.group_send)(
@@ -261,7 +335,7 @@ class BackfillElasticNccView(APIView):
                     "progress": 1,
                     "scan_name": "all",
                     "custom_message": (
-                        f"Updated NCC for {len(updated)} registration"
+                        f"Updated quality scores for {len(updated)} registration"
                         f"{'' if len(updated) == 1 else 's'}."
                     ),
                     "total": total,

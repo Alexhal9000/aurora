@@ -1,17 +1,18 @@
-"""Shell-peak background offset estimator on synthetic phantoms."""
+"""Background offset estimator (Surrounding air peak, Surrounding tissue brightest mode) on synthetic phantoms."""
 
 import unittest
 
 import numpy as np
+from scipy import ndimage
 
 from pipeline.backgroundOffsetEstimation import (
+    METHOD_NAME_SURROUNDING,
     REGION_OUTSIDE,
     REGION_SURROUNDING_TISSUE,
+    _fill_voxel_mask,
     choose_sampling_stride,
     estimate_background_peak,
     normalize_region,
-    peak_spread,
-    range_pile_up,
 )
 
 
@@ -69,10 +70,10 @@ class BackgroundOffsetEstimationTests(unittest.TestCase):
         self.assertEqual(info['region'], REGION_SURROUNDING_TISSUE)
 
     def test_tissue_found_when_thin_layer_shares_near_band_with_air(self):
-        # Thin soft tissue around bone (skulls, limbs): the near band holds
-        # more tissue than air, but air is a much narrower peak, so without
-        # air exclusion its fullest histogram bin wins (seen on Scanco skull
-        # CT, where tissue ~35,000 lost to air ~32,790).
+        # Thin soft tissue around bone (skulls, limbs): air is a much
+        # narrower peak than tissue, so the fullest histogram bin is air
+        # (seen on Scanco skull CT, where tissue ~35,000 lost to air ~32,790).
+        # The brightest significant mode is the tissue.
         rng = np.random.default_rng(2)
         shape = (96, 96, 96)
         zz, yy, xx = np.indices(shape, dtype=np.float32)
@@ -86,19 +87,18 @@ class BackgroundOffsetEstimationTests(unittest.TestCase):
         volume = np.clip(volume, 0, 65535).astype(np.uint16)
         tissue, info = estimate_background_peak(volume, 15000, region=REGION_SURROUNDING_TISSUE)
         self.assertLess(abs(tissue - 8000), 250, info)
-        self.assertEqual(info['air_exclusion'], 'applied')
-        self.assertLess(abs(info['air_peak'] - 1000), 40)
-        # Surrounding air is unaffected by the exclusion step.
+        self.assertEqual(info['method'], METHOD_NAME_SURROUNDING)
+        self.assertGreater(info['threshold_margin'], 0)
+        # Surrounding air still takes the most common value, the air.
         air, _ = estimate_background_peak(volume, 15000, region=REGION_OUTSIDE)
         self.assertLess(abs(air - 1000), 40)
 
     def test_tissue_shell_next_to_specimen_deep_in_large_body(self):
         # Bone deep inside a body that sits in low-density packing (paper,
-        # foam) inside a holder, as in SkyScan whole-mouse CT (F20G1F08): the
-        # median-distance near band is mostly packing (its volume grows with
-        # distance) and packing is not the air peak that air exclusion
-        # removes, so the pooled band peaked on packing. The innermost shell
-        # next to the specimen holds the tissue.
+        # foam) inside a holder, as in SkyScan whole-mouse CT (F20G1F08): a
+        # pooled near band is mostly packing (its volume grows with distance)
+        # and peaked on packing. Closeness weighting keeps the tissue next to
+        # the specimen dominant, and it is also the brightest mode.
         rng = np.random.default_rng(3)
         shape = (128, 128, 128)
         zz, yy, xx = np.indices(shape, dtype=np.float32)
@@ -111,10 +111,6 @@ class BackgroundOffsetEstimationTests(unittest.TestCase):
         volume = np.clip(volume, 0, 65535).astype(np.uint16)
         tissue, info = estimate_background_peak(volume, 15000, region=REGION_SURROUNDING_TISSUE)
         self.assertLess(abs(tissue - 8000), 150, info)
-        self.assertLess(
-            info['tissue_shell_outer_sampled_voxels'],
-            info['split_distance_sampled_voxels'],
-        )
 
     def test_tissue_found_when_bone_threshold_is_close_to_tissue(self):
         # Weakly mineralised bone (P15 mouse skulls, Bmp6 cohort): the bone
@@ -138,29 +134,44 @@ class BackgroundOffsetEstimationTests(unittest.TestCase):
         air, _ = estimate_background_peak(volume, 2300, region=REGION_OUTSIDE)
         self.assertLess(abs(air - 1000), 40)
 
-    def test_air_spread_on_clipped_range(self):
-        # 8-bit air clipped at 0: the side of the air peak facing 0 is cut
-        # off and looks narrow, so the narrower-side rule underestimates the
-        # spread; the half-maximum width of the other side does not, even
-        # with tissue in that side's tail.
-        rng = np.random.default_rng(4)
-        air = np.clip(rng.normal(0.8, 1.0, 400_000), 0.0, None)
-        tissue = rng.normal(8.0, 1.5, 100_000)
-        values = np.concatenate([air, tissue])
-        low, high = range_pile_up(values)
-        self.assertTrue(low)
-        self.assertFalse(high)
-        # Spread around the known air mode (the estimator measures it on
-        # blurred values, where the pile-up at 0 is smeared out).
-        peak = 0.8
-        naive, rule = peak_spread(values, peak)
-        self.assertEqual(rule, 'narrower_side_rms')
-        spread, rule = peak_spread(values, peak, clipped_low=low, clipped_high=high)
-        self.assertEqual(rule, 'half_max_upper')
-        self.assertLess(abs(spread - 1.0), 0.15)
-        self.assertLess(naive, 0.7)
-        # Unclipped values keep the narrower-side rule.
-        self.assertEqual(range_pile_up(rng.normal(100.0, 5.0, 10_000)), (False, False))
+    def test_surrounding_never_below_air_without_tissue(self):
+        # Whole-specimen threshold with no tissue around it (MusMorph E17.5
+        # embryo heads): next to the specimen there is only air, a thin
+        # bright halo, and air that fades darker towards zero resampling
+        # padding near the specimen. The old air-exclusion rule took the
+        # fullest bin left after cutting +-3 sigma of air, which was the dark
+        # fade (4,000-5,700 below air on 3 of 20 embryos). The brightest mode
+        # is at or above air.
+        rng = np.random.default_rng(6)
+        shape = (112, 112, 112)
+        zz, yy, xx = np.indices(shape, dtype=np.float32)
+        r = np.sqrt((zz - 56) ** 2 + (yy - 50) ** 2 + (xx - 56) ** 2)
+        volume = np.full(shape, 20000.0, dtype=np.float32)
+        volume[r <= 26] = 40000.0
+        # Smooth PSF halo of the specimen into the air.
+        volume = ndimage.gaussian_filter(volume, 2.5)
+        # Air fades by up to 4,000 over the 14 voxels before the padding,
+        # which starts 10 voxels beyond the specimen along y.
+        fade = np.clip((yy - 72.0) / 14.0, 0.0, 1.0)
+        volume -= 4000.0 * fade
+        volume += rng.normal(0.0, 700.0, size=shape).astype(np.float32)
+        volume[yy >= 86] = 0.0
+        volume = np.clip(volume, 0, 65535).astype(np.uint16)
+        value, info = estimate_background_peak(volume, 30000, region=REGION_SURROUNDING_TISSUE)
+        self.assertIsNotNone(value, info)
+        self.assertGreaterEqual(value, 20000 - 150, info)
+        self.assertLess(value, 30000, info)
+
+    def test_padding_boundary_layer_is_fill(self):
+        # The zero layer touching the data has a mixed neighbourhood, so the
+        # constant-neighbourhood test alone misses it.
+        volume = np.full((24, 24, 24), 500, dtype=np.uint16)
+        rng = np.random.default_rng(7)
+        volume += rng.integers(0, 50, size=volume.shape, dtype=np.uint16)
+        volume[:, :, 12:] = 0
+        fill = _fill_voxel_mask(volume, volume < 1000)
+        self.assertTrue(np.all(fill[:, :, 12:]))
+        self.assertFalse(np.any(fill[:, :, :12]))
 
     def test_constant_padding_is_ignored(self):
         volume = _phantom(pad=True)

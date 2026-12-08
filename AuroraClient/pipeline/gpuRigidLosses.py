@@ -12,6 +12,11 @@ from __future__ import annotations
 import torch
 from torch import nn
 
+# FireANTs 1.5.0 imports POSIX-only fcntl; make it importable on Windows (fireantsCompat.py).
+from .fireantsCompat import install_fireants_windows_shim
+
+install_fireants_windows_shim()
+
 from fireants.losses.mi import GlobalMutualInformationLoss
 
 

@@ -60,6 +60,11 @@ import math
 import sys
 from typing import Optional
 
+# FireANTs 1.5.0 imports POSIX-only fcntl; make it importable on Windows (fireantsCompat.py).
+from .fireantsCompat import install_fireants_windows_shim
+
+install_fireants_windows_shim()
+
 # Slab size (voxels per slab, core rows only). 4 M voxels keeps one slab's CC
 # intermediates around 0.3 GB in float32 and costs ~1 extra forward pass of compute.
 DEFAULT_SLAB_VOXELS = 4_000_000
@@ -625,11 +630,16 @@ def _slab_bounds(n_rows: int, rows: int, halo: int):
         yield z0, z1, max(0, z0 - halo), min(n_rows, z1 + halo)
 
 
-def make_slab_cc_loss(kernel_size: int = 5, masked: bool = False, slab_voxels: int = DEFAULT_SLAB_VOXELS):
-    """``SlabLocalNormalizedCrossCorrelationLoss`` with FireANTs' defaults (rectangular, mean)."""
+def make_slab_cc_loss(kernel_size: int = 5, masked: bool = False, slab_voxels: int = DEFAULT_SLAB_VOXELS,
+                      smooth_nr: float = 1e-5):
+    """
+    ``SlabLocalNormalizedCrossCorrelationLoss`` with FireANTs' defaults (rectangular, mean).
+    ``smooth_nr``: the numerator stabilizer (FireANTs default 1e-5); the elastic engine passes
+    gpuElastic.CC_SMOOTH_NR = 0 since 2026-12-03 so flat windows are not rewarded.
+    """
     return SlabLocalNormalizedCrossCorrelationLoss(
         3, kernel_size=int(kernel_size), kernel_type="rectangular", reduction="mean",
-        masked=bool(masked), slab_voxels=slab_voxels,
+        masked=bool(masked), slab_voxels=slab_voxels, smooth_nr=float(smooth_nr),
     )
 
 

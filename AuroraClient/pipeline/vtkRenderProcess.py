@@ -264,9 +264,12 @@ def _acquire_pool():
             try:
                 # spawn, never fork: the engine has threads, and a forked child is not on a
                 # main thread Cocoa accepts.
+                from . import workerGuard
+                # The worker ends itself if the engine dies (pipeline/workerGuard.py): no orphan keeps memory.
                 _pool = ProcessPoolExecutor(
                     max_workers=1,
                     mp_context=multiprocessing.get_context("spawn"),
+                    initializer=workerGuard.guard_worker,
                 )
             except (OSError, RuntimeError, ValueError) as exc:
                 raise RuntimeError(

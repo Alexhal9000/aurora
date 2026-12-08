@@ -132,6 +132,12 @@ def _kill_children() -> None:
 def _exit_now(name: str) -> None:
     time.sleep(EXIT_DELAY_SECONDS)
     print(f"Task cancelled by {name}: Aurora stops now and starts again.", flush=True)
+    try:
+        # Not a crash: the next engine must not show a crash notice for this stop.
+        from pipeline import resourceGovernor
+        resourceGovernor.mark_clean_exit("cancelled")
+    except Exception:  # noqa: BLE001 - the engine still exits
+        pass
     _kill_children()
     try:
         sys.stdout.flush()

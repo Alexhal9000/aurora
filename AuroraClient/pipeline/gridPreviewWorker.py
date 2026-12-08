@@ -756,6 +756,15 @@ _GB = 1024 ** 3
 def _memory():
     """(available_bytes, total_bytes), or (None, None) if psutil is unavailable."""
     try:
+        # The engine's one definition of free memory (cgroup limits, simulated RAM, what
+        # running batches were promised): pipeline/resourceGovernor.py.
+        from . import resourceGovernor
+        memory = resourceGovernor.host_memory()
+        if memory is not None:
+            return memory["available"], memory["total"]
+    except Exception:  # noqa: BLE001
+        pass
+    try:
         import psutil
         vm = psutil.virtual_memory()
         return vm.available, vm.total
@@ -836,9 +845,12 @@ def _acquire_pool(workers):
             _pool = None
         if _pool is None:
             try:
+                from . import workerGuard
+                # The worker ends itself if the engine dies (pipeline/workerGuard.py): no orphan keeps memory.
                 _pool = ProcessPoolExecutor(
                     max_workers=workers,
                     mp_context=multiprocessing.get_context("spawn"),
+                    initializer=workerGuard.guard_worker,
                 )
                 _pool_workers = workers
             except (OSError, RuntimeError, ValueError) as e:

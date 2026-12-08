@@ -1,4 +1,4 @@
-"""Automatic background offset estimation (distance-guarded background peak).
+"""Automatic background offset estimation (distance-guarded background peak / mode).
 
 Background Offset Correction subtracts one intensity per scan so that the
 background sits at 0 in every specimen. The value subtracted acts as a
@@ -42,58 +42,66 @@ Method, for one scan with a confirmed segmentation threshold ``T``:
    each voxel its distance ``d`` to the specimen and to fill voxels; only
    voxels with both distances >= ``g = 3 * sigma`` are used. Beyond three
    standard deviations a Gaussian puts < 0.2% of its weight across a plane.
-7. Distance split. ``D*`` is the median distance to the specimen of the
-   eligible exterior voxels. The two regions are complements on that one
-   cutoff, so they never overlap and need no inside/outside decision:
+7. Region. ``D*`` is the median distance to the specimen of the eligible
+   exterior voxels; it is recorded for both regions.
    ``outside`` (Surrounding air): exterior voxels with ``d >= D*``, i.e. an
    outer margin defined by distance rather than by the volume border, so it
    still works on tight crops.
-   ``surrounding_tissue`` (Surrounding tissue): any below-threshold voxel,
-   inside or outside the specimen, in the innermost shell next to it,
-   ``g <= d < g + w``. The shell starts one guard wide (``w = g``) and its
-   width doubles until it holds enough voxels, never reaching past ``D*``
-   (so in the worst case it is the whole near band ``g <= d < D*``).
-   Inside/outside is often undefined (a bone threshold leaves the body
-   open), so it is not used. Why the innermost shell and not the whole near
-   band: the volume of a shell grows with its distance, so a pooled band is
-   dominated by its outer part. When the specimen sits deep in a large body
-   (whole-animal CT, bone threshold) ``D*`` is several millimetres and the
-   outer part of the band is air and packing outside the body (SkyScan
-   whole mouse F20G1F08: band peak 8 = air between the wrapping, innermost
-   shell peak 33 = soft tissue). The tissue touching the specimen is the
-   quantity the region is meant to measure, and it is also the part least
-   likely to be air.
-   Air exclusion (``surrounding_tissue`` only). When the soft tissue around
-   the specimen is thinner than ``D*`` (mouse skulls, limbs, heads scanned in
-   a wide tube) the near band also holds a lot of air. Air is a narrow peak
-   and soft tissue a wide one, so with a fine histogram the air bin can be
-   the fullest even when tissue holds more voxels (Scanco skulls K0167 to
-   K0176: tissue ~35,000 lost to air ~32,790). The air peak ``A`` of the far
-   band is therefore estimated first (exactly as for ``outside``) together
-   with its spread ``s_A``, taken as the RMS deviation on the narrower side of
-   the peak (the side not contaminated by tissue or holder). If the raw air
-   values pile up on their minimum or maximum (clipping, e.g. 8-bit exports
-   where all air darker than the window is stored as 0) the clipped side is
-   cut off and only looks narrow, so ``s_A`` is taken instead from the
-   half-maximum width of the other side (see ``peak_spread``). Near-band voxels
-   with ``|v - A| <= k * s_A`` (``k = 3``, the same three-sigma rule as the
-   edge guard) are dropped before the peak is taken. If too few voxels remain
-   the near band holds no measurable tissue and its unfiltered peak is used;
-   both cases are recorded in the provenance.
-8. Peak. A histogram of the blurred values is built with the
-   Freedman-Diaconis bin width; the fullest bin is refined to sub-bin
-   precision with a three-point parabolic fit and rounded to the nearest
-   integer intensity.
+   ``surrounding_tissue`` (Surrounding tissue): every eligible below-threshold
+   voxel around the specimen, inside or outside it (a bone threshold often
+   leaves the body open, so inside/outside is not used), each weighted by
+   its closeness to the specimen, ``w = exp(-(d - g) / L)`` with
+   ``L = g``. "Tissue" is a figure of speech: the region is whatever
+   surrounds the foreground, real soft tissue under a bone threshold or only
+   the halo of air and medium next to a whole-specimen threshold. Weighting
+   by closeness, rather than cutting a fixed shell, keeps the voxels next to
+   the specimen dominant although the volume of a shell grows with its
+   distance (SkyScan whole mouse F20G1F08: the pooled near band peaked on the
+   packing around the body, the voxels next to the bone are soft tissue).
+8. Peak.
+   ``outside``: a histogram of the blurred values is built with the
+   Freedman-Diaconis bin width; the fullest bin (the most common value, the
+   air or medium) is refined to sub-bin precision with a three-point
+   parabolic fit and rounded to the nearest integer intensity.
+   ``surrounding_tissue``: the weighted histogram (same bins, smoothed with
+   Silverman's kernel bandwidth so counting noise does not split a broad
+   mode) usually holds several modes: the air or medium, which dominates any
+   band of a thin layer, and the tissue or halo next to the specimen. Every
+   mode whose prominence is at least ``MODE_PROMINENCE_FRACTION`` of the
+   tallest is a candidate and the BRIGHTEST candidate is taken (refined as
+   above). Soft tissue and the specimen halo are denser than the air around
+   them, so the brightest surrounding distribution is the one wanted, and
+   the air no longer needs to be measured and cut out. History: an earlier
+   version cut ``A +- 3 s_A`` (air peak and spread from the far band) out of a
+   fixed near shell and took the fullest remaining bin. With no tissue
+   around the specimen (MusMorph E17.5 embryo heads, whole-specimen
+   threshold) only two thin tails of the air remained: the halo above air
+   and a darker band where the air fades towards the resampling padding.
+   The fullest bin then sat on the edge of the cut, ``A + 3 s_A`` or, when the
+   dark tail held more voxels, ``A - 3 s_A`` (3 of 20 embryos landed 4,000 to
+   5,700 below air). Taking the brightest mode does not depend on the air
+   spread and is at least the air level whenever air is one of the modes.
+   Tested on 54 scans of 6 projects (2026-12-02): the 3 failing embryos
+   moved from 4,000-5,700 below air to 900-1,400 above it; no scan fell
+   more than ~300 below the Surrounding air estimate (two scans where the
+   single surrounding mode sat within noise of it, or where the far region
+   is itself body tissue); and it stays within 170 of the previous estimate
+   where real soft tissue surrounds a bone threshold (C57 adult skulls,
+   E10.5 embryos). All candidate modes and the
+   distance from the chosen one to the threshold are recorded in the
+   provenance, because a real sub-threshold distribution just below the
+   threshold (e.g. cartilage under a bone threshold) is also brighter than
+   the tissue around it and is then the one taken.
 
-All constants are fixed (sigma, 3-sigma guard, median distance split), so there are no manual
-settings. If too few eligible voxels exist (e.g. specimen fills the field of
+All constants are fixed (sigma, 3-sigma guard, median distance split, closeness
+length, mode prominence), so there are no manual settings. If too few eligible voxels exist (e.g. specimen fills the field of
 view), the caller's legacy estimator is used and the fallback is recorded.
 """
 
 import math
 
 import numpy as np
-from scipy import ndimage
+from scipy import ndimage, signal
 
 
 # Region choices exposed to the user (the only option of this method).
@@ -102,7 +110,12 @@ REGION_SURROUNDING_TISSUE = 'surrounding_tissue'
 VALID_REGIONS = (REGION_OUTSIDE, REGION_SURROUNDING_TISSUE)
 DEFAULT_REGION = REGION_OUTSIDE
 
+# Provenance method names. Surrounding air keeps the original name (its result
+# is unchanged apart from the padding layer); Surrounding tissue changed rule
+# on 2026-12-02 and gets its own name, so reports can tell the two apart from
+# estimates stored by older versions.
 METHOD_NAME = 'distance_guarded_peak'
+METHOD_NAME_SURROUNDING = 'distance_weighted_brightest_mode'
 
 # Upper bound on analysed voxels (about 252^3); sets the sampling stride.
 MAX_SAMPLED_VOXELS = 16_000_000
@@ -111,19 +124,28 @@ MIN_STRIDE = 2
 # Gaussian sigma in sampled voxels and the derived edge guard (3 sigma).
 BLUR_SIGMA = 1.0
 GUARD_SIGMAS = 3.0
-# Percentile of exterior distances splitting near (tissue) from far (air).
+# Percentile of exterior distances that bounds Surrounding air (d >= D*).
 SPLIT_DISTANCE_PERCENTILE = 50.0
-# Initial width of the Surrounding tissue shell beyond the edge guard, in
-# guard widths; doubled until the shell holds MIN_SAMPLES voxels (<= D*).
-TISSUE_SHELL_GUARDS = 1.0
-# Half-width of the air peak, in air standard deviations, removed from the
-# near band before the Surrounding tissue peak is taken.
-AIR_EXCLUSION_SIGMAS = 3.0
-# Fraction of raw air voxels sitting exactly on their minimum (or maximum)
-# above which that end of the range is treated as clipped.
-CLIP_PILE_UP_FRACTION = 0.01
-# Minimum number of selected voxels needed for a trustworthy histogram peak.
+# Closeness length of the Surrounding tissue weights, in edge-guard widths:
+# w = exp(-(d - g) / L), L = CLOSENESS_GUARDS * g. A voxel one guard further
+# out counts e^-1 as much, so the specimen's immediate surroundings dominate.
+CLOSENESS_GUARDS = 1.0
+# Minimum prominence of a Surrounding tissue candidate mode, as a fraction of
+# the tallest mode of the smoothed weighted histogram. Low enough to keep a
+# thin halo or tissue layer next to a dominant air peak, high enough to ignore
+# noise wiggles of the histogram.
+MODE_PROMINENCE_FRACTION = 0.05
+# Minimum smoothing of the weighted histogram before modes are searched, in
+# bins. The actual smoothing is the larger of this and Silverman's kernel
+# bandwidth of the weighted sample (see ``brightest_mode``).
+MODE_SMOOTHING_BINS = 1.0
+# Minimum number of selected voxels (effective number for weighted samples)
+# needed for a trustworthy histogram peak.
 MIN_SAMPLES = 2000
+# A value is treated as a fill value when at least this fraction of the
+# constant-neighbourhood fill voxels holds it (constant padding is one or a
+# few values; flat noise-free patches of real data are many scattered values).
+FILL_VALUE_FRACTION = 0.01
 # Bin-count safety limits for the Freedman-Diaconis histogram.
 MIN_BINS = 16
 MAX_BINS = 4096
@@ -143,10 +165,23 @@ def choose_sampling_stride(shape, max_voxels=MAX_SAMPLED_VOXELS, min_stride=MIN_
 
 
 def _fill_voxel_mask(sampled, below_threshold):
-    """Constant fill: below-threshold voxels whose 3x3x3 neighbourhood is one value."""
+    """Constant fill: below-threshold voxels whose 3x3x3 neighbourhood is one value.
+
+    Plus the boundary layer of that fill: below-threshold voxels that touch
+    it and hold one of its values (``FILL_VALUE_FRACTION`` or more of the fill),
+    whose neighbourhood mixes fill and data (module docstring, step 3).
+    """
     local_max = ndimage.maximum_filter(sampled, size=3, mode='nearest')
     local_min = ndimage.minimum_filter(sampled, size=3, mode='nearest')
-    return below_threshold & (local_max == local_min)
+    fill = below_threshold & (local_max == local_min)
+    del local_max, local_min
+    if not np.any(fill):
+        return fill
+    values, counts = np.unique(sampled[fill], return_counts=True)
+    fill_values = values[counts >= FILL_VALUE_FRACTION * float(counts.sum())]
+    touching = ndimage.binary_dilation(fill, structure=np.ones((3, 3, 3), dtype=bool))
+    fill |= below_threshold & touching & np.isin(sampled, fill_values)
+    return fill
 
 
 def _freedman_diaconis_edges(values):
@@ -164,104 +199,91 @@ def _freedman_diaconis_edges(values):
     return np.linspace(lo, hi, n_bins + 1, dtype=np.float64)
 
 
-def histogram_peak(values):
-    """Location of the histogram peak, refined by a parabolic fit.
+def _parabolic_vertex(hist, k, edges):
+    """Bin ``k`` centre refined by a three-point parabola, bounded to half a bin.
 
-    The fit uses the fullest bin and its two neighbours (counts c-, c0, c+);
-    the vertex offset ``0.5 * (c- - c+) / (c- - 2 c0 + c+)`` is bounded to
-    half a bin so the refinement never leaves the fullest bin.
+    The fit uses counts c-, c0, c+ of bins k-1, k, k+1; the vertex offset
+    ``0.5 * (c- - c+) / (c- - 2 c0 + c+)`` is clipped to half a bin so the
+    refinement never leaves bin ``k``.
     """
-    edges = _freedman_diaconis_edges(values)
-    hist, edges = np.histogram(values, bins=edges)
-    k = int(np.argmax(hist))
     width = float(edges[1] - edges[0])
     centre = float(edges[k]) + 0.5 * width
     if 0 < k < hist.size - 1:
         c_minus, c0, c_plus = float(hist[k - 1]), float(hist[k]), float(hist[k + 1])
         denom = c_minus - 2.0 * c0 + c_plus
         if denom < 0:
-            offset = 0.5 * (c_minus - c_plus) / denom
-            centre += float(np.clip(offset, -0.5, 0.5)) * width
-    return centre, width, int(hist.size)
+            centre += float(np.clip(0.5 * (c_minus - c_plus) / denom, -0.5, 0.5)) * width
+    return centre
 
 
-def _half_max_spread(values, peak, side):
-    """Gaussian sigma of the mode at ``peak`` from its half-maximum width on one side.
-
-    ``side`` is -1 (below the peak) or +1 (above). The histogram (same
-    Freedman-Diaconis bins as the peak) is walked from the peak bin until the
-    count drops below half the peak count; the crossing is interpolated
-    linearly and the half width at half maximum is converted with
-    ``sigma = HWHM / sqrt(2 ln 2)``. Only the core of the mode is used, so a
-    tail of other material on that side (tissue, holder) does not widen it.
-    Returns None when the histogram ends before the half maximum is reached.
-    """
+def histogram_peak(values):
+    """Location of the histogram peak (fullest bin), refined by a parabolic fit."""
     edges = _freedman_diaconis_edges(values)
     hist, edges = np.histogram(values, bins=edges)
+    k = int(np.argmax(hist))
+    return _parabolic_vertex(hist, k, edges), float(edges[1] - edges[0]), int(hist.size)
+
+
+def _weighted_quantiles(values, weights, quantiles):
+    """Quantiles of a weighted sample (inverse of the weighted empirical CDF)."""
+    order = np.argsort(values)
+    cumulative = np.cumsum(weights[order])
+    positions = np.asarray(quantiles, dtype=np.float64) * cumulative[-1]
+    index = np.clip(np.searchsorted(cumulative, positions), 0, values.size - 1)
+    return values[order][index]
+
+
+def silverman_bandwidth(values, weights, n_effective):
+    """Silverman's rule-of-thumb kernel bandwidth of a weighted sample.
+
+    ``h = 0.9 * min(sd, IQR / 1.34) * n_eff ** (-1/5)``. The smaller of the
+    standard deviation and the scaled interquartile range follows the
+    dominant mode when the sample is a mixture, so the bandwidth matches the
+    width of the modes rather than the distance between them.
+    """
+    mean = float(np.average(values, weights=weights))
+    sd = float(np.sqrt(np.average((values - mean) ** 2, weights=weights)))
+    q25, q75 = _weighted_quantiles(values, weights, (0.25, 0.75))
+    spread = min(sd, float(q75 - q25) / 1.34) if q75 > q25 else sd
+    return 0.9 * spread * float(n_effective) ** (-0.2)
+
+
+def brightest_mode(values, weights, n_effective):
+    """Brightest significant mode of a weighted histogram (Surrounding tissue).
+
+    Bins follow Freedman-Diaconis on the unweighted values. The weighted
+    counts are smoothed with a Gaussian of Silverman's bandwidth (at least
+    ``MODE_SMOOTHING_BINS`` bins), i.e. the histogram becomes a kernel
+    density estimate. A fixed one-bin smoothing is not enough: when a narrow
+    air peak sets the Freedman-Diaconis width the bins are far finer than a
+    broad tissue mode, and counting noise splits that mode into many local
+    maxima whose brightest sits on its upper flank. Local maxima whose
+    prominence is at least ``MODE_PROMINENCE_FRACTION`` of the tallest are
+    candidate modes; the one at the highest intensity is returned, refined by
+    a parabolic fit on the smoothed counts.
+
+    Returns ``(peak, bin_width, n_bins, smoothing, modes)``; ``smoothing`` is
+    the kernel sigma in intensity units and ``modes`` lists every candidate
+    as ``(intensity, height relative to the tallest)``, darkest first.
+    """
+    edges = _freedman_diaconis_edges(values)
+    hist, edges = np.histogram(values, bins=edges, weights=weights)
+    bin_width = float(edges[1] - edges[0])
+    bandwidth = silverman_bandwidth(values, weights, n_effective)
+    smoothing_bins = max(float(MODE_SMOOTHING_BINS), bandwidth / bin_width if bin_width > 0 else 0.0)
+    smooth = ndimage.gaussian_filter1d(hist.astype(np.float64), smoothing_bins, mode='constant')
+    tallest = float(smooth.max())
+    # Zero padding on both ends lets a mode in the first or last bin count.
+    padded = np.concatenate(([0.0], smooth, [0.0]))
+    peaks, _ = signal.find_peaks(padded, prominence=MODE_PROMINENCE_FRACTION * tallest)
+    peaks = peaks - 1
+    if peaks.size == 0:
+        peaks = np.array([int(np.argmax(smooth))])
     centres = 0.5 * (edges[:-1] + edges[1:])
-    k = int(np.clip(np.searchsorted(edges, peak, side='right') - 1, 0, hist.size - 1))
-    half = 0.5 * float(hist[k])
-    j = k
-    while 0 <= j + side < hist.size and hist[j] > half:
-        j += side
-    if hist[j] > half:
-        return None
-    prev = j - side
-    c_prev, c_j = float(hist[prev]), float(hist[j])
-    frac = (c_prev - half) / (c_prev - c_j) if c_prev != c_j else 0.0
-    crossing = centres[prev] + side * frac * (centres[1] - centres[0])
-    return abs(float(crossing) - float(peak)) / math.sqrt(2.0 * math.log(2.0))
-
-
-def peak_spread(values, peak, clipped_low=False, clipped_high=False):
-    """Spread of the mode at ``peak``, chosen for the scenario.
-
-    Unclipped (default): the RMS deviation from ``peak`` is computed
-    separately for the values below and above it and the smaller of the two
-    is returned. Material that sits next to the mode (tissue above air in
-    CT, the sample holder) widens only one side, so the narrower side is the
-    better estimate of the mode's own noise.
-
-    Clipped: when the raw intensities pile up at the bottom of their range
-    (``clipped_low``: 8-bit exports and windowed data store all air darker
-    than the window as its lowest value) the side of the mode facing that
-    limit is cut off, so it looks narrow without being so, and the narrower
-    side rule picks exactly the wrong side. That side is then ignored and the
-    other side's half-maximum width (``_half_max_spread``) is used, which
-    reads the mode's core and not the tail of material beyond it.
-    ``clipped_high`` is the mirror case (saturation). If both sides are
-    clipped, or the half maximum cannot be measured, the narrower-side RMS
-    is used. Returns ``(spread, rule)``; rule is recorded in the provenance.
-    """
-    rms = {}
-    for side, part in ((-1, values[values < peak]), (1, values[values > peak])):
-        if part.size:
-            rms[side] = float(np.sqrt(np.mean((part - peak) ** 2)))
-    if not rms:
-        return 0.0, 'none'
-    if clipped_low != clipped_high:
-        side = 1 if clipped_low else -1
-        spread = _half_max_spread(values, peak, side)
-        if spread is not None and spread > 0:
-            return float(spread), 'half_max_' + ('upper' if side > 0 else 'lower')
-    return min(rms.values()), 'narrower_side_rms'
-
-
-def range_pile_up(raw_values):
-    """Whether raw values pile up at their minimum / maximum (clipping).
-
-    A noisy measurement practically never repeats its extreme value; when at
-    least ``CLIP_PILE_UP_FRACTION`` of the values sit exactly on the minimum
-    (or maximum), the range was clipped there.
-    """
-    if raw_values.size == 0:
-        return False, False
-    lo = raw_values.min()
-    hi = raw_values.max()
-    n = float(raw_values.size)
-    low = np.count_nonzero(raw_values == lo) / n >= CLIP_PILE_UP_FRACTION
-    high = np.count_nonzero(raw_values == hi) / n >= CLIP_PILE_UP_FRACTION
-    return bool(low), bool(high)
+    modes = [(float(centres[k]), float(smooth[k] / tallest)) for k in peaks]
+    k = int(peaks[-1])
+    peak = _parabolic_vertex(smooth, k, edges)
+    return peak, bin_width, int(hist.size), smoothing_bins * bin_width, modes
 
 
 def estimate_background_peak(data, threshold, region=DEFAULT_REGION):
@@ -291,7 +313,7 @@ def estimate_background_peak(data, threshold, region=DEFAULT_REGION):
     sigma = float(BLUR_SIGMA)
     guard = float(GUARD_SIGMAS * sigma)
     info = {
-        'method': METHOD_NAME,
+        'method': METHOD_NAME if region == REGION_OUTSIDE else METHOD_NAME_SURROUNDING,
         'region': region,
         'sampling_stride': int(stride),
         'blur_sigma_sampled_voxels': sigma,
@@ -311,8 +333,10 @@ def estimate_background_peak(data, threshold, region=DEFAULT_REGION):
         info['fallback_reason'] = 'no foreground or no background voxels at the threshold'
         return None, info
 
-    # 3. Constant fill from resampling / reorientation is not a measurement.
+    # 3. Constant fill from resampling / reorientation (and its boundary
+    # layer) is not a measurement.
     fill = _fill_voxel_mask(sampled, below)
+    del sampled
 
     # 4. Exterior: below-threshold space not enclosed by the specimen.
     exterior = ~ndimage.binary_fill_holes(foreground)
@@ -336,79 +360,51 @@ def estimate_background_peak(data, threshold, region=DEFAULT_REGION):
         )
         return None, info
 
-    # 7. One distance cutoff from the exterior; air is beyond it (exterior
-    # only), tissue is inside it (inside or outside the specimen). With no
-    # eligible exterior (specimen encloses everything) use all eligible voxels.
+    # 7. Median exterior distance D* (with no eligible exterior, i.e. the
+    # specimen encloses everything, all eligible voxels define it).
     distances = dist_fg[eligible]
     on_exterior = exterior[eligible]
-    del dist_fg, exterior
+    values = blurred[eligible].astype(np.float64)
+    del dist_fg, exterior, blurred, eligible
     reference = distances[on_exterior] if np.any(on_exterior) else distances
     cutoff = float(np.percentile(reference, SPLIT_DISTANCE_PERCENTILE))
     info['split_distance_sampled_voxels'] = cutoff
-    air_selected = on_exterior & (distances >= cutoff)
+
     if region == REGION_OUTSIDE:
-        selected = air_selected
+        # 7-8. Surrounding air: far exterior, most common value.
+        values = values[on_exterior & (distances >= cutoff)]
+        if values.size < MIN_SAMPLES:
+            info['fallback_reason'] = f'only {values.size} voxels in the {region} region (need {MIN_SAMPLES})'
+            return None, info
+        peak, bin_width, n_bins = histogram_peak(values)
+        info['samples'] = int(values.size)
     else:
-        # Innermost shell next to the specimen (see module docstring): start
-        # TISSUE_SHELL_GUARDS guard widths wide and double the width until
-        # the shell holds enough voxels, never past the split cutoff.
-        width = float(TISSUE_SHELL_GUARDS * guard)
-        outer = min(guard + width, cutoff)
-        while outer < cutoff and np.count_nonzero(distances < outer) < MIN_SAMPLES:
-            width *= 2.0
-            outer = min(guard + width, cutoff)
-        selected = distances < outer
-        info['tissue_shell_outer_sampled_voxels'] = float(outer)
+        # 7-8. Surrounding tissue: every eligible voxel, weighted by closeness
+        # to the specimen; brightest significant mode (module docstring).
+        length = float(CLOSENESS_GUARDS * guard)
+        weights = np.exp(-(distances.astype(np.float64) - guard) / length)
+        # Kish effective sample size of the weighted sample.
+        n_effective = float(weights.sum() ** 2 / np.sum(weights ** 2))
+        info.update({
+            'closeness_length_sampled_voxels': length,
+            'samples': int(values.size),
+            'effective_samples': round(n_effective, 1),
+        })
+        if n_effective < MIN_SAMPLES:
+            info['fallback_reason'] = (
+                f'only {n_effective:.0f} effective voxels around the specimen (need {MIN_SAMPLES})'
+            )
+            return None, info
+        peak, bin_width, n_bins, smoothing, modes = brightest_mode(values, weights, n_effective)
+        info.update({
+            'mode_smoothing_sigma': round(smoothing, 2),
+            'mode_prominence_fraction': MODE_PROMINENCE_FRACTION,
+            'candidate_modes': [[round(m, 1), round(h, 3)] for m, h in modes],
+            'threshold_margin': round(thr - peak, 1),
+        })
 
-    # Only selected voxels of the blurred samples are read out.
-    eligible_values = blurred[eligible]
-    eligible_raw = sampled[eligible] if region == REGION_SURROUNDING_TISSUE else None
-    del blurred, eligible
-    values = eligible_values[selected].astype(np.float64)
-    if values.size < MIN_SAMPLES:
-        info['fallback_reason'] = f'only {values.size} voxels in the {region} region (need {MIN_SAMPLES})'
-        return None, info
-
-    # 7b. Surrounding tissue: remove the air peak (measured on the far band)
-    # from the near band, so a thin tissue layer is not outvoted by the
-    # narrower air peak next to it (see module docstring).
-    if region == REGION_SURROUNDING_TISSUE:
-        air_values = eligible_values[air_selected].astype(np.float64)
-        if air_values.size >= MIN_SAMPLES:
-            air_peak, _, _ = histogram_peak(air_values)
-            clipped_low, clipped_high = range_pile_up(eligible_raw[air_selected])
-            air_spread, spread_rule = peak_spread(
-                air_values, air_peak, clipped_low=clipped_low, clipped_high=clipped_high)
-            half_width = float(AIR_EXCLUSION_SIGMAS * air_spread)
-            tissue_values = values[np.abs(values - air_peak) > half_width]
-            info.update({
-                'air_peak': float(air_peak),
-                'air_spread': float(air_spread),
-                'air_spread_rule': spread_rule,
-                'air_clipped_low': clipped_low,
-                'air_clipped_high': clipped_high,
-                'air_exclusion_half_width': half_width,
-                'air_excluded_voxels': int(values.size - tissue_values.size),
-            })
-            if tissue_values.size >= MIN_SAMPLES:
-                values = tissue_values
-                info['air_exclusion'] = 'applied'
-            else:
-                info['air_exclusion'] = (
-                    f'skipped: only {tissue_values.size} near-band voxels outside the air peak '
-                    f'(need {MIN_SAMPLES})'
-                )
-            del tissue_values
-        else:
-            info['air_exclusion'] = f'skipped: only {air_values.size} far-band voxels to measure air'
-        del air_values
-    del eligible_values, eligible_raw
-
-    # 8. Histogram peak with parabolic refinement.
-    peak, bin_width, n_bins = histogram_peak(values)
     value = int(round(peak))
     info.update({
-        'samples': int(values.size),
         'histogram_bin_width': float(bin_width),
         'histogram_bins': int(n_bins),
         'peak': float(peak),
