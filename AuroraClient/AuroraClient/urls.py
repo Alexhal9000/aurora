@@ -51,6 +51,7 @@ from pipeline.engineAuth import (
     EngineAuthStatusView,
     EngineAuthTakeOverView,
     EngineJobsView,
+    EngineLogoDoodleView,
     EngineWorkspaceView,
 )
 from pipeline.engineSharing import EngineSharingView
@@ -95,6 +96,7 @@ urlpatterns = [
     path('engine-auth/end/', EngineAuthEndView.as_view(), name='engine_auth_end'),
     path('engine-auth/heartbeat/', EngineAuthHeartbeatView.as_view(), name='engine_auth_heartbeat'),
     path('engine-auth/take-over/', EngineAuthTakeOverView.as_view(), name='engine_auth_take_over'),
+    path('engine-logo-doodle/', EngineLogoDoodleView.as_view(), name='engine_logo_doodle'),
     path('engine-jobs/', EngineJobsView.as_view(), name='engine_jobs'),
     path('engine-workspace/', EngineWorkspaceView.as_view(), name='engine_workspace'),
     path('engine-sharing/', EngineSharingView.as_view(), name='engine_sharing'),

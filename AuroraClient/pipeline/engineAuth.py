@@ -112,6 +112,7 @@ LEASE_FREE_PATH_PREFIXES = (
 # tab holding the computer, and must still answer while someone else holds it).
 LEASE_FREE_READ_PREFIXES = (
     "/engine-sharing/",
+    "/engine-logo-doodle/",  # header logo decoration (EngineLogoDoodleView), once per page load
 )
 
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
@@ -960,6 +961,25 @@ class EngineAuthStatusView(APIView):
             if reason:
                 payload.update({"code": "engine_session_ended", "error": reason})
         return Response(payload, status=status.HTTP_200_OK)
+
+
+class EngineLogoDoodleView(APIView):
+    """GET /engine-logo-doodle/ — seasonal lab-logo doodle for pages opened over the LAN.
+
+    Those pages carry no lab token, so they cannot ask the lab's /getLogoDoodle. The
+    engine gets the doodle from the lab with its paired check-in (networkMode) and gives
+    it only to a signed-in engine session; anyone else gets null.
+    """
+
+    authentication_classes = []
+    permission_classes = []
+
+    def get(self, request, *args, **kwargs):
+        record = get_session(request.COOKIES.get(SESSION_COOKIE))
+        doodle = networkMode.current_logo_doodle() if record is not None else None
+        response = Response({"doodle": doodle}, status=status.HTTP_200_OK)
+        response["Cache-Control"] = "no-store"
+        return response
 
 
 class EngineAuthEndView(APIView):

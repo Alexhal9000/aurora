@@ -626,6 +626,30 @@ def check_in_once(lease: dict | None = None) -> bool:
 
 _lab_unreachable: dict = {}   # lab origin -> True while its check-ins fail to connect
 _lab_watching = {"value": True}   # last check-in answer; a lab without the flag counts as watching
+# Seasonal header-logo doodle from the last check-in (lab frontend/logoDoodles.py), picture
+# URLs made absolute on the paired lab. Served to signed-in network pages by
+# engineAuth.EngineLogoDoodleView. None = nothing to draw (or a lab without doodles).
+_logo_doodle = {"value": None}
+
+
+def _absolute_logo_doodle(doodle, lab_origin: str):
+    if not isinstance(doodle, dict) or not isinstance(doodle.get("items"), list):
+        return None
+    origin = (lab_origin or "").rstrip("/")
+    items = []
+    for item in doodle["items"][:12]:
+        if not isinstance(item, dict) or not isinstance(item.get("src"), str):
+            continue
+        src = item["src"]
+        if not src.startswith("/static/doodles/"):
+            continue  # only pictures from the lab's doodle folder
+        items.append({**item, "src": origin + src})
+    return {"id": str(doodle.get("id") or ""), "items": items} if items else None
+
+
+def current_logo_doodle():
+    """The doodle the lab sent at the last check-in, or None."""
+    return _logo_doodle["value"]
 
 
 def _check_in_post(state: dict, config: dict, lease, activity, reports: list) -> bool:
@@ -667,6 +691,7 @@ def _check_in_post(state: dict, config: dict, lease, activity, reports: list) ->
         return False
     data = response.json()
     _lab_watching["value"] = bool(data.get("watched", True))
+    _logo_doodle["value"] = _absolute_logo_doodle(data.get("logo_doodle"), state["lab_origin"])
     group = {
         "name": data.get("name"),
         "owner": data.get("owner"),
