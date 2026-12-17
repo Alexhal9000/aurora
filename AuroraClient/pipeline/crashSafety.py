@@ -1220,7 +1220,9 @@ def _subject_dirs(directory):
             continue
         for name in os.listdir(root):
             path = os.path.join(root, name)
-            if not name.startswith('.') and os.path.isdir(path):
+            # extracted/inherit_sandbox is the Marketplace inherit sandbox (marketInherit.py),
+            # a throwaway mini project: never recovered, deleted whole (see _recover_project).
+            if not name.startswith('.') and name != 'inherit_sandbox' and os.path.isdir(path):
                 dirs.append(path)
     if os.path.isdir(atlas):
         dirs.append(atlas)
@@ -1390,6 +1392,13 @@ def _recover_project(directory):
     summary = {'rolled_back': 0, 'rolled_forward': 0, 'committed': 0, 'swept': 0}
     now = time.time()
     stuck = []  # (journal folder, error) that this account cannot delete
+    try:
+        # A Marketplace inherit sandbox that no live run of this engine owns (crash, closed
+        # browser): deleted whole, never recovered (marketInherit.cleanup_leftover).
+        from .marketInherit import cleanup_leftover
+        cleanup_leftover(directory)
+    except Exception as exc:  # never block opening a project
+        print(f"[crash-safe] could not remove the Marketplace inherit sandbox in {directory}: {exc}")
     for scan_dir in _subject_dirs(directory):
         if is_subject_active(scan_dir):
             continue
@@ -1521,7 +1530,7 @@ def subject_folders(directory, names, linked=False):
     return folders
 
 
-def crash_safe_view(operation, subjects):
+def crash_safe_view(operation, subjects, precheck=None):
     """
     Run a single-subject view method inside one transaction (rules 3 and 4):
 
@@ -1533,10 +1542,18 @@ def crash_safe_view(operation, subjects):
     rolls every folder back; anything else commits. Batch views do not use this: they
     open subject_transaction per subject inside their loop, so a crash on subject 51
     keeps the 50 finished ones.
+
+    `precheck(request)` (optional) runs BEFORE the transaction opens: a returned response
+    is answered as it is, with no transaction, no rollback and no file rewritten. For
+    refusals that never write (e.g. the Marketplace locks, marketLink.*_lock_precheck).
     """
     def decorate(view_method):
         @functools.wraps(view_method)
         def wrapper(self, request, *args, **kwargs):
+            if precheck is not None:
+                refusal = precheck(request)
+                if refusal is not None:
+                    return refusal
             try:
                 folders = subjects(request) or []
             except Exception as exc:

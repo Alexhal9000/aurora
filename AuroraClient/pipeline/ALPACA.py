@@ -20,6 +20,9 @@ import trimesh
 # used by the scoring below (see alpacaRansacWorker's docstring).
 from . import alpacaRansacWorker
 from .alpacaRansacWorker import _nearest_neighbors
+# Thread count for the outer-surface viewpoint loop (cores, AURORA_VOLUME_THREADS and the
+# resource governor's memory budget); AURORA_FAST_VOLUME_OPS=0 keeps it on one thread.
+from . import parallelVolumeOps
 
 
 # This is the ALPACA class that performs the alignment of the source landmarks to the target mesh. 
@@ -36,6 +39,58 @@ ALIGNMENT_REFERENCE_POISSON_POINTS = 5000
 # Closest-point scenes kept for reuse inside ALPACA.reuse_mesh_scenes() (per thread, so
 # concurrent requests never share or clear each other's scenes). See _closest_point_scene.
 _MESH_SCENE_CACHE = threading.local()
+
+
+def _o3d_points(points):
+    """``o3d.utility.Vector3dVector(points)`` through Open3D's fast path.
+
+    Open3D copies a C-contiguous float64 (N, 3) array in one block; any other dtype
+    (marching cubes and the hole healing return float32) goes element by element through
+    Python, ~25x slower (1.1 s vs 0.04 s for 2 M vertices). float32 -> float64 is exact,
+    so the stored coordinates are the same doubles either way.
+    """
+    return o3d.utility.Vector3dVector(np.ascontiguousarray(points, dtype=np.float64))
+
+
+def _o3d_triangles(triangles):
+    """``o3d.utility.Vector3iVector(triangles)`` through Open3D's fast path.
+
+    Open3D stores triangle indices as int32 and copies an int32 array in one block; an
+    int64 array is converted one element at a time (2.1 s vs 0.02 s for 4 M triangles).
+    Indices that fit int32 (always, for a mesh Open3D can hold) are the same integers
+    after the cast; anything else is passed through unchanged.
+    """
+    triangles = np.asarray(triangles)
+    if (
+        triangles.dtype != np.int32
+        and np.issubdtype(triangles.dtype, np.integer)
+        and triangles.size
+        and int(triangles.min()) >= -2**31
+        and int(triangles.max()) < 2**31
+    ):
+        triangles = triangles.astype(np.int32)
+    if triangles.dtype == np.int32:
+        triangles = np.ascontiguousarray(triangles)
+    return o3d.utility.Vector3iVector(triangles)
+
+
+class _StageClock:
+    """Wall-clock time of each step of one alignment, printed as one "[ALPACA timing]"
+    line in the engine log (never shown in the UI, never used by the alignment)."""
+
+    def __init__(self):
+        self._last = time.perf_counter()
+        self._rows = []
+
+    def lap(self, name):
+        now = time.perf_counter()
+        self._rows.append((name, now - self._last))
+        self._last = now
+
+    def report(self):
+        total = sum(seconds for _name, seconds in self._rows)
+        steps = ", ".join(f"{name} {seconds:.1f} s" for name, seconds in self._rows)
+        print(f"[ALPACA timing] {steps}; total {total:.1f} s", flush=True)
 
 
 
@@ -70,8 +125,8 @@ class ALPACA:
         """
         # Convert to Open3D mesh
         mesh = o3d.geometry.TriangleMesh()
-        mesh.vertices = o3d.utility.Vector3dVector(vertices)
-        mesh.triangles = o3d.utility.Vector3iVector(faces)
+        mesh.vertices = _o3d_points(vertices)
+        mesh.triangles = _o3d_triangles(faces)
         
         # Compute mesh normals
         mesh.compute_vertex_normals()
@@ -221,8 +276,8 @@ class ALPACA:
             return vertices, faces
 
         mesh = o3d.geometry.TriangleMesh()
-        mesh.vertices = o3d.utility.Vector3dVector(vertices)
-        mesh.triangles = o3d.utility.Vector3iVector(faces)
+        mesh.vertices = _o3d_points(vertices)
+        mesh.triangles = _o3d_triangles(faces)
         extent = float(np.linalg.norm(mesh.get_axis_aligned_bounding_box().get_extent()))
         eps = max(relative_eps * max(extent, 1e-12), 1e-12)
         n_before = len(mesh.vertices)
@@ -435,11 +490,11 @@ class ALPACA:
             n_viewpoints = 64
 
             outer_mesh = o3d.geometry.TriangleMesh()
-            outer_mesh.vertices = o3d.utility.Vector3dVector(vertices)
+            outer_mesh.vertices = _o3d_points(vertices)
             if invert_normals:
-                outer_mesh.triangles = o3d.utility.Vector3iVector(faces[:, ::-1])
+                outer_mesh.triangles = _o3d_triangles(faces[:, ::-1])
             else:
-                outer_mesh.triangles = o3d.utility.Vector3iVector(faces)
+                outer_mesh.triangles = _o3d_triangles(faces)
 
             verts = np.asarray(outer_mesh.vertices)
             tris = np.asarray(outer_mesh.triangles)
@@ -485,11 +540,15 @@ class ALPACA:
 
             # Rays parametrised so the target centre is at t = 1 (direction =
             # tri_center - vp, unnormalized). test_occlusions uses any-hit
-            # (faster than cast_rays nearest-hit). Preallocate once.
-            rays_buf = np.empty((n_triangles, 6), dtype=np.float32)
+            # (faster than cast_rays nearest-hit).
             eps = 1e-4
 
-            for vp in viewpoints:
+            def _viewpoint_rays(vp):
+                """Front-facing triangle indices and their rays for one viewpoint.
+
+                Same arithmetic as the former in-loop code, on a buffer of its own so
+                several viewpoints can be prepared at once (NumPy releases the GIL here).
+                """
                 vp_f32 = vp.astype(np.float32)
 
                 # Backface culling: a backfacing triangle cannot be the first
@@ -499,20 +558,60 @@ class ALPACA:
                 idx_front = np.flatnonzero(frontfacing)
                 k = idx_front.size
                 if k == 0:
-                    continue
+                    return idx_front, None
 
-                rays_buf[:k, 0:3] = vp_f32
-                np.subtract(tri_centers[idx_front], vp_f32, out=rays_buf[:k, 3:6])
+                rays = np.empty((k, 6), dtype=np.float32)
+                rays[:, 0:3] = vp_f32
+                np.subtract(tri_centers[idx_front], vp_f32, out=rays[:, 3:6])
+                return idx_front, rays
 
-                rays_t = o3d.core.Tensor(rays_buf[:k])
+            def _vote(prepared):
+                """Ray test of one prepared viewpoint; one vote per visible triangle."""
+                idx_front, rays = prepared
+                if rays is None:
+                    return
                 occluded = scene.test_occlusions(
-                    rays_t, tnear=0.0, tfar=1.0 - eps
+                    o3d.core.Tensor(rays), tnear=0.0, tfar=1.0 - eps
                 ).numpy()
-                visible_local = ~occluded
+                # idx_front holds each triangle at most once, so a plain indexed add
+                # gives the same counts as np.add.at (which is ~20x slower).
+                visibility_count[idx_front[~occluded]] += 1
 
-                np.add.at(visibility_count, idx_front[visible_local], 1)
+            # The ray tests already use every core inside Open3D (Embree). Preparing the
+            # rays (backface test, gather, subtract) was single-core NumPy and took about
+            # as long, so the next viewpoints are prepared on worker threads while this
+            # thread runs the ray tests in viewpoint order. Votes are integer counts: the
+            # result does not depend on timing. Each prepared viewpoint holds ~45 bytes
+            # per triangle until it is tested, so the number prepared ahead follows the
+            # cores and the free memory (parallelVolumeOps.plan_threads).
+            prepare_threads = 1
+            if parallelVolumeOps.fast_ops_enabled():
+                prepare_threads = parallelVolumeOps.plan_threads(
+                    n_viewpoints, 2 * n_triangles
+                )
+            if prepare_threads <= 1:
+                for vp in viewpoints:
+                    _vote(_viewpoint_rays(vp))
+            else:
+                from collections import deque
+                from concurrent.futures import ThreadPoolExecutor
 
-            del scene, tri_centers, tri_normals, rays_buf, verts, tris
+                with ThreadPoolExecutor(max_workers=prepare_threads) as executor:
+                    pending = deque()
+                    upcoming = iter(viewpoints)
+                    for vp in upcoming:
+                        pending.append(executor.submit(_viewpoint_rays, vp))
+                        if len(pending) >= prepare_threads:
+                            break
+                    while pending:
+                        prepared = pending.popleft().result()
+                        for vp in upcoming:
+                            pending.append(executor.submit(_viewpoint_rays, vp))
+                            break
+                        _vote(prepared)
+                        del prepared
+
+            del scene, tri_centers, tri_normals, verts, tris
 
             # --- Intelligent cutoff: bimodal valley or uniform fallback ---
             # For open/complex objects, visibility is often bimodal and the
@@ -596,7 +695,7 @@ class ALPACA:
 
             del visibility_count
 
-            outer_mesh.triangles = o3d.utility.Vector3iVector(faces[outer_indices])
+            outer_mesh.triangles = _o3d_triangles(faces[outer_indices])
             del outer_indices
 
             outer_mesh = outer_mesh.remove_unreferenced_vertices()
@@ -605,7 +704,6 @@ class ALPACA:
                 print("Reduction of vertices is more than 98% (" + str(len(outer_mesh.vertices) / len(vertices)) + "), trying again with inverted normals")
                 del outer_mesh
                 gc.collect()
-                time.sleep(1)
                 return self.get_outer_mesh(vertices, faces, invert_normals=True)
 
             # Drop only tiny disconnected islands before hole healing. Medium/large
@@ -889,6 +987,69 @@ class ALPACA:
 
         return new_verts, new_faces
 
+    def _reference_outer_surface(self, source_vertices, source_faces, reference_cache):
+        """Outer surface of the reference mesh, built once per batch.
+
+        get_outer_mesh is deterministic (64 fixed viewpoints, ray tests, connectivity,
+        hole healing; nothing random), so every subject of a batch got the same reference
+        outer surface, each time rebuilt from scratch (tens of seconds on a full-resolution
+        mesh). With ``reference_cache`` (a dict the caller keeps for the batch) it is built
+        for the first subject and handed to the others. A cached surface is used only for
+        the very same input arrays (identity, not equality; the cache keeps them alive, so
+        an id cannot be reused), and nothing after this point writes into the arrays.
+
+        Returns (vertices, faces, reused). Falls back to the full mesh when the extraction
+        empties it, exactly as before (that result is cached too).
+        """
+        entry = reference_cache.get("outer_surface") if isinstance(reference_cache, dict) else None
+        if (
+            entry is not None
+            and entry["input_vertices"] is source_vertices
+            and entry["input_faces"] is source_faces
+        ):
+            print("[outer surface] reusing the reference outer surface built earlier in this batch")
+            return entry["vertices"], entry["faces"], True
+
+        outer_vertices, outer_faces = self.get_outer_mesh(source_vertices, source_faces)
+        if len(outer_vertices) == 0 or len(outer_faces) == 0:
+            print(
+                "Warning: outer-surface extraction emptied the reference mesh; "
+                "falling back to the full mesh."
+            )
+            outer_vertices, outer_faces = source_vertices, source_faces
+        if isinstance(reference_cache, dict):
+            reference_cache["outer_surface"] = {
+                "input_vertices": source_vertices,
+                "input_faces": source_faces,
+                "vertices": outer_vertices,
+                "faces": outer_faces,
+            }
+        return outer_vertices, outer_faces, False
+
+    def subject_outer_surface(self, target_vertices, target_faces):
+        """Outer surface of a subject mesh, as the alignment builds it: get_outer_mesh,
+        or the full mesh when the extraction empties it.
+
+        Returns a dict {"input_vertices", "input_faces", "vertices", "faces"} that
+        align_landmarks_to_mesh(target_outer_surface=...) accepts, so a caller can build
+        the surface before the alignment starts (the engine prepares the next subject
+        while the current one is aligned). It is used there only for the very same input
+        arrays (identity), exactly like the reference's cached surface.
+        """
+        outer_vertices, outer_faces = self.get_outer_mesh(target_vertices, target_faces)
+        if len(outer_vertices) == 0 or len(outer_faces) == 0:
+            print(
+                "Warning: outer-surface extraction emptied the subject mesh; "
+                "falling back to the full mesh."
+            )
+            outer_vertices, outer_faces = target_vertices, target_faces
+        return {
+            "input_vertices": target_vertices,
+            "input_faces": target_faces,
+            "vertices": outer_vertices,
+            "faces": outer_faces,
+        }
+
     def plot_debug_step(self, source_points, target_points, title, output_dir=None):
         """
         Helper function to plot point clouds at each step and save to scan directory
@@ -1068,10 +1229,27 @@ class ALPACA:
         ransac_only=False,
         target_poisson_points=None,
         resource_tier_callback=None,
+        reference_cache=None,
+        target_outer_surface=None,
+        ransac_pool=None,
     ):
+        # target_outer_surface: optional result of subject_outer_surface() for these very
+        # target arrays, built before this call (None = build it here, as before).
+        # ransac_pool: optional {"keep": bool, "promised_bytes": int} for the worker pool of
+        # the RANSAC tries (alpacaRansacWorker.run_ransac_attempts); None = a pool per call.
+        # Neither changes the alignment.
+        #
         # resource_tier_callback(tier): optional; receives the RANSAC pool's resource tier
         # {"level", "reason"} (alpacaRansacWorker.plan_pool_with_tier) so the engine can show
         # the "Optimized" capsule on the progress bar. It never changes the alignment.
+        #
+        # reference_cache: optional dict owned by the caller and kept for one batch (every
+        # subject aligned to the same reference mesh). The reference's outer surface is
+        # stored in it by the first subject and reused by the others instead of being
+        # rebuilt for each one (see _reference_outer_surface). None = rebuild every time.
+
+        # Per-step wall-clock times for the engine log ("[ALPACA timing] ..." line).
+        stage_clock = _StageClock()
 
         # No PCA pre-alignment: FPFH features are rotation-invariant, so RANSAC needs no
         # head start, and on bilaterally symmetric shapes the PCA sign ambiguity caused
@@ -1371,30 +1549,36 @@ class ALPACA:
         if outer_surface:
             if source_landmarks is None:
                 print("[outer surface] source vertices before: ", source_vertices.shape)
-                full_source_vertices, full_source_faces = source_vertices, source_faces
-                source_vertices, source_faces = self.get_outer_mesh(source_vertices, source_faces)
-                if len(source_vertices) == 0 or len(source_faces) == 0:
-                    print(
-                        "Warning: outer-surface extraction emptied the reference mesh; "
-                        "falling back to the full mesh."
-                    )
-                    source_vertices, source_faces = full_source_vertices, full_source_faces
+                source_vertices, source_faces, reference_outer_reused = self._reference_outer_surface(
+                    source_vertices, source_faces, reference_cache
+                )
                 # Save a ply with the outer surface to debug
                 # o3d.io.write_triangle_mesh("outer_surface_reference.ply", o3d.geometry.TriangleMesh(vertices=o3d.utility.Vector3dVector(source_vertices), triangles=o3d.utility.Vector3iVector(source_faces)))
                 print("[outer surface] source vertices after: ", source_vertices.shape)
+                stage_clock.lap(
+                    "reference outer surface (reused)" if reference_outer_reused
+                    else "reference outer surface"
+                )
 
             print("[outer surface] target vertices before: ", target_vertices.shape)
-            full_target_vertices, full_target_faces = target_vertices, target_faces
-            target_vertices, target_faces = self.get_outer_mesh(target_vertices, target_faces)
-            if len(target_vertices) == 0 or len(target_faces) == 0:
-                print(
-                    "Warning: outer-surface extraction emptied the subject mesh; "
-                    "falling back to the full mesh."
-                )
-                target_vertices, target_faces = full_target_vertices, full_target_faces
+            subject_outer = target_outer_surface if isinstance(target_outer_surface, dict) else None
+            subject_outer_prepared = (
+                subject_outer is not None
+                and subject_outer.get("input_vertices") is target_vertices
+                and subject_outer.get("input_faces") is target_faces
+            )
+            if subject_outer_prepared:
+                print("[outer surface] using the subject outer surface built with its mesh")
+            else:
+                subject_outer = self.subject_outer_surface(target_vertices, target_faces)
+            target_vertices, target_faces = subject_outer["vertices"], subject_outer["faces"]
             # Save a ply with the outer surface to debug
             # o3d.io.write_triangle_mesh("outer_surface_target.ply", o3d.geometry.TriangleMesh(vertices=o3d.utility.Vector3dVector(target_vertices), triangles=o3d.utility.Vector3iVector(target_faces)))
             print("[outer surface] target vertices after: ", target_vertices.shape)
+            stage_clock.lap(
+                "subject outer surface (built with its mesh)" if subject_outer_prepared
+                else "subject outer surface"
+            )
             
 
         if scaling_mode:
@@ -1449,11 +1633,15 @@ class ALPACA:
                 source_vertices, source_faces, n_landmarks=ALIGNMENT_REFERENCE_POISSON_POINTS
             )
                 
-        
+        # One collection before the tries are planned. The loop below used to collect on
+        # each of its 40 passes, from when it also ran the try; it now only draws each
+        # try's seed and radii (the tries run afterwards, see run_ransac_attempts), and a
+        # full collection in the engine process costs far more than a pass of the loop.
+        gc.collect()
+
         while attempt < max_retries:
 
             # Phase 1: FPFH + RANSAC with low resolution
-            gc.collect()
 
             # Mix wall time with attempt index so rapid loop iterations never share the same
             # seed (same millisecond would otherwise repeat random_params and correspondence draws).
@@ -1470,8 +1658,8 @@ class ALPACA:
                 source_pcd.points = o3d.utility.Vector3dVector(source_landmarks)
                 
                 target_mesh = o3d.geometry.TriangleMesh()
-                target_mesh.vertices = o3d.utility.Vector3dVector(target_vertices)
-                target_mesh.triangles = o3d.utility.Vector3iVector(target_faces)                
+                target_mesh.vertices = _o3d_points(target_vertices)
+                target_mesh.triangles = _o3d_triangles(target_faces)
 
                 # Normals are required before Poisson-disk sampling can distribute points evenly.
                 target_mesh.compute_vertex_normals()
@@ -1627,7 +1815,8 @@ class ALPACA:
                     burn_in_idx = 0
                     candidate_transforms.clear()
 
-            
+                stage_clock.lap("point clouds and feature scale")
+
             attempt += 1
             # The try itself runs after this loop (alpacaRansacWorker.run_ransac_attempts),
             # possibly in parallel; its lines are printed in try order when it finishes.
@@ -1700,8 +1889,11 @@ class ALPACA:
             confidence=float(self.params.get("ransac_confidence", 0.9999)),
             on_result=record_ransac_try,
             on_resource_tier=resource_tier_callback,
+            keep_pool=bool((ransac_pool or {}).get("keep")),
+            promised_bytes=int((ransac_pool or {}).get("promised_bytes") or 0),
         )
         print(f"RANSAC tries done in {time.time() - _ransac_t0:.1f} s.")
+        stage_clock.lap(f"{len(ransac_plans)} RANSAC tries")
 
         # Scoring and ICP below read normals from these clouds; the serial loop left them at
         # the last try's settings, so recompute exactly those (scoring and point-to-plane ICP
@@ -1860,6 +2052,8 @@ class ALPACA:
             "03_RANSAC_Result",
             debug_dir,
         )
+
+        stage_clock.lap("scoring")
 
         # Single full-res point-to-plane ICP from RANSAC init.
         icp_correspondence_dist = float(fpfh_radius_base) * 0.5
@@ -2033,6 +2227,8 @@ class ALPACA:
                            "06_Final_Result", debug_dir)
 
         print("Final transformation matrix:", transformation_matrix)
+        stage_clock.lap("ICP, figures and metadata")
+        stage_clock.report()
        
 
         return {
@@ -2054,11 +2250,21 @@ class ALPACA:
         scaling_mode=False,
         outer_surface=False,
         resource_tier_callback=None,
+        reference_cache=None,
+        target_outer_surface=None,
+        ransac_pool=None,
     ):
         """Align reference mesh to subject mesh (standard scan-to-reference rigid registration).
 
+        target_outer_surface: optional result of subject_outer_surface() for these target
+        arrays (built ahead by the caller). ransac_pool: optional worker-pool options of a
+        batch. See _align_landmarks_to_mesh_impl; results do not depend on either.
+
         resource_tier_callback: optional callable(tier) for the "Optimized" progress capsule
-        (see _align_landmarks_to_mesh_impl); results do not depend on it."""
+        (see _align_landmarks_to_mesh_impl); results do not depend on it.
+        reference_cache: optional dict the caller keeps for one batch of subjects aligned to
+        the same reference mesh arrays; the reference's outer surface is built once and
+        reused (see _reference_outer_surface). Results do not depend on it."""
         return self._align_landmarks_to_mesh_impl(
             source_vertices,
             source_faces,
@@ -2071,6 +2277,9 @@ class ALPACA:
             update_alignment_metadata=True,
             debug_subdir='debug_alignment',
             resource_tier_callback=resource_tier_callback,
+            reference_cache=reference_cache,
+            target_outer_surface=target_outer_surface,
+            ransac_pool=ransac_pool,
         )
 
     def align_pointcloud_to_mesh(

@@ -768,6 +768,212 @@ SlabLocalNormalizedCrossCorrelationLoss = _LazyClass(_build_slab_cc_class)
 
 
 # ---------------------------------------------------------------------------
+# Chunked global mutual information (exact FireANTs MI, bounded memory)
+# ---------------------------------------------------------------------------
+#
+# Why (2026-12-17, Bassel, Windows, RTX 4080 SUPER 16 GB, FireANTs elastic with MI):
+# FireANTs' GlobalMutualInformationLoss builds its Parzen weights for every voxel at once,
+# a (voxels x 32 bins) float tensor per image, and autograd keeps several of them per image
+# (difference, square, exp, normalized weight). At a 539x250x334 grid (45 M voxels) that was
+# ~55 GB of tensors (~1,200 bytes per voxel; the single failing request was one 5.37 GiB
+# voxels x bins tensor), against the planner's untested 272 B/voxel. Swap levels cannot help:
+# they only move the optimizer state.
+#
+# The MI only depends on three histograms that are SUMS over voxels: the joint histogram
+# pab[k, j] = mean_i wa[i, k] wb[i, j] and the marginals pa[k] = mean_i wa[i, k],
+# pb[j] = mean_i wb[i, j] (wa, wb: Parzen weights of the moving / fixed intensity of voxel i).
+# So the loss is computed in two passes over voxel chunks:
+#   forward : accumulate pab, pa, pb chunk by chunk (no autograd), then MI from the small
+#             (bins x bins) histograms with FireANTs' exact formula;
+#   backward: the gradient of the loss w.r.t. pab, pa, pb is a small tensor (autograd on the
+#             histograms); per chunk the Parzen weights are recomputed with autograd and
+#             dL/dwa[i, k] = (1/n) (sum_j dL/dpab[k, j] wb[i, j] + dL/dpa[k]),
+#             dL/dwb[i, j] = (1/n) (sum_k dL/dpab[k, j] wa[i, k] + dL/dpb[j])
+#             are pulled back to the voxel intensities.
+# Same mathematics as FireANTs (same Parzen kernels, bins, smoothing constants, reductions,
+# masked voxel selection); only the summation order of the histograms differs (float
+# rounding; checked against FireANTs 1.5.0: loss and gradients agree to 1e-6 relative, masked
+# and unmasked). Peak memory: a few (chunk x bins) tensors (about 1 GB fixed) instead of
+# ~1,300 B per voxel (CPU measurement 2026-12-17: 4 M voxels, FireANTs 5.2 GB, chunked 1.9 GB;
+# 12 M voxels, FireANTs over 15 GB, chunked 2.0 GB).
+
+MI_CHUNK_VOXELS = 500_000   # voxels per chunk: 32 bins x 4 B x ~8 live tensors, about 0.5-1 GB
+
+
+def make_chunked_mi_loss(masked: bool = False, chunk_voxels: int = MI_CHUNK_VOXELS):
+    """``ChunkedGlobalMutualInformationLoss`` with FireANTs' defaults (gaussian, 32 bins, mean)."""
+    return ChunkedGlobalMutualInformationLoss(kernel_type="gaussian", reduction="mean",
+                                              masked=bool(masked), chunk_voxels=int(chunk_voxels))
+
+
+def _build_chunked_mi_class():
+    """Define the class lazily so importing this module does not import FireANTs."""
+    import torch
+
+    from fireants.losses.maskedutils import get_tensors_and_mask
+    from fireants.losses.mi import GlobalMutualInformationLoss
+
+    class _ChunkedMIFunction(torch.autograd.Function):
+        """
+        -MI per batch item for one channel. pred, target: (B, N) flattened intensities in
+        [0, 1]; weight: (B, N) 0/1 voxel selection (masked mode) or None. Returns (B,).
+        """
+
+        @staticmethod
+        def forward(ctx, pred, target, weight, loss_module, chunk):
+            k = loss_module.num_bins
+            b, n = pred.shape
+            pab = pred.new_zeros(b, k, k)
+            pa = pred.new_zeros(b, 1, k)
+            pb = pred.new_zeros(b, 1, k)
+            for c0 in range(0, n, chunk):
+                c1 = min(n, c0 + chunk)
+                wa, wb = loss_module._chunk_weights(pred[:, c0:c1], target[:, c0:c1])
+                if weight is not None:
+                    m = weight[:, c0:c1, None]
+                    wa_m = wa * m
+                    pa += (wa_m).sum(dim=1, keepdim=True)
+                    pb += (wb * m).sum(dim=1, keepdim=True)
+                    pab += torch.bmm(wa_m.permute(0, 2, 1), wb)
+                else:
+                    pa += wa.sum(dim=1, keepdim=True)
+                    pb += wb.sum(dim=1, keepdim=True)
+                    pab += torch.bmm(wa.permute(0, 2, 1), wb)
+                del wa, wb
+            count = (weight.sum(dim=1) if weight is not None
+                     else pred.new_full((b,), float(n))).view(b, 1, 1)
+            pab, pa, pb = pab / count, pa / count, pb / count
+            ctx.save_for_backward(pred, target, pab, pa, pb, count, *(() if weight is None else (weight,)))
+            ctx.loss_module, ctx.chunk, ctx.has_weight = loss_module, chunk, weight is not None
+            return loss_module._neg_mi_from_histograms(pab, pa, pb)
+
+        @staticmethod
+        def backward(ctx, grad_out):
+            saved = ctx.saved_tensors
+            pred, target, pab, pa, pb, count = saved[:6]
+            weight = saved[6] if ctx.has_weight else None
+            lm, chunk = ctx.loss_module, ctx.chunk
+            # 1. Gradient w.r.t. the (small) histograms.
+            with torch.enable_grad():
+                h = [t.detach().requires_grad_(True) for t in (pab, pa, pb)]
+                neg_mi = lm._neg_mi_from_histograms(*h)
+                g_pab, g_pa, g_pb = torch.autograd.grad(neg_mi, h, grad_outputs=grad_out)
+            g_pab, g_pa, g_pb = g_pab / count, g_pa / count, g_pb / count
+            need_p, need_t = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+            grad_pred = torch.zeros_like(pred) if need_p else None
+            grad_target = torch.zeros_like(target) if need_t else None
+            if not (need_p or need_t):
+                return None, None, None, None, None
+            # 2. Per chunk: recompute the Parzen weights with autograd, pull the weight
+            # gradients back to the intensities.
+            n = pred.shape[1]
+            for c0 in range(0, n, chunk):
+                c1 = min(n, c0 + chunk)
+                with torch.enable_grad():
+                    p = pred[:, c0:c1].detach().requires_grad_(need_p)
+                    t = target[:, c0:c1].detach().requires_grad_(need_t)
+                    wa, wb = lm._chunk_weights(p, t)
+                    with torch.no_grad():
+                        ga = torch.bmm(wb, g_pab.permute(0, 2, 1)) + g_pa      # (B, c, K)
+                        gb = torch.bmm(wa, g_pab) + g_pb                       # (B, c, K)
+                        if weight is not None:
+                            m = weight[:, c0:c1, None]
+                            ga, gb = ga * m, gb * m
+                    inputs = [x for x, need in ((p, need_p), (t, need_t)) if need]
+                    surrogate = (wa * ga).sum() + (wb * gb).sum()
+                    grads = torch.autograd.grad(surrogate, inputs)
+                gi = iter(grads)
+                if need_p:
+                    grad_pred[:, c0:c1] = next(gi)
+                if need_t:
+                    grad_target[:, c0:c1] = next(gi)
+                del wa, wb, ga, gb, surrogate, grads
+            return grad_pred, grad_target, None, None, None
+
+    class _ChunkedMI(GlobalMutualInformationLoss):
+        """
+        FireANTs ``GlobalMutualInformationLoss`` evaluated in voxel chunks (see the comment
+        block above). Subclass, so the kernel, bin centres, sigma and smoothing constants are
+        the parent's. Anything this path does not cover (multi-GPU grid parallelism, intensities
+        above 1, which the parent rescales by their maximum) goes to the parent unchanged.
+        """
+
+        def __init__(self, *args, chunk_voxels: int = MI_CHUNK_VOXELS, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.chunk_voxels = int(chunk_voxels)
+
+        # Parzen weights of one chunk, exactly the parent's parzen_windowing for (pred, target).
+        def _chunk_weights(self, p, t):
+            wa, _, wb, _ = self.parzen_windowing(p, t)
+            return wa, wb
+
+        # -MI per batch item from the histograms: the parent's formula (forward_util_singlechannel).
+        def _neg_mi_from_histograms(self, pab, pa, pb):
+            papb = torch.bmm(pa.permute(0, 2, 1), pb.to(pa))
+            mi = torch.sum(pab * torch.log((pab + self.smooth_nr) / (papb + self.smooth_dr) + self.smooth_dr),
+                           dim=(1, 2))
+            return mi.neg()
+
+        def _use_parent(self, pred, target):
+            from fireants.registration.distributed import parallel_state
+            if parallel_state.is_initialized() and parallel_state.get_grid_parallel_size() > 1:
+                return True
+            if self.kernel_type != "gaussian":
+                return True   # b-spline bins use the image min / max: not chunk-separable
+            with torch.no_grad():
+                return bool(max(pred.max(), target.max()) > 1)
+
+        def _reduce(self, per_item):
+            if self.reduction == "mean":
+                return per_item.mean()
+            if self.reduction == "sum":
+                return per_item.sum()
+            return per_item
+
+        def forward_util_singlechannel(self, pred, target):
+            if target.shape != pred.shape:
+                raise ValueError(f"ground truth has differing shape ({target.shape}) from pred ({pred.shape})")
+            if self._use_parent(pred, target):
+                return super().forward_util_singlechannel(pred, target)
+            b = pred.shape[0]
+            neg_mi = _ChunkedMIFunction.apply(pred.reshape(b, -1), target.reshape(b, -1), None,
+                                              self, self.chunk_voxels)
+            return self._reduce(neg_mi)
+
+        def forward(self, pred, target):
+            if not self.masked:
+                return self.forward_util(pred, target)
+            pred_i, target_i, mask = get_tensors_and_mask(pred, target, self.mask_mode)
+            if self._use_parent(pred_i, target_i):
+                return super().forward(pred, target)
+            # The parent keeps the voxels with mask >= 0.5 per batch item (no gradient through
+            # the mask) and averages the per-item MI; a 0/1 voxel weight gives the same sums.
+            b, c = pred_i.shape[:2]
+            weight = (mask.reshape(b, -1) >= 0.5).to(pred_i.dtype)
+            if bool((weight.sum(dim=1) <= 0).any()):
+                raise ValueError("encountered zero mask, cannot compute mutual information")
+            per_channel = []
+            for ch in range(c):
+                per_channel.append(_ChunkedMIFunction.apply(
+                    pred_i[:, ch].reshape(b, -1), target_i[:, ch].reshape(b, -1), weight,
+                    self, self.chunk_voxels))
+            # parent: per item, forward_util over channels with its reduction, then the
+            # reduction over items
+            per_item = torch.stack([self._reduce(torch.stack([pc[i] for pc in per_channel]))
+                                    for i in range(b)]) if self.reduction != "none" else None
+            if self.reduction == "none":
+                return torch.stack(per_channel, dim=1)
+            return self._reduce(per_item)
+
+    _ChunkedMI.__name__ = "ChunkedGlobalMutualInformationLoss"
+    _ChunkedMI.__qualname__ = "ChunkedGlobalMutualInformationLoss"
+    return _ChunkedMI
+
+
+ChunkedGlobalMutualInformationLoss = _LazyClass(_build_chunked_mi_class)
+
+
+# ---------------------------------------------------------------------------
 # Slab-checkpointed inverse consistency (SyN warp export)
 # ---------------------------------------------------------------------------
 

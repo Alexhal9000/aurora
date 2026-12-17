@@ -36,6 +36,8 @@ from asgiref.sync import async_to_sync
 from .niftiVoxels import nifti_voxels  # stored-dtype voxel loads without get_fdata()'s float64 copy (same values)
 from .lowMemoryVolumeOps import gaussian_float32, label_sizes  # identical lower-memory volume steps (tests: test_low_memory_volume_ops)
 from . import parallelVolumeOps  # exact threaded resampling for the rigid warp (tests: test_parallel_affine_transform)
+from . import alpacaAhead  # ALPACA: the next subject is prepared while the current one aligns (resource governor)
+from .parallelGzip import atomic_nib_save_parallel  # same voxels/header as nib.save, gzip on several cores
 from .batch_flag_filter import load_flagged_subject_names, apply_flag_filter, normalize_flag_filter_value
 from .linkedScans import filter_out_linked_children, get_link_group, get_same_shape_siblings
 # Linked sync guard + provenance for rigid propagation (2026-11-30, see linkedScans.py).
@@ -86,6 +88,11 @@ from .landmarkSchemes import (
     scheme_error_response,
 )
 from .preprocessingTools import *
+# gc + malloc_trim between steps. preprocessingTools.cleanup_memory() (what the star import
+# above used to supply here) also ran os.sync() and slept 3 s on every call: about 8 calls,
+# so some 25-40 idle seconds, per aligned subject. Nothing here depends on that wait: freed
+# arrays are released at once, and the atomic_* writers fsync their own files.
+from .preprocessingTools import _release_scan_memory
 
 import matplotlib
 # Crash-safe protocol (atomic writes, read-only mask loads, subject transactions): see crashSafety.py.
@@ -107,9 +114,20 @@ os.environ["ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS"] = str(psutil.cpu_count(logica
 
 alpaca = ALPACA()
 
-# Longest axis kept when measuring post-threshold centroid size. Spacing is
-# multiplied by the stride so the size stays in the original physical units.
-_CENTROID_SIZE_MAX_AXIS = 256
+# ALPACA preparation of a voxel subject and the centroid-size helpers: in
+# pipeline/alpacaPrepare.py (no Django, so a helper process can run it; moved unchanged).
+from .alpacaPrepare import (  # noqa: E402
+    _CENTROID_SIZE_MAX_AXIS,
+    _alpaca_latest_voxel_scan_path,
+    _alpaca_prepare_voxel_subject,
+    _alpaca_subject_facts,
+    alpaca_background_value,
+    centroid_size,
+    centroid_size_scale_factor,
+    post_threshold_mesh_vertices,
+    zoom_volume_to_scale,
+)
+from . import alpacaPrepare  # noqa: E402
 
 
 def alpaca_resource_tier_progress(scan_name, idx, total_scans, step=2 / 9):
@@ -143,80 +161,6 @@ def alpaca_resource_tier_progress(scan_name, idx, total_scans, step=2 / 9):
             }
         )
     return _send
-
-
-def centroid_size(points):
-    """RMS distance from the centroid, matching mesh ``centroid_size`` elsewhere."""
-    pts = np.asarray(points, dtype=np.float64)
-    if pts.ndim != 2 or pts.shape[0] == 0:
-        return 0.0
-    centered = pts - np.mean(pts, axis=0)
-    return float(np.sqrt(np.mean(np.sum(centered * centered, axis=1))))
-
-
-def centroid_size_scale_factor(reference_points, subject_points):
-    """Uniform scale that brings the subject centroid size onto the reference."""
-    ref_cs = centroid_size(reference_points)
-    sub_cs = centroid_size(subject_points)
-    if ref_cs <= 0.0 or sub_cs <= 0.0 or not np.isfinite(ref_cs) or not np.isfinite(sub_cs):
-        return 1.0
-    scale = float(ref_cs / sub_cs)
-    if not np.isfinite(scale) or scale <= 0.0:
-        return 1.0
-    return scale
-
-
-def post_threshold_mesh_vertices(volume, level, spacing, smooth=False, max_axis=_CENTROID_SIZE_MAX_AXIS):
-    """
-    Physical-unit vertices of the isosurface at ``level``.
-
-    Volumes whose longest axis exceeds ``max_axis`` are strided, and spacing is
-    scaled by that stride, so centroid size stays in the original millimeters.
-    """
-    volume = np.asarray(volume)
-    if volume.ndim != 3 or volume.size == 0:
-        return None
-    spacing = float(spacing)
-    level = float(level)
-    longest = int(max(volume.shape))
-    stride = max(1, int(np.ceil(longest / float(max_axis))))
-    sampled = volume[::stride, ::stride, ::stride] if stride > 1 else volume
-    if sampled.shape[0] < 2 or sampled.shape[1] < 2 or sampled.shape[2] < 2:
-        return None
-    if smooth:
-        sampled = gaussian_filter(np.asarray(sampled, dtype=np.float32), sigma=1.0)
-    step = spacing * stride
-    try:
-        verts, _, _, _ = measure.marching_cubes(
-            np.ascontiguousarray(sampled),
-            level=level,
-            spacing=(step, step, step),
-        )
-    except (ValueError, RuntimeError) as exc:
-        print(f"Post-threshold centroid-size mesh failed: {exc}")
-        return None
-    if verts is None or len(verts) == 0:
-        return None
-    return np.asarray(verts, dtype=np.float64)
-
-
-def zoom_volume_to_scale(scan_data, scale_match, background_value, order=1):
-    """
-    Resample ``scan_data`` about the array origin so its physical size matches
-    ``scale_match``, leaving voxel spacing unchanged. Near-identity scales are
-    left unapplied.
-    """
-    scale_match = float(scale_match)
-    if not np.isfinite(scale_match) or scale_match <= 0.0 or abs(scale_match - 1.0) < 1e-4:
-        return scan_data, 1.0
-    zoomed = ndimage.zoom(
-        scan_data,
-        scale_match,
-        order=int(order),
-        mode='constant',
-        cval=background_value,
-    )
-    return zoomed, scale_match
 
 
 def has_elastic_registration(scan_name, directory):
@@ -922,7 +866,7 @@ def compute_and_save_landmark_distances(
     atomic_write_json(json_path, metadata, indent=4)
 
     del nifti_data, nifti_img, vertices, faces
-    cleanup_memory()
+    _release_scan_memory()
 
     print(
         f'[LandmarkDistances] {scan_name}/{distances_basename}: '
@@ -2777,11 +2721,15 @@ def normalize_ants_rigid_options(request_data):
     }
 
 
-def _rigid_warp_kept_block(padded, rotation, offset, residual, keep_lo, keep_hi, order, cval):
+def _rigid_warp_kept_block(padded, rotation, offset, residual, keep_lo, keep_hi, order, cval,
+                           shift_order=None):
     """
     The block ``keep_lo:keep_hi`` of ``shift(affine_transform(padded, rotation, offset),
     residual)`` (both ``mode='constant'``, ``cval``, full padded output shape), computed
     without resampling the rest of the padded canvas. Nearest or linear only.
+    ``shift_order``: interpolation order of the residual shift when it differs from the
+    rotation's ``order`` (the ALPACA branch rotates with the chosen interpolation and
+    shifts with nearest); None = same as ``order``.
 
     The padded canvas leaves room for any rotation, so it is several times larger than
     what lands on the reference canvas (V3359 → V3383M: 1658 Mvox padded vs 225 Mvox
@@ -2799,6 +2747,7 @@ def _rigid_warp_kept_block(padded, rotation, offset, residual, keep_lo, keep_hi,
     hi = np.asarray(keep_hi, dtype=np.int64)
     if np.any(hi <= lo):
         return np.empty(tuple(np.maximum(hi - lo, 0)), dtype=padded.dtype)
+    shift_order = int(order) if shift_order is None else int(shift_order)
     r = np.asarray(residual, dtype=np.float64).reshape(3)
     if not np.any(r):
         return parallelVolumeOps.resample_block(
@@ -2813,8 +2762,83 @@ def _rigid_warp_kept_block(padded, rotation, offset, residual, keep_lo, keep_hi,
     )
     # ndimage.shift(x, r) == affine_transform(x, I, offset=-r) voxel for voxel.
     return parallelVolumeOps.resample_block(
-        band, np.eye(3), -r, lo, hi - lo, order, mode='constant', cval=cval, in_origin=band_lo,
+        band, np.eye(3), -r, lo, hi - lo, shift_order, mode='constant', cval=cval, in_origin=band_lo,
     )
+
+
+def _match_reference_spacing(volume, original_voxel_size, reference_voxel_size, order, cval=0):
+    """
+    The voxel-spacing resample the subject volume gets before its rigid alignment
+    (``zoom(scan_data, voxel_size / reference_voxel_size, order=1, ...)`` in the main
+    loop and in alpacaPrepare), for the arrays that reuse the subject's rigid geometry
+    afterwards: its paired mask and its same-shape linked scans and their masks.
+
+    The padding, rotation offset and crop indices of that geometry are in the voxel grid
+    of the *resampled* subject. Before this, the companions got only the centroid-size
+    zoom (scale_match), so a subject whose voxel size differs from the reference's left
+    them in the original grid: too large by voxel_size / reference_voxel_size per axis,
+    and the crop window landed on empty background (Andreas, 2026-12-17: linked
+    proliferation atlas at 1.0 vs reference 5.84 came out completely empty, after a
+    25-minute, 63 GB warp). Same rule (4-decimal comparison) and same factor as the
+    subject, so the output shape is the subject's exactly; ``order`` is 1 for
+    intensities (the subject's resample is linear) and 0 for masks.
+    """
+    if original_voxel_size is None or reference_voxel_size is None:
+        return volume
+    if round(float(original_voxel_size), 4) == round(float(reference_voxel_size), 4):
+        return volume
+    factor = float(original_voxel_size) / float(reference_voxel_size)
+    return ndimage.zoom(volume, factor, order=int(order), mode='constant', cval=cval)
+
+
+def _alpaca_warp_kept_block(padded, matrix, offset, translation, keep_lo, keep_hi,
+                            rotate_order, shift_order, cval):
+    """
+    The ALPACA branch's volume warp, reduced to the block that is pasted on the reference
+    canvas: rows/columns/planes ``keep_lo:keep_hi`` of
+
+        rotated = ndimage.affine_transform(padded, matrix, offset, order=rotate_order,
+                                           mode='constant', prefilter=False, cval=cval)
+        translated = ndimage.shift(rotated, translation, order=shift_order,
+                                   mode='constant', cval=cval)
+
+    both written in ``padded``'s dtype (the code these calls came from passed
+    ``output=np.zeros_like(padded)``). Used for the subject volume (rotation with the chosen
+    interpolation, shift with nearest), its paired mask (nearest for both) and linked
+    scans and their masks.
+
+    Nearest and linear interpolation go through _rigid_warp_kept_block: the same voxels,
+    bit for bit (pipeline/tests/test_parallel_affine_transform.py), but only the kept block
+    is resampled, in slabs on every free core, where the two SciPy calls interpolated the
+    whole padded canvas twice on one core (measured on a 684 x 379 x 399 uint16 scan,
+    padded to 785 x 476 x 524: 12.5 s on one core). Cubic interpolation, or
+    AURORA_FAST_VOLUME_OPS=0, runs the two SciPy calls exactly as before.
+    """
+    padded = np.asarray(padded)
+    lo = [int(v) for v in keep_lo]
+    hi = [int(v) for v in keep_hi]
+    if (
+        parallelVolumeOps.fast_ops_enabled()
+        and padded.ndim == 3
+        and int(rotate_order) in (0, 1)
+        and int(shift_order) in (0, 1)
+    ):
+        return _rigid_warp_kept_block(
+            padded, np.asarray(matrix, dtype=np.float64), offset, translation, lo, hi,
+            int(rotate_order), cval, shift_order=int(shift_order),
+        )
+    rotated = np.zeros_like(padded)
+    ndimage.affine_transform(
+        padded, matrix, offset=offset, output=rotated, output_shape=padded.shape,
+        order=rotate_order, mode='constant', prefilter=False, cval=cval,
+    )
+    translated = np.zeros_like(rotated)
+    ndimage.shift(
+        rotated, shift=translation, output=translated, order=shift_order,
+        mode='constant', cval=cval,
+    )
+    rotated = None
+    return translated[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
 
 
 class AlignToReferenceView(APIView):
@@ -3976,37 +4000,8 @@ class AlignToReferenceView(APIView):
         return affine_np
 
     def get_background_value(self, scan_data, threshold):
-        # Get values below threshold
-        background_values = scan_data[scan_data < threshold]
-        
-        # Get the minimum value
-        min_value = np.min(scan_data)
-        
-        # Count occurrences of minimum value
-        min_count = np.sum(background_values == min_value)
-        
-        # Create bins for other background values (excluding min_value)
-        other_background = background_values[background_values > min_value]
-        
-        if len(other_background) > 0:
-            bins = np.arange(np.min(other_background), threshold, 100)
-            # Ensure we have at least 2 bins
-            if len(bins) < 2:
-                bins = np.linspace(np.min(other_background), threshold, 2)
-            
-            # Calculate histogram of non-minimum background values
-            hist, bin_edges = np.histogram(other_background, bins=bins)
-            
-            # If count of min_value is greater than any other bin, return min_value
-            if min_count > np.max(hist):
-                return min_value
-            
-            # Otherwise return the mode
-            bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
-            return bin_centers[np.argmax(hist)]
-        else:
-            # If all background values are at minimum, return minimum
-            return min_value
+        # Moved unchanged to pipeline/alpacaPrepare.py (the ALPACA helper process runs it).
+        return alpaca_background_value(scan_data, threshold)
 
     # ANTs temp files of this request (run folders, loose .mat/.nii.gz) are removed
     # when it returns or fails, even on error paths (see antsWorker.temp_scoped).
@@ -4329,7 +4324,8 @@ class AlignToReferenceView(APIView):
             rigid_quality_reference = rigidAlignmentQuality.reference_foreground(
                 reference, reference_path, reference_data, reference_threshold
             )
-            reference_data = gaussian_filter(reference_data, sigma=1.0)
+            # Same array as scipy's gaussian_filter, in threaded slabs (parallelVolumeOps).
+            reference_data = parallelVolumeOps.gaussian_filter(reference_data, 1.0)
             reference_shape = reference_data.shape
             reference_voxel_size = reference_metadata['voxel_size']
 
@@ -4344,7 +4340,7 @@ class AlignToReferenceView(APIView):
                     print("vertices before decimation: ", reference_vertices.shape)
                     reference_vertices, reference_faces = fast_simplification.simplify(reference_vertices, reference_faces, decimation_factor)
                     print("vertices after decimation: ", reference_vertices.shape)
-                    cleanup_memory()
+                    _release_scan_memory()
                 else:
                     print("not simplifying reference mesh")
 
@@ -4406,8 +4402,77 @@ class AlignToReferenceView(APIView):
         # Track linked-scan propagation results
         linked_propagation_results = []
 
+        # ALPACA: what every subject of this batch shares. The reference's outer surface is
+        # built for the first subject and reused by the others (it was rebuilt, identically,
+        # for each one); see ALPACA._reference_outer_surface. Lives only for this request.
+        alpaca_reference_cache = {}
+
+        # ALPACA voxel subjects are prepared by _alpaca_prepare_voxel_subject. When the
+        # resource governor allows two subjects' memory, the next subject is prepared in a
+        # helper process (a background thread if the helper cannot be used) while the
+        # current one is aligned, and the RANSAC workers are kept between
+        # subjects (pipeline/alpacaAhead.py). Results do not depend on it. The options are
+        # sent to the helper: plain values and arrays only.
+        alpaca_prepare_options = {
+            'reference_voxel_size': reference_voxel_size,
+            'scaling': bool(scaling),
+            'reference_size_vertices': reference_size_vertices,
+            'reference_vertices': reference_vertices,
+            'interpolation_order': interpolation_order,
+            'outer_surface': outer_surface,
+            'key': (repr(reference_voxel_size), bool(scaling), int(interpolation_order), bool(outer_surface)),
+        }
+
+        def alpaca_describe_subject(name):
+            if name in propagate_only_scans:
+                return None
+            name_metadata = metadata_by_scan.get(name) or self._load_subject_metadata(directory, name)
+            if self._is_preserved_mesh_metadata(name_metadata):
+                return None
+            return _alpaca_subject_facts(
+                _alpaca_latest_voxel_scan_path(directory, name), name_metadata, alpaca_prepare_options)
+
+        def alpaca_prepare_subject_ahead(name, facts, claim, log):
+            return _alpaca_prepare_voxel_subject(name, facts, alpaca_prepare_options, claim=claim, log=log)
+
+        def alpaca_progress_sender(name, name_idx):
+            def _send(ninths, message):
+                layer = get_channel_layer()
+                if layer is not None:
+                    async_to_sync(layer.group_send)(
+                        'progress_group',
+                        {
+                            'type': 'send_progress',
+                            'progress': ((name_idx + (ninths / 9)) / total_scans),
+                            'scan_name': name,
+                            'custom_message': message,
+                            'total': total_scans,
+                            'current': name_idx + 1,
+                        }
+                    )
+            return _send
+
+        try:
+            alpaca_ahead = alpacaAhead.AheadBatch(
+                scan_names, alpaca_describe_subject, alpaca_prepare_subject_ahead,
+                reference_voxels=(reference_data.size if reference_data is not None else 0),
+                reference_itemsize=(reference_data.dtype.itemsize if reference_data is not None else 1),
+                outer_surface=bool(outer_surface),
+                enabled=(method.lower() == 'alpaca' and reference_data is not None),
+                on_wait=lambda name_idx, name: alpaca_progress_sender(name, name_idx)(
+                    1, f'Generating 3D mesh and landmarking {name}...'),
+                helper_target=f"{alpacaPrepare.__name__}:_alpaca_prepare_voxel_subject",
+                helper_args=(alpaca_prepare_options,),
+            )
+        except Exception as ahead_error:  # planning must never stop an alignment
+            print(f"[ALPACA ahead] not available ({type(ahead_error).__name__}: {ahead_error}); "
+                  f"one subject at a time, as before")
+            alpaca_ahead = alpacaAhead.AheadBatch(scan_names, None, None, enabled=False)
+
         # -------------------------------------- Process each scan --------------------------------------
-        for idx, scan_name in enumerate(scan_names):
+        # (alpaca_ahead.subjects() is enumerate(scan_names), unless a subject has to be
+        # aligned a second time, alone, after an out-of-memory error beside work ahead.)
+        for idx, scan_name in alpaca_ahead.subjects():
             try:
                 # CRASH-SAFE PROTOCOL (see pipeline/crashSafety.py): everything written for this
                 # subject is one transaction. A crash or an exception rolls back only this subject;
@@ -4529,6 +4594,16 @@ class AlignToReferenceView(APIView):
                                             sib_img = nib.load(sib_nifti_path)
                                             sib_dtype = sib_img.get_data_dtype()
                                             sib_data = nifti_voxels(sib_img, sib_dtype)
+                                            # Same voxel-spacing resample the main got before its alignment
+                                            # (its pre-alignment voxel size is stored as
+                                            # alignment_previous_voxel_size): the stored geometry is in
+                                            # that resampled grid (_match_reference_spacing).
+                                            sib_data = _match_reference_spacing(
+                                                sib_data,
+                                                scan_metadata.get('alignment_previous_voxel_size'),
+                                                reference_voxel_size,
+                                                order=1,
+                                            )
                                             if scale_match != 1:
                                                 sib_data = ndimage.zoom(sib_data, scale_match, order=interpolation_order, mode='constant', cval=0)
                                             sib_padded = np.pad(
@@ -4539,21 +4614,19 @@ class AlignToReferenceView(APIView):
                                                 mode='constant',
                                                 constant_values=0
                                             ).astype(sib_dtype)
-                                            sib_rotated = np.zeros_like(sib_padded, dtype=sib_dtype)
-                                            ndimage.affine_transform(
-                                                sib_padded, rotation.T, offset=offset, output=sib_rotated,
-                                                output_shape=sib_padded.shape, order=interpolation_order,
-                                                mode='constant', prefilter=False, cval=0
-                                            )
-                                            sib_translated = np.zeros_like(sib_rotated, dtype=sib_dtype)
-                                            ndimage.shift(
-                                                sib_rotated, shift=translation, output=sib_translated,
-                                                order=interpolation_order, mode='constant', cval=0
-                                            )
+                                            # Rotation + translation (both with the chosen interpolation),
+                                            # kept block only, threaded: same voxels as affine_transform +
+                                            # shift over the padded canvas (_alpaca_warp_kept_block).
                                             sib_transformed = np.zeros_like(reference_data, dtype=sib_dtype)
                                             sib_transformed[in_start_x:in_end_x, in_start_y:in_end_y, in_start_z:in_end_z] = (
-                                                sib_translated[out_start_x:out_end_x, out_start_y:out_end_y, out_start_z:out_end_z]
+                                                _alpaca_warp_kept_block(
+                                                    sib_padded, rotation.T, offset, translation,
+                                                    (out_start_x, out_start_y, out_start_z),
+                                                    (out_end_x, out_end_y, out_end_z),
+                                                    interpolation_order, interpolation_order, 0,
+                                                )
                                             )
+                                            sib_padded = None
                                             sib_background_value = np.array(0, dtype=sib_transformed.dtype)
                                             if sib_transformed.shape[0] > 2 * border_width:
                                                 sib_transformed[:border_width, :, :] = sib_background_value
@@ -4602,7 +4675,7 @@ class AlignToReferenceView(APIView):
                                                 'edit': sib_new_edit,
                                             })
                                             print(f"  Catch-up propagated alignment to {sibling_name} (edit {sib_new_edit})")
-                                            cleanup_memory()
+                                            _release_scan_memory()
                                         except Exception as sib_e:
                                             linked_propagation_results.append({
                                                 'scan_name': sibling_name,
@@ -4679,6 +4752,8 @@ class AlignToReferenceView(APIView):
                                 outer_surface=outer_surface,
                                 resource_tier_callback=alpaca_resource_tier_progress(
                                     scan_name, idx, total_scans),
+                                reference_cache=alpaca_reference_cache,
+                                ransac_pool=alpaca_ahead.ransac_pool(),
                             )
                             # align_landmarks_to_mesh's 'transformation_matrix' field intentionally
                             # omits the source/target centroid terms (voxel-volume callers add those
@@ -4959,100 +5034,64 @@ class AlignToReferenceView(APIView):
                     else:
                         scan_path = os.path.join(directory, "extracted", scan_name, f"{scan_name}.nii.gz")
 
-                    # Load the scan data
-                    nifti_img = nib.load(scan_path)
-                    nifti_affine_data = nifti_img.affine
-                    original_dtype = nifti_img.get_data_dtype()
-                    scan_data = nifti_voxels(nifti_img, original_dtype)
-
-                    # Get threshold from scan metadata
-                    threshold = scan_metadata['threshold']   
-
-                    # Get background value as we have done it before using the histogram of the Gaussian smoothed nifti data
-                    background_value = self.get_background_value(scan_data, threshold)
-                    print(f"Background value obtained: {background_value}")
-
-                    # Get voxel size from metadata and save original for landmark transformation
-                    voxel_size = scan_metadata['voxel_size']
-                    original_voxel_size = voxel_size
-
-                    # Resample scan data to match reference voxel size
-                    if round(voxel_size, 4) != round(reference_voxel_size, 4):
-                        zoom_factor = voxel_size / reference_voxel_size
-                        print(f"voxels size of subject {scan_name} is {round(voxel_size, 4)} vs reference {round(reference_voxel_size, 4)}")
-                        print("Resampling scan data by a factor of ", zoom_factor)
-                        prog_message = f'Resampling {scan_name} by a factor of {zoom_factor}...'
-                    else:
-                        zoom_factor = 1
-                        prog_message = f'No resampling needed for {scan_name}...'
-
-                    # Send progress update 
-                    channel_layer = get_channel_layer()
-                    if channel_layer is not None:
-                        progress = ((idx+(1/9)) / total_scans)
-                        async_to_sync(channel_layer.group_send)(
-                            'progress_group',
-                            {
-                                'type': 'send_progress',
-                                'progress': progress,
-                                'scan_name': scan_name,
-                                'custom_message': prog_message,
-                                'total': total_scans,
-                                'current': idx + 1,
-                            }
-                    )
-
-                    if zoom_factor != 1:
-                        scan_data = zoom(scan_data, zoom_factor, order=1, mode='constant', cval=background_value) # linear interpolation
-                        voxel_size = reference_voxel_size
-                        print("Resampling done, the data type is ", scan_data.dtype)
-
-                    nifti_img = None
-                    cleanup_memory()
-
-                    # Initial size match, after voxel spacing already matches the reference.
-                    # Manual guidepoints scale from the points themselves in that branch.
-                    # The volume is zoomed once here; later warps must not zoom again.
-                    if scaling and method.lower() != 'manual-guidepoints':
-                        subject_size_vertices = post_threshold_mesh_vertices(
-                            scan_data,
-                            threshold,
-                            voxel_size,
-                            smooth=True,
-                        )
-                        reference_points_for_scale = reference_size_vertices
-                        if reference_points_for_scale is None and reference_vertices is not None:
-                            reference_points_for_scale = reference_vertices
-                        if reference_points_for_scale is None or subject_size_vertices is None:
-                            print(
-                                f"Skipping centroid-size scale for {scan_name}: "
-                                "post-threshold mesh could not be measured"
-                            )
-                        else:
-                            raw_scale = centroid_size_scale_factor(
-                                reference_points_for_scale, subject_size_vertices
-                            )
-                            scan_data, scale_match = zoom_volume_to_scale(
-                                scan_data,
-                                raw_scale,
-                                background_value,
-                                order=interpolation_order,
-                            )
-                            if scale_match != 1.0:
-                                print(
-                                    f"Centroid-size scale for {scan_name}: {scale_match:.6f} "
-                                    "(post-threshold mesh, after voxel-size match)"
-                                )
-
-                    # Now branch based on the alignment method
-                    padded_scan_centroid = None
-
-                    # -------------------------------------------------------------------------------------------------------
-                    # -------------------------------------------------- ALPACA Method --------------------------------------
-                    # -------------------------------------------------------------------------------------------------------
-
+                    # ALPACA: one function prepares the subject (scan, background value,
+                    # resampling, scale, surface mesh, outer surface), either here or ahead of
+                    # its turn (alpaca_ahead). Other methods run their statements below.
+                    alpaca_prepared = None
                     if method.lower() == 'alpaca':
-                        # === ALPACA Method (existing code) ===
+                        alpaca_facts = _alpaca_subject_facts(scan_path, scan_metadata, alpaca_prepare_options)
+                        alpaca_prepared = alpaca_ahead.take(scan_name, alpaca_facts)
+                        alpaca_prepared_ahead = alpaca_prepared is not None
+                        if alpaca_prepared is None and alpaca_facts is not None:
+                            alpaca_prepared = _alpaca_prepare_voxel_subject(
+                                scan_name, alpaca_facts, alpaca_prepare_options,
+                                claim=alpaca_ahead.claim,
+                                progress=alpaca_progress_sender(scan_name, idx),
+                            )
+
+                    if alpaca_prepared is not None:
+                        original_dtype = alpaca_prepared['original_dtype']
+                        scan_data = alpaca_prepared['scan_data']
+                        threshold = alpaca_prepared['threshold']
+                        background_value = alpaca_prepared['background_value']
+                        voxel_size = alpaca_prepared['voxel_size']
+                        original_voxel_size = alpaca_prepared['original_voxel_size']
+                        scale_match = alpaca_prepared['scale_match']
+                    else:
+                        # Load the scan data
+                        nifti_img = nib.load(scan_path)
+                        nifti_affine_data = nifti_img.affine
+                        original_dtype = nifti_img.get_data_dtype()
+                        scan_data = nifti_voxels(nifti_img, original_dtype)
+
+                        # Get threshold from scan metadata
+                        threshold = scan_metadata['threshold']   
+
+                        # Get background value as we have done it before using the histogram of the Gaussian smoothed nifti data
+                        background_value = self.get_background_value(scan_data, threshold)
+                        print(f"Background value obtained: {background_value}")
+
+                        # Get voxel size from metadata and save original for landmark transformation
+                        voxel_size = scan_metadata['voxel_size']
+                        original_voxel_size = voxel_size
+
+                        # Resample scan data to match reference voxel size
+                        if round(voxel_size, 4) != round(reference_voxel_size, 4):
+                            zoom_factor = voxel_size / reference_voxel_size
+                            print(f"voxels size of subject {scan_name} is {round(voxel_size, 4)} vs reference {round(reference_voxel_size, 4)}")
+                            print("Resampling scan data by a factor of ", zoom_factor)
+                            if max(voxel_size / reference_voxel_size, reference_voxel_size / voxel_size) >= 2 or (
+                                round(voxel_size, 4) == 1.0 and max(voxel_size / reference_voxel_size, reference_voxel_size / voxel_size) > 1.2
+                            ):
+                                # Same rule as the menu warning (voxelSizeOutliers in mainAurora.js); never blocks.
+                                print(f"WARNING: voxel size of {scan_name} ({voxel_size}) is far from the reference's "
+                                    f"({reference_voxel_size}); a missing or wrong voxel size makes it "
+                                    f"{voxel_size / reference_voxel_size:.3g}x off in size. Check its voxel size "
+                                    f"(1 is the default when a file stores none), or use Scaling.")
+                            prog_message = f'Resampling {scan_name} by a factor of {zoom_factor}...'
+                        else:
+                            zoom_factor = 1
+                            prog_message = f'No resampling needed for {scan_name}...'
 
                         # Send progress update 
                         channel_layer = get_channel_layer()
@@ -5064,67 +5103,167 @@ class AlignToReferenceView(APIView):
                                     'type': 'send_progress',
                                     'progress': progress,
                                     'scan_name': scan_name,
-                                    'custom_message': f'Generating 3D mesh and landmarking {scan_name}...',
+                                    'custom_message': prog_message,
                                     'total': total_scans,
                                     'current': idx + 1,
                                 }
+                        )
+
+                        if zoom_factor != 1:
+                            scan_data = zoom(scan_data, zoom_factor, order=1, mode='constant', cval=background_value) # linear interpolation
+                            voxel_size = reference_voxel_size
+                            print("Resampling done, the data type is ", scan_data.dtype)
+
+                        nifti_img = None
+                        _release_scan_memory()
+
+                        # Initial size match, after voxel spacing already matches the reference.
+                        # Manual guidepoints scale from the points themselves in that branch.
+                        # The volume is zoomed once here; later warps must not zoom again.
+                        if scaling and method.lower() != 'manual-guidepoints':
+                            subject_size_vertices = post_threshold_mesh_vertices(
+                                scan_data,
+                                threshold,
+                                voxel_size,
+                                smooth=True,
                             )
-                            print("Generating 3D mesh and landmarking ", scan_name)
-                    
-                        # Check available memory
-                        remaining_memory = psutil.virtual_memory().available / 1024 / 1024 / 1024
-                        print(f"Available memory: {remaining_memory:.2f} GB")
+                            reference_points_for_scale = reference_size_vertices
+                            if reference_points_for_scale is None and reference_vertices is not None:
+                                reference_points_for_scale = reference_vertices
+                            if reference_points_for_scale is None or subject_size_vertices is None:
+                                print(
+                                    f"Skipping centroid-size scale for {scan_name}: "
+                                    "post-threshold mesh could not be measured"
+                                )
+                            else:
+                                raw_scale = centroid_size_scale_factor(
+                                    reference_points_for_scale, subject_size_vertices
+                                )
+                                scan_data, scale_match = zoom_volume_to_scale(
+                                    scan_data,
+                                    raw_scale,
+                                    background_value,
+                                    order=interpolation_order,
+                                )
+                                if scale_match != 1.0:
+                                    print(
+                                        f"Centroid-size scale for {scan_name}: {scale_match:.6f} "
+                                        "(post-threshold mesh, after voxel-size match)"
+                                    )
 
-                        # Print signal to noise ratio
-                        print("Signal to noise ratio: ", np.mean(scan_data) / np.std(scan_data))
+                    # Now branch based on the alignment method
+                    padded_scan_centroid = None
 
-                        # Marching cubes to get the surface mesh
-                        volume = gaussian_filter(scan_data, sigma=1.0)         
+                    # -------------------------------------------------------------------------------------------------------
+                    # -------------------------------------------------- ALPACA Method --------------------------------------
+                    # -------------------------------------------------------------------------------------------------------
 
-                        # Print signal to noise ratio after gaussian filtering
-                        print("Signal to noise ratio after gaussian filtering: ", np.mean(volume) / np.std(volume))
+                    if method.lower() == 'alpaca':
+                        # === ALPACA Method (existing code) ===
 
-                        # Apply the Marching Cubes algorithm to extract the mesh's vertices and faces from the volume data
-                        vertices, faces, _, _ = measure.marching_cubes(volume, level=threshold, spacing=(reference_voxel_size, reference_voxel_size, reference_voxel_size))
-
-                        # Invert the faces
-                        faces = faces[:, ::-1]
-
-                        # Remove unused variables and collect garbage
-                        volume = None                    
-                        cleanup_memory()
-
-                        # Send progress update 
-                        channel_layer = get_channel_layer()
-                        if channel_layer is not None:
-                            progress = ((idx+(2/9)) / total_scans)
-                            async_to_sync(channel_layer.group_send)(
-                                'progress_group',
-                                {
-                                    'type': 'send_progress',
-                                    'progress': progress,
-                                    'scan_name': scan_name,
-                                    'custom_message': f'Calculating rough mesh alignment from {scan_name} to the reference scan...',
-                                    'total': total_scans,
-                                    'current': idx + 1,
-                                }
-                            )
-                            print("Calculating rough mesh alignment from ", scan_name, " to the reference scan")
-                        # Check available memory
-                        remaining_memory = psutil.virtual_memory().available / 1024 / 1024 / 1024
-                        print(f"Available memory: {remaining_memory:.2f} GB")
-
-                        # Decimate if the number of vertices is too high and outer_surface is False
-                        if len(vertices) > 15000000 and not outer_surface:
-                            decimation_factor = max(min(1, 1-(15000000/len(vertices))), 0)
-                            print("vertices before decimation: ", vertices.shape)
-                            # Simplify the mesh by decimation
-                            vertices, faces = fast_simplification.simplify(vertices, faces, decimation_factor)
-                            print("vertices after decimation: ", vertices.shape)
-                            cleanup_memory()
+                        alpaca_subject_outer = None
+                        if alpaca_prepared is not None:
+                            # Prepared by _alpaca_prepare_voxel_subject (above, or ahead of
+                            # this subject's turn): the mesh and its outer surface are ready.
+                            vertices = alpaca_prepared['vertices']
+                            faces = alpaca_prepared['faces']
+                            alpaca_subject_outer = alpaca_prepared['outer_surface']
+                            alpaca_mesh_seconds = alpaca_prepared['seconds']
+                            alpaca_held_bytes = alpaca_prepared['held_bytes']
+                            alpaca_prepared = None
+                            if alpaca_prepared_ahead:
+                                alpaca_progress_sender(scan_name, idx)(
+                                    2, f'Calculating rough mesh alignment from {scan_name} to the reference scan...')
+                            # What the alignment still has to build in the engine: the outer
+                            # surfaces that are not ready yet (the governor's promise).
+                            alpaca_align_bytes = alpaca_held_bytes
+                            if outer_surface and alpaca_subject_outer is None:
+                                alpaca_align_bytes += alpacaAhead.outer_surface_bytes(len(faces))
+                            if outer_surface and 'outer_surface' not in alpaca_reference_cache and reference_faces is not None:
+                                alpaca_align_bytes += alpacaAhead.outer_surface_bytes(len(reference_faces))
+                            alpaca_ahead.claim(alpaca_align_bytes)
                         else:
-                            print("not simplifying mesh")
+                            alpaca_prepared_ahead = False
+                            # Send progress update 
+                            channel_layer = get_channel_layer()
+                            if channel_layer is not None:
+                                progress = ((idx+(1/9)) / total_scans)
+                                async_to_sync(channel_layer.group_send)(
+                                    'progress_group',
+                                    {
+                                        'type': 'send_progress',
+                                        'progress': progress,
+                                        'scan_name': scan_name,
+                                        'custom_message': f'Generating 3D mesh and landmarking {scan_name}...',
+                                        'total': total_scans,
+                                        'current': idx + 1,
+                                    }
+                                )
+                                print("Generating 3D mesh and landmarking ", scan_name)
                     
+                            # Check available memory
+                            remaining_memory = psutil.virtual_memory().available / 1024 / 1024 / 1024
+                            print(f"Available memory: {remaining_memory:.2f} GB")
+
+                            # Print signal to noise ratio
+                            print("Signal to noise ratio: ", np.mean(scan_data) / np.std(scan_data))
+
+                            # Marching cubes to get the surface mesh
+                            # (blur: same array as scipy's gaussian_filter, in threaded slabs)
+                            alpaca_step_t0 = time.perf_counter()
+                            volume = parallelVolumeOps.gaussian_filter(scan_data, 1.0)
+
+                            # Print signal to noise ratio after gaussian filtering
+                            print("Signal to noise ratio after gaussian filtering: ", np.mean(volume) / np.std(volume))
+
+                            # Apply the Marching Cubes algorithm to extract the mesh's vertices and faces from the volume data
+                            vertices, faces, _, _ = measure.marching_cubes(volume, level=threshold, spacing=(reference_voxel_size, reference_voxel_size, reference_voxel_size))
+
+                            # Invert the faces
+                            faces = faces[:, ::-1]
+
+                            # Remove unused variables and collect garbage
+                            volume = None                    
+                            _release_scan_memory()
+
+                            # Send progress update 
+                            channel_layer = get_channel_layer()
+                            if channel_layer is not None:
+                                progress = ((idx+(2/9)) / total_scans)
+                                async_to_sync(channel_layer.group_send)(
+                                    'progress_group',
+                                    {
+                                        'type': 'send_progress',
+                                        'progress': progress,
+                                        'scan_name': scan_name,
+                                        'custom_message': f'Calculating rough mesh alignment from {scan_name} to the reference scan...',
+                                        'total': total_scans,
+                                        'current': idx + 1,
+                                    }
+                                )
+                                print("Calculating rough mesh alignment from ", scan_name, " to the reference scan")
+                            # Check available memory
+                            remaining_memory = psutil.virtual_memory().available / 1024 / 1024 / 1024
+                            print(f"Available memory: {remaining_memory:.2f} GB")
+
+                            # Decimate if the number of vertices is too high and outer_surface is False
+                            if len(vertices) > 15000000 and not outer_surface:
+                                decimation_factor = max(min(1, 1-(15000000/len(vertices))), 0)
+                                print("vertices before decimation: ", vertices.shape)
+                                # Simplify the mesh by decimation
+                                vertices, faces = fast_simplification.simplify(vertices, faces, decimation_factor)
+                                print("vertices after decimation: ", vertices.shape)
+                                _release_scan_memory()
+                            else:
+                                print("not simplifying mesh")
+                    
+                            alpaca_mesh_seconds = time.perf_counter() - alpaca_step_t0
+                        alpaca_step_t0 = time.perf_counter()
+
+                        # The next subject is prepared while this one is aligned, when the
+                        # resource governor allows it (pipeline/alpacaAhead.py).
+                        alpaca_ahead.start_next(idx)
+
                         # Size was already matched by the centroid-size resample above.
                         # ALPACA stays rigid: rotation and translation only.
                         transformation_data = alpaca.align_landmarks_to_mesh(
@@ -5134,7 +5273,16 @@ class AlignToReferenceView(APIView):
                             # RANSAC pool's resource tier -> "Optimized" capsule (beta UI).
                             resource_tier_callback=alpaca_resource_tier_progress(
                                 scan_name, idx, total_scans),
+                            # Reference outer surface: built once for the batch.
+                            reference_cache=alpaca_reference_cache,
+                            # Subject outer surface: built with the mesh (same arrays).
+                            target_outer_surface=alpaca_subject_outer,
+                            # RANSAC workers kept between subjects when memory allows.
+                            ransac_pool=alpaca_ahead.ransac_pool(),
                         )
+                        alpaca_subject_outer = None
+                        alpaca_align_seconds = time.perf_counter() - alpaca_step_t0
+                        alpaca_step_t0 = time.perf_counter()
                         with open(os.path.join(directory, "extracted", scan_name, f"{scan_name}.json"), 'r') as jf:
                             scan_metadata = json.load(jf)
                         transformation_matrix = transformation_data['transformation_matrix']
@@ -5154,7 +5302,7 @@ class AlignToReferenceView(APIView):
                         transformation_data = None
                         vertices = None
                         faces = None
-                        cleanup_memory()
+                        _release_scan_memory()
 
                         # Send progress update for applying alignment
                         channel_layer = get_channel_layer()
@@ -5185,52 +5333,43 @@ class AlignToReferenceView(APIView):
                             f"high={padding_top_val.tolist()}"
                         )
 
-                        # Pad the scan data
+                        # The warp is this subject's largest step and its size depends on the
+                        # rotation: tell the governor what it needs now. Work ahead for the
+                        # next subject gives way if both do not fit (alpacaAhead.before_warp).
+                        alpaca_ahead.before_warp(alpacaAhead.warp_bytes(
+                            scan_data.size, np.dtype(original_dtype).itemsize,
+                            int(np.prod(np.asarray(scan_data.shape, dtype=np.int64)
+                                        + np.asarray(padding_bottom_val, dtype=np.int64)
+                                        + np.asarray(padding_top_val, dtype=np.int64))),
+                            reference_data.size, reference_data.dtype.itemsize,
+                        ))
+
+                        # Pad the scan data (copy=False: the scan already has this type, and
+                        # np.pad returns a new array; the two extra full copies are not made)
                         padded_scan_data = np.pad(
-                            scan_data.astype(original_dtype), 
+                            scan_data.astype(original_dtype, copy=False), 
                             ((padding_bottom_val[0], padding_top_val[0]), 
                              (padding_bottom_val[1], padding_top_val[1]), 
                              (padding_bottom_val[2], padding_top_val[2])),
                             mode='constant',
                             constant_values=background_value
-                        ).astype(original_dtype)
+                        ).astype(original_dtype, copy=False)
 
                         scan_data = None
-                        cleanup_memory()
+                        _release_scan_memory()
                     
-                        # Update the centroid coordinates and apply rotation
+                        # Update the centroid coordinates; the rotation is applied below
                         padded_target_centroid = target_centroid + padding_bottom_val
                         offset = padded_target_centroid - np.dot(rotation.T, padded_target_centroid)
 
-                        output_array_rotated = np.zeros_like(padded_scan_data, dtype=original_dtype)
-                    
-                        # Apply rotation
-                        ndimage.affine_transform(
-                            padded_scan_data,
-                            rotation.T,
-                            offset=offset,
-                            output=output_array_rotated,
-                            output_shape=padded_scan_data.shape,
-                            order=interpolation_order,
-                            mode='constant',
-                            prefilter=False,
-                            cval=background_value
-                        )
-
-                        padded_scan_data = None
-                        cleanup_memory()
-                        output_array_translated = np.zeros_like(output_array_rotated, dtype=original_dtype)
-
-                        # Apply translation
-                        ndimage.shift(
-                            output_array_rotated,
-                            shift=translation,
-                            output=output_array_translated,
-                            order=0,
-                            mode='constant',
-                            cval=background_value
-                        )
-                                        
+                        # The rotation (chosen interpolation) and the residual translation
+                        # (nearest) used to be resampled here over the whole padded canvas,
+                        # one after the other on a single core. Only the block that lands on
+                        # the reference canvas is kept, so the crop indices are worked out
+                        # first (they depend on shapes and centroids alone) and that block is
+                        # resampled below, on every free core: _alpaca_warp_kept_block, the
+                        # same voxels bit for bit.
+                        warped_shape = padded_scan_data.shape  # shape of the full rotated + translated array
 
                         # --- Create a canvas to store the transformed data ---
                         transformed_data_canvas = np.full_like(reference_data, background_value)
@@ -5238,24 +5377,23 @@ class AlignToReferenceView(APIView):
                         # Reassign variables
                         reference_centroid_voxel = source_centroid
                         transformed_data_centroid = padded_target_centroid
-                        transformed_data = output_array_translated
 
                         # Calculate crop indices
                         in_start_x = max(0, int(reference_centroid_voxel[0]) - int(transformed_data_centroid[0]))
                         in_start_y = max(0, int(reference_centroid_voxel[1]) - int(transformed_data_centroid[1]))
                         in_start_z = max(0, int(reference_centroid_voxel[2]) - int(transformed_data_centroid[2]))
 
-                        in_end_x = min(reference_shape[0], int(reference_centroid_voxel[0]) - int(transformed_data_centroid[0]) + transformed_data.shape[0])
-                        in_end_y = min(reference_shape[1], int(reference_centroid_voxel[1]) - int(transformed_data_centroid[1]) + transformed_data.shape[1])
-                        in_end_z = min(reference_shape[2], int(reference_centroid_voxel[2]) - int(transformed_data_centroid[2]) + transformed_data.shape[2])        
+                        in_end_x = min(reference_shape[0], int(reference_centroid_voxel[0]) - int(transformed_data_centroid[0]) + warped_shape[0])
+                        in_end_y = min(reference_shape[1], int(reference_centroid_voxel[1]) - int(transformed_data_centroid[1]) + warped_shape[1])
+                        in_end_z = min(reference_shape[2], int(reference_centroid_voxel[2]) - int(transformed_data_centroid[2]) + warped_shape[2])
 
                         out_start_x = max(0, int(transformed_data_centroid[0]) - int(reference_centroid_voxel[0]))
                         out_start_y = max(0, int(transformed_data_centroid[1]) - int(reference_centroid_voxel[1]))
                         out_start_z = max(0, int(transformed_data_centroid[2]) - int(reference_centroid_voxel[2]))
 
-                        out_end_x = min(transformed_data.shape[0], int(transformed_data_centroid[0]) - int(reference_centroid_voxel[0]) + reference_shape[0])
-                        out_end_y = min(transformed_data.shape[1], int(transformed_data_centroid[1]) - int(reference_centroid_voxel[1]) + reference_shape[1])
-                        out_end_z = min(transformed_data.shape[2], int(transformed_data_centroid[2]) - int(reference_centroid_voxel[2]) + reference_shape[2])
+                        out_end_x = min(warped_shape[0], int(transformed_data_centroid[0]) - int(reference_centroid_voxel[0]) + reference_shape[0])
+                        out_end_y = min(warped_shape[1], int(transformed_data_centroid[1]) - int(reference_centroid_voxel[1]) + reference_shape[1])
+                        out_end_z = min(warped_shape[2], int(transformed_data_centroid[2]) - int(reference_centroid_voxel[2]) + reference_shape[2])
 
 
                         # Verify that this will be a match and not cause an index error
@@ -5266,16 +5404,18 @@ class AlignToReferenceView(APIView):
                             print("z in width: ", in_end_z - in_start_z, "out width: ", out_end_z - out_start_z)
                             continue
 
-                        # Copy the valid portion of the data
+                        # Rotate + translate the valid portion of the data and copy it
                         transformed_data_canvas[
                             in_start_x:in_end_x,                     
                             in_start_y:in_end_y, 
-                            in_start_z:in_end_z] = transformed_data[
-                                                        out_start_x:out_end_x,
-                                                        out_start_y:out_end_y,
-                                                        out_start_z:out_end_z
-                                                    ]  
+                            in_start_z:in_end_z] = _alpaca_warp_kept_block(
+                                                        padded_scan_data, rotation.T, offset, translation,
+                                                        (out_start_x, out_start_y, out_start_z),
+                                                        (out_end_x, out_end_y, out_end_z),
+                                                        interpolation_order, 0, background_value,
+                                                    )
 
+                        padded_scan_data = None
                         transformed_data = transformed_data_canvas
 
                         # Create an x-voxel gap around the data by setting border voxels to background_value.
@@ -5296,9 +5436,14 @@ class AlignToReferenceView(APIView):
                         print("transformed_data shape: ", transformed_data.shape)
 
                         # Clean up memory
-                        output_array_translated = None
-                        output_array_rotated = None
-                        cleanup_memory()
+                        _release_scan_memory()
+                        print(
+                            f"[ALPACA timing] {scan_name}: preparation {alpaca_mesh_seconds:.1f} s"
+                            f"{' (done ahead, during the previous subject)' if alpaca_prepared_ahead else ''}, "
+                            f"alignment {alpaca_align_seconds:.1f} s, "
+                            f"volume warp {time.perf_counter() - alpaca_step_t0:.1f} s",
+                            flush=True,
+                        )
 
                         # Store alignment embedding for landmark transformation
                         self.store_alignment_embedding('alpaca', {
@@ -5494,7 +5639,7 @@ class AlignToReferenceView(APIView):
                         fixed_image_direction = fixed_image_ants.direction
 
                         fixed_image_ants = None
-                        cleanup_memory()
+                        _release_scan_memory()
 
                         half_spacing = tuple(float(s) * estimation_stride for s in fixed_image_spacing)
                         ants_canvas_origin = ants_origin_for_canvas_paste(
@@ -5573,7 +5718,7 @@ class AlignToReferenceView(APIView):
                                 "masks off — Mattes MI uses full voxel grid (texture-driven)",
                             )
                 
-                        cleanup_memory()
+                        _release_scan_memory()
 
                         if method.lower() == 'gpu-rigid':
                             _ants_rigid_log(scan_name, f"=== GPU Rigid (FireANTs): {scan_name} -> {reference} ===")
@@ -5763,7 +5908,7 @@ class AlignToReferenceView(APIView):
                                 torch.cuda.empty_cache()
                             except Exception:
                                 pass
-                        cleanup_memory()
+                        _release_scan_memory()
 
                         print("Rigid transformation complete")
 
@@ -5788,7 +5933,7 @@ class AlignToReferenceView(APIView):
                             )
                             reference_on_canvas = None
                             moving_on_canvas = None
-                            cleanup_memory()
+                            _release_scan_memory()
                             transformed_data = crop_registration_canvas_to_reference(
                                 warped_canvas, ref_paste, reference_shape
                             )
@@ -5835,7 +5980,7 @@ class AlignToReferenceView(APIView):
                                 },
                             )
                             scan_data = None
-                            cleanup_memory()
+                            _release_scan_memory()
                         else:
                             print("Projecting ANTs pose into scipy rigid and applying on reference FOV")
 
@@ -5902,7 +6047,7 @@ class AlignToReferenceView(APIView):
                             translation = centroid_translation
 
                             scan_data = None
-                            cleanup_memory()
+                            _release_scan_memory()
 
                             print(f"After scipy rigid warp: {np.min(transformed_data)} to {np.max(transformed_data)}")
 
@@ -6029,7 +6174,7 @@ class AlignToReferenceView(APIView):
                         out_start_z, out_end_z = warp['out_start_z'], warp['out_end_z']
 
                         scan_data = None
-                        cleanup_memory()
+                        _release_scan_memory()
 
                         if isinstance(warp.get('embed'), dict):
                             warp['embed']['scale_match'] = float(scale_match)
@@ -6209,7 +6354,7 @@ class AlignToReferenceView(APIView):
                         out_start_z, out_end_z = warp['out_start_z'], warp['out_end_z']
 
                         scan_data = None
-                        cleanup_memory()
+                        _release_scan_memory()
                         if isinstance(warp.get('embed'), dict):
                             warp['embed']['scale_match'] = float(scale_match)
                         self.store_alignment_embedding('dino-reg', warp['embed'])
@@ -6317,7 +6462,7 @@ class AlignToReferenceView(APIView):
 
                 reference_normalized = None
                 registered_normalized = None
-                cleanup_memory()
+                _release_scan_memory()
 
                 transformed_data_matched = self.registration_tools.restore_range(
                     transformed_data_matched, 
@@ -6330,7 +6475,7 @@ class AlignToReferenceView(APIView):
                 print(f"Alignment shift: {alignment_shift}")
 
                 transformed_data_matched = None
-                cleanup_memory()
+                _release_scan_memory()
 
                 # Determine low and upper bounds allowed by original dtype
                 low_bound = np.iinfo(original_dtype).min
@@ -6480,7 +6625,8 @@ class AlignToReferenceView(APIView):
                         transformed_data, reference_is_preserved_mesh
                     )
                     new_nifti = nib.Nifti1Image(volume_to_save, reference_affine_data)
-                    atomic_nib_save(new_nifti, output_path)
+                    # Same voxels and header as atomic_nib_save, gzip on several cores.
+                    atomic_nib_save_parallel(new_nifti, output_path)
 
                     # Transform landmarks if they exist (before creating lossy version)
                     self.transform_landmarks_after_alignment(
@@ -6503,7 +6649,7 @@ class AlignToReferenceView(APIView):
                         )
 
                     transformed_data = None
-                    cleanup_memory()
+                    _release_scan_memory()
 
                     # ---------------------------------------------------------------
                     # Paired mask: apply same transformations (padding, rotation, translation, cropping)
@@ -6537,6 +6683,9 @@ class AlignToReferenceView(APIView):
                                 # scipy centroid-embed methods: scaling -> padding -> rotation -> residual -> canvas
                             
                                 # 1. Apply scaling if it was applied to scan data
+                                # Same voxel-spacing resample as the subject first: the geometry below is in
+                                # its resampled grid (_match_reference_spacing).
+                                mask_data = _match_reference_spacing(mask_data, original_voxel_size, reference_voxel_size, order=0)
                                 if scaling and scale_match != 1:
                                     mask_data = ndimage.zoom(mask_data, scale_match, order=0, mode='constant', cval=0)
                             
@@ -6594,6 +6743,9 @@ class AlignToReferenceView(APIView):
                                 # For ALPACA method: scaling -> padding -> rotation -> translation -> cropping
                             
                                 # 1. Apply scaling if it was applied to scan data
+                                # Same voxel-spacing resample as the subject first: the geometry below is in
+                                # its resampled grid (_match_reference_spacing).
+                                mask_data = _match_reference_spacing(mask_data, original_voxel_size, reference_voxel_size, order=0)
                                 if scale_match != 1:
                                     mask_data = ndimage.zoom(mask_data, scale_match, order=0, mode='constant', cval=0)
                             
@@ -6607,43 +6759,23 @@ class AlignToReferenceView(APIView):
                                     constant_values=0
                                 ).astype(mask_dtype)
                             
-                                # 3. Apply rotation with nearest neighbor (same as ALPACA scan data)
-                                mask_rotated = np.zeros_like(mask_padded, dtype=mask_dtype)
-                                ndimage.affine_transform(
-                                    mask_padded,
-                                    rotation.T,
-                                    offset=offset,  # Same offset as calculated for scan data
-                                    output=mask_rotated,
-                                    output_shape=mask_padded.shape,
-                                    order=0,  # Nearest neighbor for binary mask
-                                    mode='constant',
-                                    prefilter=False,
-                                    cval=0
-                                )
-                            
-                                # 4. Apply translation (same as ALPACA scan data)
-                                mask_translated = np.zeros_like(mask_rotated, dtype=mask_dtype)
-                                ndimage.shift(
-                                    mask_rotated,
-                                    shift=translation,  # Same translation as scan data
-                                    output=mask_translated,
-                                    order=0,  # Nearest neighbor
-                                    mode='constant',
-                                    cval=0
-                                )
-                            
-                                # 5. Create canvas and crop same as scan data
+                                # 3.-4. Rotation and translation with nearest neighbour (same offset
+                                # and translation as the scan data), then
+                                # 5. canvas and crop with the scan data's crop indices. Only the
+                                # kept block is resampled, threaded: _alpaca_warp_kept_block gives
+                                # the voxels of affine_transform + shift over the padded canvas.
                                 mask_transformed_canvas = np.zeros_like(reference_data, dtype=mask_dtype)
                             
                                 # Use same crop indices as calculated for scan data (ALPACA uses different variable names)
                                 mask_transformed_canvas[
                                     in_start_x:in_end_x,                     
                                     in_start_y:in_end_y, 
-                                    in_start_z:in_end_z] = mask_translated[
-                                                                out_start_x:out_end_x,
-                                                                out_start_y:out_end_y,
-                                                                out_start_z:out_end_z
-                                                            ]
+                                    in_start_z:in_end_z] = _alpaca_warp_kept_block(
+                                                                mask_padded, rotation.T, offset, translation,
+                                                                (out_start_x, out_start_y, out_start_z),
+                                                                (out_end_x, out_end_y, out_end_z),
+                                                                0, 0, 0,
+                                                            )
                             
                                 mask_transformed = mask_transformed_canvas
 
@@ -6690,7 +6822,7 @@ class AlignToReferenceView(APIView):
                             
                                 # Clean up mask data
                                 mask_transformed = None
-                                cleanup_memory()
+                                _release_scan_memory()
                                 
                         else:
                             print("No paired mask found for alignment; skipping mask propagation.")
@@ -6762,6 +6894,9 @@ class AlignToReferenceView(APIView):
                                         if method.lower() == 'alpaca':
                                             # For ALPACA: reuse geometric parameters
                                             # Apply scaling
+                                            # Same voxel-spacing resample as the subject first: the geometry below is in
+                                            # its resampled grid (_match_reference_spacing).
+                                            sib_data = _match_reference_spacing(sib_data, original_voxel_size, reference_voxel_size, order=1)
                                             if scale_match != 1:
                                                 sib_data = ndimage.zoom(sib_data, scale_match, order=interpolation_order, mode='constant', cval=0)
                                         
@@ -6775,46 +6910,29 @@ class AlignToReferenceView(APIView):
                                                 constant_values=0
                                             ).astype(sib_dtype)
                                         
-                                            # Rotate
-                                            sib_rotated = np.zeros_like(sib_padded, dtype=sib_dtype)
-                                            ndimage.affine_transform(
-                                                sib_padded,
-                                                rotation.T,
-                                                offset=offset,
-                                                output=sib_rotated,
-                                                output_shape=sib_padded.shape,
-                                                order=interpolation_order,
-                                                mode='constant',
-                                                prefilter=False,
-                                                cval=0
-                                            )
-                                        
-                                            # Translate
-                                            sib_translated = np.zeros_like(sib_rotated, dtype=sib_dtype)
-                                            ndimage.shift(
-                                                sib_rotated,
-                                                shift=translation,
-                                                output=sib_translated,
-                                                order=interpolation_order,
-                                                mode='constant',
-                                                cval=0
-                                            )
-                                        
-                                            # Create canvas and crop
+                                            # Rotate + translate (both with the chosen interpolation),
+                                            # then canvas and crop. Only the kept block is resampled,
+                                            # threaded: same voxels as affine_transform + shift over the
+                                            # padded canvas (_alpaca_warp_kept_block).
                                             sib_canvas = np.zeros_like(reference_data, dtype=sib_dtype)
                                             sib_canvas[
                                                 in_start_x:in_end_x,
                                                 in_start_y:in_end_y,
                                                 in_start_z:in_end_z
-                                            ] = sib_translated[
-                                                out_start_x:out_end_x,
-                                                out_start_y:out_end_y,
-                                                out_start_z:out_end_z
-                                            ]
+                                            ] = _alpaca_warp_kept_block(
+                                                sib_padded, rotation.T, offset, translation,
+                                                (out_start_x, out_start_y, out_start_z),
+                                                (out_end_x, out_end_y, out_end_z),
+                                                interpolation_order, interpolation_order, 0,
+                                            )
+                                            sib_padded = None
                                             sib_transformed = sib_canvas
                                         
                                         elif uses_scipy_centroid_embed_rigid(method):
                                             # Reuse main geometric parameters (rotation + residual + canvas).
+                                            # Same voxel-spacing resample as the subject first: the geometry below is in
+                                            # its resampled grid (_match_reference_spacing).
+                                            sib_data = _match_reference_spacing(sib_data, original_voxel_size, reference_voxel_size, order=1)
                                             if scaling and scale_match != 1:
                                                 sib_data = ndimage.zoom(sib_data, scale_match, order=interpolation_order, mode='constant', cval=0)
                                         
@@ -6886,7 +7004,7 @@ class AlignToReferenceView(APIView):
                                         sib_output_path = os.path.join(directory, "extracted", sibling_name, f"{sibling_name}_edit_{sib_new_edit}_aligned.nii.gz")
                                         sib_volume_to_save = self._volume_for_mesh_reference_save(sib_transformed, reference_is_preserved_mesh)
                                         sib_nifti = nib.Nifti1Image(sib_volume_to_save, reference_affine_data)
-                                        atomic_nib_save(sib_nifti, sib_output_path)
+                                        atomic_nib_save_parallel(sib_nifti, sib_output_path)
                                     
                                         # Update sibling metadata: copy alignment fields from main
                                         sib_metadata['alignment_to'] = reference
@@ -6936,6 +7054,9 @@ class AlignToReferenceView(APIView):
                                         
                                             # Apply same transform to mask with nearest neighbor
                                             if method.lower() == 'alpaca':
+                                                # Same voxel-spacing resample as the subject first: the geometry below is in
+                                                # its resampled grid (_match_reference_spacing).
+                                                sib_mask_data = _match_reference_spacing(sib_mask_data, original_voxel_size, reference_voxel_size, order=0)
                                                 if scale_match != 1:
                                                     sib_mask_data = ndimage.zoom(sib_mask_data, scale_match, order=0, mode='constant', cval=0)
                                                 sib_mask_padded = np.pad(
@@ -6946,39 +7067,24 @@ class AlignToReferenceView(APIView):
                                                     mode='constant',
                                                     constant_values=0
                                                 ).astype(sib_mask_dtype)
-                                                sib_mask_rotated = np.zeros_like(sib_mask_padded, dtype=sib_mask_dtype)
-                                                ndimage.affine_transform(
-                                                    sib_mask_padded,
-                                                    rotation.T,
-                                                    offset=offset,
-                                                    output=sib_mask_rotated,
-                                                    output_shape=sib_mask_padded.shape,
-                                                    order=0,
-                                                    mode='constant',
-                                                    prefilter=False,
-                                                    cval=0
-                                                )
-                                                sib_mask_translated = np.zeros_like(sib_mask_rotated, dtype=sib_mask_dtype)
-                                                ndimage.shift(
-                                                    sib_mask_rotated,
-                                                    shift=translation,
-                                                    output=sib_mask_translated,
-                                                    order=0,
-                                                    mode='constant',
-                                                    cval=0
-                                                )
+                                                # Nearest-neighbour rotation + translation, kept block
+                                                # only, threaded (_alpaca_warp_kept_block: same voxels).
                                                 sib_mask_canvas = np.zeros_like(reference_data, dtype=sib_mask_dtype)
                                                 sib_mask_canvas[
                                                     in_start_x:in_end_x,
                                                     in_start_y:in_end_y,
                                                     in_start_z:in_end_z
-                                                ] = sib_mask_translated[
-                                                    out_start_x:out_end_x,
-                                                    out_start_y:out_end_y,
-                                                    out_start_z:out_end_z
-                                                ]
+                                                ] = _alpaca_warp_kept_block(
+                                                    sib_mask_padded, rotation.T, offset, translation,
+                                                    (out_start_x, out_start_y, out_start_z),
+                                                    (out_end_x, out_end_y, out_end_z),
+                                                    0, 0, 0,
+                                                )
                                                 sib_mask_transformed = sib_mask_canvas
                                             elif uses_scipy_centroid_embed_rigid(method):
+                                                # Same voxel-spacing resample as the subject first: the geometry below is in
+                                                # its resampled grid (_match_reference_spacing).
+                                                sib_mask_data = _match_reference_spacing(sib_mask_data, original_voxel_size, reference_voxel_size, order=0)
                                                 if scaling and scale_match != 1:
                                                     sib_mask_data = ndimage.zoom(sib_mask_data, scale_match, order=0, mode='constant', cval=0)
                                                 sib_mask_padded = np.pad(
@@ -7060,7 +7166,7 @@ class AlignToReferenceView(APIView):
                                             'edit': sib_new_edit
                                         })
                                         print(f"  Successfully propagated alignment to {sibling_name} (edit {sib_new_edit})")
-                                        cleanup_memory()
+                                        _release_scan_memory()
                                     
                                     except Exception as sib_e:
                                         linked_propagation_results.append({
@@ -7094,8 +7200,15 @@ class AlignToReferenceView(APIView):
                     print(f"Available memory: {remaining_memory:.2f} GB")
 
             except Exception as e:
+                # Out of memory while the next subject was being prepared ahead: this subject
+                # (rolled back by its transaction) is aligned once more, alone.
+                if alpaca_ahead.retry_alone(e):
+                    continue
                 print(f"Error processing scan {scan_name}: {str(e)}")
                 continue
+
+        # End of the ALPACA batch: work ahead stopped, kept RANSAC workers closed.
+        alpaca_ahead.close()
 
         if method.lower() == 'dino-reg':
             # Give back the reference token cache (resource tier) kept across the batch.

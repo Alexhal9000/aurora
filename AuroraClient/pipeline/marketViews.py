@@ -153,3 +153,201 @@ class MarketLibraryFileView(_MarketView):
         response["Content-Disposition"] = f'inline; filename="{path.name}"'
         return response
 
+
+
+class MarketLibraryZipView(_MarketView):
+    """GET ?items=<uuid>,<uuid>&name=<file name>: one zip of downloaded items (Download all)."""
+
+    def get(self, request):
+        items = [u.strip() for u in (request.query_params.get("items") or "").split(",")]
+        try:
+            handle, size = marketClient.library_zip(items)
+        except marketClient.MarketError as exc:
+            return _error(exc)
+        name = marketClient._zip_folder_name(request.query_params.get("name") or "", "")
+        name = name.rstrip("_") or "aurora_marketplace"
+        response = FileResponse(handle, content_type="application/zip")
+        response["Content-Length"] = str(size)
+        response["X-Content-Type-Options"] = "nosniff"
+        response["Content-Disposition"] = f'attachment; filename="{name}.zip"'
+        return response
+
+
+# ---------------------------------------------------------------------------
+# "Download and add to current project" (pipeline/marketProjectImport.py)
+# ---------------------------------------------------------------------------
+
+class MarketProjectImportPlanView(_MarketView):
+    """POST {token, lab_origin, directory, collection}: what the import would add (atlas
+    grid per extraction scaling, scan name, landmark schemes, current reference)."""
+
+    def post(self, request):
+        from . import marketProjectImport
+        body = _body(request)
+        try:
+            return Response(marketProjectImport.import_plan(
+                str(body.get("token") or ""), str(body.get("lab_origin") or ""),
+                str(body.get("directory") or ""), str(body.get("collection") or "")))
+        except marketClient.MarketError as exc:
+            return _error(exc)
+
+
+class MarketProjectImportPlaceView(_MarketView):
+    """POST {token, lab_origin, directory, collection}: background job that downloads what is
+    missing (verified) and places the atlas in the project root (status: /aurora-market/status/)."""
+
+    def post(self, request):
+        from . import marketProjectImport
+        body = _body(request)
+        try:
+            marketProjectImport.start_place(
+                str(body.get("token") or ""), str(body.get("lab_origin") or ""),
+                str(body.get("directory") or ""), str(body.get("collection") or ""))
+        except marketClient.MarketError as exc:
+            return _error(exc)
+        return Response(marketClient.status_payload(), status=status.HTTP_202_ACCEPTED)
+
+
+class MarketProjectImportFinishView(_MarketView):
+    """POST {directory, scan_name, reference_mode}: after extraction, set the published
+    threshold, write the landmark sets into their schemes and record the Marketplace link."""
+
+    def post(self, request):
+        from . import marketProjectImport
+        body = _body(request)
+        try:
+            return Response(marketProjectImport.finish_import(
+                str(body.get("directory") or ""), str(body.get("scan_name") or ""),
+                str(body.get("reference_mode") or "keep")))
+        except marketClient.MarketError as exc:
+            return _error(exc)
+        except LandmarkSchemeError as exc:
+            return _error(exc)
+        except Exception:  # noqa: BLE001 - the scan's transaction already rolled it back
+            import logging
+            logging.getLogger(__name__).exception("Marketplace import: finish failed")
+            return _error("The import could not be finished (details in the Aurora log). Try again.",
+                          status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+class MarketProjectImportDiscardView(_MarketView):
+    """POST {directory, scan_name}: undo an import that was placed but not extracted."""
+
+    def post(self, request):
+        from . import marketProjectImport
+        body = _body(request)
+        try:
+            return Response(marketProjectImport.discard_import(
+                str(body.get("directory") or ""), str(body.get("scan_name") or "")))
+        except marketClient.MarketError as exc:
+            return _error(exc)
+
+
+# ---------------------------------------------------------------------------
+# "Inherit landmarks to current reference" (marketInherit.py). The heavy steps run through
+# the app's own endpoints on the sandbox; these views say what to run and judge the result.
+# ---------------------------------------------------------------------------
+
+def _inherit_call(fn, *args, **kwargs):
+    """Run one marketInherit step: MarketError -> 400 with its message; anything else is
+    logged and answered with a short message (details in the Aurora log)."""
+    try:
+        return Response(fn(*args, **kwargs))
+    except (marketClient.MarketError, LandmarkSchemeError) as exc:
+        return _error(exc)
+    except Exception:  # noqa: BLE001 - logged; the real project is only written at accept
+        import logging
+        logging.getLogger(__name__).exception("Marketplace inherit: %s failed", getattr(fn, "__name__", fn))
+        return _error("This step could not be completed (details in the Aurora log).",
+                      status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+class MarketInheritStartView(_MarketView):
+    """POST {action: 'begin', token, lab_origin, directory, collection}: background job
+    (status: /aurora-market/status/) that downloads what is missing and builds the sandbox;
+    POST {action: 'finish', directory}: after the dialog extracted the atlas in the sandbox."""
+
+    def post(self, request):
+        from . import marketInherit
+        body = _body(request)
+        directory = str(body.get("directory") or "")
+        if body.get("action") == "finish":
+            return _inherit_call(marketInherit.finish_prepare, directory)
+        try:
+            marketInherit.begin(str(body.get("token") or ""), str(body.get("lab_origin") or ""),
+                                directory, str(body.get("collection") or ""))
+        except marketClient.MarketError as exc:
+            return _error(exc)
+        return Response(marketClient.status_payload(), status=status.HTTP_202_ACCEPTED)
+
+
+class _MarketInheritStepView(_MarketView):
+    """POST {directory, action: 'plan' | 'judge' | 'continue', method?, mode?}."""
+    step = ""
+
+    def post(self, request):
+        from . import marketInherit
+        body = _body(request)
+        directory = str(body.get("directory") or "")
+        action = body.get("action")
+        if action == "plan":
+            return _inherit_call(marketInherit.plan_step, directory, self.step, body.get("method") or None)
+        if action == "judge":
+            mode = "manual" if body.get("mode") == "manual" else "auto"
+            return _inherit_call(marketInherit.judge_step, directory, self.step, mode)
+        if action == "continue":
+            return _inherit_call(marketInherit.continue_with, directory, self.step)
+        return _error("Unknown action.")
+
+
+class MarketInheritRigidView(_MarketInheritStepView):
+    step = "rigid"
+
+
+class MarketInheritElasticView(_MarketInheritStepView):
+    step = "elastic"
+
+
+class MarketInheritPropagateView(_MarketView):
+    """POST {directory, snap: null (automatic) | true | false,
+    set_options: {<landmark item uuid>: {snap: null | true | false, shell: true | false}}}."""
+
+    def post(self, request):
+        from . import marketInherit
+        body = _body(request)
+        snap = body.get("snap")
+        options = {}
+        raw = body.get("set_options")
+        if isinstance(raw, dict):
+            for item, opt in raw.items():
+                if not isinstance(opt, dict):
+                    continue
+                choice = opt.get("snap")
+                options[str(item)] = {"snap": None if choice is None else bool(choice),
+                                      "shell": bool(opt.get("shell", True))}
+        return _inherit_call(marketInherit.propagate, str(body.get("directory") or ""),
+                             None if snap is None else bool(snap), options)
+
+
+class MarketInheritAcceptView(_MarketView):
+    """POST {directory}: write the inherited sets onto the reference; deletes the sandbox."""
+
+    def post(self, request):
+        from . import marketInherit
+        return _inherit_call(marketInherit.accept, str(_body(request).get("directory") or ""))
+
+
+class MarketInheritDiscardView(_MarketView):
+    """POST {directory}: delete the sandbox (nothing in the project changes)."""
+
+    def post(self, request):
+        from . import marketInherit
+        return _inherit_call(marketInherit.discard, str(_body(request).get("directory") or ""))
+
+
+class MarketInheritStateView(_MarketView):
+    """POST {directory}: steps, verdicts and landmark positions for the dialog."""
+
+    def post(self, request):
+        from . import marketInherit
+        return _inherit_call(marketInherit.public_state, str(_body(request).get("directory") or ""))

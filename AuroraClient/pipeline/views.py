@@ -64,6 +64,7 @@ from . import networkFolders
 from . import skyscanReconstruction  # Bruker SkyScan/NRecon reconstruction folders (voxel size from the log)
 from . import channelCombination  # multichannel volumes at extraction (pick, combine or split into linked subjects)
 from . import nd2Import  # Nikon NIS-Elements .nd2 stacks (calibrated voxel size required; nd2 package imported lazily)
+from . import aimImport  # SCANCO AIM voxels of every type (aim2numpy reads 16-bit grey values only)
 from . import antsWorker  # ANTs registrations run in a worker process (engine stays responsive)
 from . import gridPreviewWorker  # Regular grid previews, built in parallel worker processes
 # Crash-safe protocol: atomic writes, read-only mask loads, per-subject transactions and
@@ -200,6 +201,7 @@ from .rigidAlignment import (
 from .resampleAnisotropicVoxels import DeformationBasedMRIInterpolator
 from . import isotropicResampling  # anisotropic voxels the registration-based path does not cover
 from .averagePooling import apply_extract_scaling, normalize_scaling_factor
+from . import marketLink  # Marketplace atlas: fixed threshold + landmark sets
 from . import parallelVolumeOps  # exact threaded blur/block mean for the extraction threshold
 from . import resourceGovernor  # how many scans run at once, re-checked while a batch runs (2.0.3)
 from .parallelGzip import atomic_nib_save_parallel  # same voxels/header as nib.save, gzip on several cores
@@ -2911,7 +2913,10 @@ class ExtractScansView(APIView):
                 voxel_sizes = self._extract_3d_voxel_sizes(
                     scan_subtype, scan_name, directory,
                     aim_file=aim_file, header_data=aim2numpy.get_header_info(aim_file))
-                return aim2numpy.extract(aim_file), None, voxel_sizes
+                try:
+                    return aimImport.read_aim_volume(aim_file), None, voxel_sizes
+                except aimImport.AimImportError as exc:
+                    return None, f"{scan_name}: {exc}", None
 
             if scan_subtype == "TIFF Folder":
                 scan_folder = os.path.join(directory, scan_name)
@@ -3742,7 +3747,8 @@ class ExtractScansView(APIView):
                     aim_file = os.path.join(directory, f"{scan_name}.AIM")
                 header = aim2numpy.get_header_info(aim_file)
                 voxels = int(np.prod([int(n) for n in header['dimensions']]))
-                itemsize = 1 if 'char' in str(header.get('aim_type', '')).lower() else 2
+                # aim2numpy's aim_type is the struct version, not the voxel type (see aimImport).
+                itemsize = aimImport.aim_voxel_itemsize(aim_file)
                 return voxels, itemsize, False, 1, [float(v) for v in header['element_size']]
             if scan_subtype in ("TIFF Folder", "Multi-page TIFF"):
                 facts = self._tiff_size_facts(directory, scan_name, scan_subtype)
@@ -4267,7 +4273,13 @@ class ExtractScansView(APIView):
                         if not os.path.exists(aim_file):
                             aim_file = os.path.join(directory, f"{scan_name}.AIM")
                     
-                        image_data = aim2numpy.extract(aim_file)
+                        # aimImport: every AIM voxel type (segmented _seg AIMs are signed char,
+                        # often run-length compressed); D1Tshort still goes through aim2numpy
+                        # unchanged. A file it cannot read faithfully is refused by name.
+                        try:
+                            image_data = aimImport.read_aim_volume(aim_file)
+                        except aimImport.AimImportError as exc:
+                            raise ValueError(f"{scan_name}: {exc}") from exc
                         header_data = aim2numpy.get_header_info(aim_file)
                     
                         # Extract 3D voxel sizes
@@ -4725,26 +4737,41 @@ class ExtractScansView(APIView):
             _run_governed = governed.guard(
                 _run_one,
                 peak_of=lambda scan: self._extract_scan_peak_bytes(directory, scan, anisotropy_target))
+
+            # A scan that cannot be opened or extracted is skipped and the others carry on
+            # (Alejandro, 2026-12-09; until then the first failure stopped every scan not yet
+            # started). Its transaction has already rolled it back, so nothing half-written
+            # is left. The full traceback goes to the log; the page gets one line per scan
+            # (failed_scans). Only BaseExceptions that are not errors (engine stop, cancel)
+            # still end the batch. The governor's rerun-alone of an out-of-memory scan
+            # happens inside _run_governed, so only its final outcome lands here.
+            def _run_skipping(scan):
+                scan_name = scan.get('name')
+                try:
+                    return _run_governed(scan), None
+                except Exception as exc:  # noqa: BLE001 - reported per scan, batch goes on
+                    import traceback
+                    traceback.print_exc()
+                    reason = str(exc).strip().rstrip('.') or type(exc).__name__
+                    # Loader errors already start with the scan name ("name: reason").
+                    if scan_name and reason.startswith(f"{scan_name}: "):
+                        reason = reason[len(scan_name) + 2:]
+                    print(f"Extract: skipped {scan_name} ({type(exc).__name__}: {reason}); "
+                          f"continuing with the other scans")
+                    return [], {'name': scan_name, 'reason': reason}
+
             with governed:
                 if workers <= 1:
-                    # One at a time, as before: an error stops the extraction at that scan.
-                    per_scan_warnings = [_run_governed(scan) for scan in scans]
+                    per_scan_results = [_run_skipping(scan) for scan in scans]
                 else:
                     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-                        futures = [executor.submit(_run_governed, scan) for scan in scans]
-                        # A failed scan (rolled back by its transaction) stops the scans that have
-                        # not started yet; the ones running finish and stay extracted.
-                        concurrent.futures.wait(futures, return_when=concurrent.futures.FIRST_EXCEPTION)
-                        if any(f.done() and not f.cancelled() and f.exception() is not None for f in futures):
-                            for future in futures:
-                                future.cancel()
-                    # The first failed scan in the list reports, as in a serial run.
-                    for future in futures:
-                        if not future.cancelled() and future.exception() is not None:
-                            raise future.exception()
-                    per_scan_warnings = [f.result() for f in futures if not f.cancelled()]
-            # Warnings in scan order, as in a serial run.
-            extraction_warnings = [warning for warnings in per_scan_warnings for warning in warnings]
+                        per_scan_results = list(executor.map(_run_skipping, scans))
+            # Warnings and failures in scan order, as in a serial run.
+            extraction_warnings = [warning for warnings, _ in per_scan_results for warning in warnings]
+            failed_scans = [failure for _, failure in per_scan_results if failure]
+            if failed_scans:
+                print(f"Extract: {total_scans - len(failed_scans)} of {total_scans} scan(s) extracted; "
+                      f"could not extract: {', '.join(f['name'] for f in failed_scans)}")
 
             # Send progress update via WebSocket
             progress = 1
@@ -4757,7 +4784,8 @@ class ExtractScansView(APIView):
                         'progress': progress,
                         'scan_name': '',
                         'total': total_scans,
-                        'custom_message': 'Done extracting scans!',
+                        'custom_message': ('Done extracting scans!' if not failed_scans else
+                                           f'Done: {total_scans - len(failed_scans)} of {total_scans} scans extracted'),
                         'current': total_scans,
                     }
                 )
@@ -4771,7 +4799,22 @@ class ExtractScansView(APIView):
             for text, scan_labels in merged_warnings.items():
                 shown = ', '.join(scan_labels[:5]) + (f' and {len(scan_labels) - 5} more' if len(scan_labels) > 5 else '')
                 warning_lines.append(f"{shown}: {text}")
-            return Response({'message': 'Scans extracted successfully', 'warnings': warning_lines})
+            # Scans that failed for the same reason (e.g. a whole set of one unreadable
+            # format) share one line, like the warnings above.
+            merged_failures = {}
+            for failure in failed_scans:
+                merged_failures.setdefault(failure['reason'], []).append(failure['name'])
+            failure_lines = []
+            for reason, names in merged_failures.items():
+                shown = ', '.join(names[:5]) + (f' and {len(names) - 5} more' if len(names) > 5 else '')
+                failure_lines.append(f"{shown}: {reason}")
+            return Response({
+                'message': ('Scans extracted successfully' if not failed_scans else
+                            f'{total_scans - len(failed_scans)} of {total_scans} scans extracted'),
+                'warnings': warning_lines,
+                'failed_scans': failed_scans,
+                'failure_lines': failure_lines,
+            })
 
         except Exception as e:
             print(e)
@@ -9624,7 +9667,8 @@ class OverwriteThresholdView(APIView):
     # Adding a new derivative file? Write it from this method (or a helper it calls)
     # with an atomic_* helper; if it lands in another subject, add that subject to
     # the list the decorator resolves.
-    @crash_safe_view('overwrite_threshold', lambda request: request_subjects(request, 'filename'))
+    @crash_safe_view('overwrite_threshold', lambda request: request_subjects(request, 'filename'),
+                     precheck=marketLink.threshold_lock_precheck('filename'))
     def post(self, request, *args, **kwargs):
         directory = request.data.get('directory')
         filename = request.data.get('filename')
@@ -9640,6 +9684,10 @@ class OverwriteThresholdView(APIView):
             json_path = os.path.join(scan_dir, filename+".json")
         with open(json_path, 'r') as jf:
             json_metadata = json.load(jf)
+
+        # A Marketplace atlas keeps its published threshold (marketLink.py).
+        if marketLink.threshold_locked(json_metadata):
+            return marketLink.locked_response(marketLink.THRESHOLD_LOCKED_MESSAGE)
 
         try:
             threshold_int = int(round(float(threshold)))
@@ -13376,7 +13424,8 @@ class RandomLandmarkingView(APIView):
     # Adding a new derivative file? Write it from this method (or a helper it calls)
     # with an atomic_* helper; if it lands in another subject, add that subject to
     # the list the decorator resolves.
-    @crash_safe_view('random_landmarking', lambda request: request_subjects(request, 'filename'))
+    @crash_safe_view('random_landmarking', lambda request: request_subjects(request, 'filename'),
+                     precheck=marketLink.landmark_lock_precheck('filename'))
     # ANTs temp files of this request (run folders, loose .mat/.nii.gz) are removed
     # when it returns or fails, even on error paths (see antsWorker.temp_scoped).
     @antsWorker.temp_scoped
@@ -13391,6 +13440,10 @@ class RandomLandmarkingView(APIView):
             scheme_id = resolve_request_scheme(request, directory)
         except LandmarkSchemeError as exc:
             return scheme_error_response(exc)
+        # A Marketplace atlas keeps the landmarks it was published with (marketLink.py).
+        _market_lock = marketLink.subject_landmark_lock(directory, filename, scheme_id)
+        if _market_lock:
+            return marketLink.locked_response(_market_lock)
         steps = self.PROGRESS_STEPS
         _send_step_progress(0, steps, 'Random landmarking', filename)
         _send_step_progress(1, steps, 'Loading scan', filename)
@@ -14282,8 +14335,15 @@ class DeleteExtractedScanView(APIView):
             return Response({'error': 'This scan still has edits. Delete them first, then the RAW scan.'},
                             status=status.HTTP_400_BAD_REQUEST)
 
+        # A Marketplace atlas (marketLink.py) has no original of the user's: its root
+        # <scan>.nii.gz was placed by "Download and add to current project". Read the link
+        # before the folder goes, so that file can go with it (below).
+        market_atlas_sha = (marketLink.link_of(marketLink._subject_metadata(directory, filename)) or {}).get('atlas_sha256')
+
         print(f"\033[91mdeleting extracted RAW scan {filename} from {directory} (original kept)\033[0m")
         remove_subject_folder(scan_dir)
+        if market_atlas_sha:
+            marketLink.remove_placed_atlas(directory, filename, market_atlas_sha)
         return Response({'message': 'Extracted scan deleted.'}, status=status.HTTP_200_OK)
 
     @staticmethod
@@ -14494,9 +14554,24 @@ class DeleteEditView(APIView):
     # other members (see _linked_delete_partners). Before this, a delete never reached
     # linked scans: a main's crop or rotation deleted and redone left its children with
     # the old edit, and every later replay was applied to a diverged chain.
+    def post(self, request):
+        directory = request.data.get('directory')
+        filename = request.data.get('filename')
+        if directory and request.data.get('edit') is None and (
+                filename == 'atlas'
+                or (filename == REFERENCE_ATLAS_SUBJECT and is_reference_atlas_promoted(directory))):
+            # The RAW of the atlas or of the promoted ReferenceAtlas (the preview's raw
+            # delete button sends edit=None here): same path as the file explorer, i.e.
+            # ReferenceAtlas goes back to the atlas and the old reference is restored,
+            # the atlas is removed for good (DeleteExtractedScanView). Not the legacy
+            # file-by-file raw delete below, which would strip the folder's files and
+            # leave the reference pointing at an empty subject.
+            return DeleteExtractedScanView().post(request)
+        return self._post_in_transaction(request)
+
     @crash_safe_view('delete_edit', lambda request: request_subjects(
         request, 'filename', linked=_delete_propagates_linked(request)))
-    def post(self, request):
+    def _post_in_transaction(self, request):
         directory = request.data.get('directory')
         filename = request.data.get('filename')
         edit = request.data.get('edit')
@@ -15723,9 +15798,44 @@ class ElasticRegistrationView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        print(f"{len(moving_images_edits)} moving images: {moving_images_edits}")
-
         fixed_reference_shape = fixed_image.numpy().shape
+
+        # Grid preflight (2026-12-14, Bassel's report #18): a subject whose rigidly aligned
+        # volume is not on the reference grid cannot be registered here (the loop below
+        # refuses it). Read each NIfTI header (no voxels, seconds for a whole project) and
+        # leave those subjects out before any heavy work, instead of failing the whole batch
+        # at the first one after loading and planning. Same shape rule as
+        # reference_grid_check (the explorer's orange grid mismatch marker). A preserved-mesh
+        # reference is voxelized on the fly in another basis; the loop check covers it.
+        grid_skipped = []
+        if not reference_is_preserved_mesh:
+            kept_images, kept_edits = [], []
+            for moving_image, moving_path in zip(moving_images, moving_images_edits):
+                header_shape = _nifti_header_shape(moving_path)
+                if header_shape is not None and tuple(header_shape) != tuple(fixed_reference_shape):
+                    grid_skipped.append(moving_image)
+                    print(
+                        f"Skipping {moving_image}: grid {tuple(header_shape)} is not the reference grid "
+                        f"{tuple(fixed_reference_shape)} (re-run rigid alignment to {reference})."
+                    )
+                    continue
+                kept_images.append(moving_image)
+                kept_edits.append(moving_path)
+            moving_images, moving_images_edits = kept_images, kept_edits
+            total_scans = len(moving_images)
+            if grid_skipped and not moving_images:
+                return Response(
+                    {
+                        "error": (
+                            f"No subject is on the grid of {reference}. Re-run rigid alignment to "
+                            f"{reference} for: {', '.join(grid_skipped)}."
+                        ),
+                        "grid_skipped": grid_skipped,
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        print(f"{len(moving_images_edits)} moving images: {moving_images_edits}")
 
         # GPU elastic (FireANTs): ONE plan for the whole batch, before any subject runs
         # (gpuElastic.plan_gpu_elastic_batch): tier (fused kernels or the lean PyTorch
@@ -16712,12 +16822,12 @@ class ElasticRegistrationView(APIView):
                         'progress': progress,
                         'scan_name': moving_image_name,
                         # The threshold search only runs with Dice adjustment; otherwise this
-                        # stage only measures Dice / NCC / surface agreement (the message used to
+                        # stage only measures Dice / NCC / surface / unmatched (the message used to
                         # say "Finding the optimal threshold" in both cases).
                         'custom_message': (
                             f'Finding the optimal threshold for {moving_image_name} to best match the reference scan {reference}...'
                             if do_dice_adjustment
-                            else f'Measuring registration quality (Dice, NCC, surface) of {moving_image_name} against {reference}...'
+                            else f'Measuring registration quality (Dice, NCC, surface, unmatched) of {moving_image_name} against {reference}...'
                         ),
                         'total': total_scans,
                         'current': idx + 1,
@@ -17236,7 +17346,8 @@ class ElasticRegistrationView(APIView):
             )
 
         return Response(
-            {'message': 'Elastic registration complete', 'linked_propagation': linked_propagation},
+            {'message': 'Elastic registration complete', 'linked_propagation': linked_propagation,
+             'grid_skipped': grid_skipped},
             status=status.HTTP_200_OK,
         )
 
@@ -19484,7 +19595,8 @@ class UploadLandmarksView(APIView):
     # Adding a new derivative file? Write it from this method (or a helper it calls)
     # with an atomic_* helper; if it lands in another subject, add that subject to
     # the list the decorator resolves.
-    @crash_safe_view('upload_landmarks', lambda request: request_subjects(request, 'filename'))
+    @crash_safe_view('upload_landmarks', lambda request: request_subjects(request, 'filename'),
+                     precheck=marketLink.landmark_lock_precheck('filename'))
     def post(self, request, *args, **kwargs):
         try:
             directory = request.data.get('directory')
@@ -19505,6 +19617,10 @@ class UploadLandmarksView(APIView):
                 scheme_id = resolve_request_scheme(request, directory)
             except LandmarkSchemeError as exc:
                 return scheme_error_response(exc)
+            # A Marketplace atlas keeps the landmarks it was published with (marketLink.py).
+            _market_lock = marketLink.subject_landmark_lock(directory, filename, scheme_id)
+            if _market_lock:
+                return marketLink.locked_response(_market_lock)
 
             print(f"Processing landmark upload for {filename}, edit: {edit}, action: {action}, scheme: {scheme_id}")
 
@@ -20033,7 +20149,9 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
                     json_path = os.path.join(directory, "extracted", file, f"{file}.json")
                     with open(json_path, 'r') as jf:
                         metadata = json.load(jf)
-                        if metadata.get('faulty', False):
+                        # A Marketplace atlas keeps its own landmarks (marketLink.py):
+                        # skipped as a target, exactly like a faulty scan.
+                        if metadata.get('faulty', False) or marketLink.landmarks_locked(metadata, scheme_id):
                             faulty_files.append(file)
 
             # list all _landmarks.json in the atlas folder
@@ -20561,7 +20679,9 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
                     json_path = os.path.join(directory, "extracted", file, f"{file}.json")
                     with open(json_path, 'r') as jf:
                         metadata = json.load(jf)
-                        if metadata.get('faulty', False):
+                        # A Marketplace atlas keeps its own landmarks (marketLink.py):
+                        # skipped as a target, exactly like a faulty scan.
+                        if metadata.get('faulty', False) or marketLink.landmarks_locked(metadata, scheme_id):
                             faulty_files.append(file)
 
             # Load all the folder names inside the extracted folder
@@ -21013,6 +21133,10 @@ class TransferLandmarksView(MeshElasticRegistrationMixin, APIView):
         # ------------------------ Landmarks from Selected Subject to Reference ------------------------
         elif transferType == "subject-to-reference":
             print(f"Transferring landmarks from selected subject to reference {reference}")
+            # The reference is a Marketplace atlas: its landmarks are fixed (marketLink.py).
+            _market_lock = marketLink.subject_landmark_lock(directory, reference, scheme_id)
+            if _market_lock:
+                return marketLink.locked_response(_market_lock)
 
             if not current_subject:
                 return Response(
@@ -23176,7 +23300,8 @@ class SnapToMeshView(APIView):
     # Adding a new derivative file? Write it from this method (or a helper it calls)
     # with an atomic_* helper; if it lands in another subject, add that subject to
     # the list the decorator resolves.
-    @crash_safe_view('snap_to_mesh', lambda request: request_subjects(request, 'filename'))
+    @crash_safe_view('snap_to_mesh', lambda request: request_subjects(request, 'filename'),
+                     precheck=marketLink.landmark_lock_precheck('filename'))
     def post(self, request):
         directory = request.data.get('directory')
         filename = request.data.get('filename')
@@ -23192,6 +23317,10 @@ class SnapToMeshView(APIView):
             scheme_id = resolve_request_scheme(request, directory)
         except LandmarkSchemeError as exc:
             return scheme_error_response(exc)
+        # A Marketplace atlas keeps the landmarks it was published with (marketLink.py).
+        _market_lock = marketLink.subject_landmark_lock(directory, filename, scheme_id)
+        if _market_lock:
+            return marketLink.locked_response(_market_lock)
 
         print(f"Snapping landmarks to mesh for {filename} with edit {edit} (use_outer_shell={use_outer_shell}, scheme={scheme_id})")
 
@@ -23300,111 +23429,26 @@ class SnapToMeshView(APIView):
         return Response({'message': 'Landmarks snapped to mesh successfully'}, status=status.HTTP_200_OK)
 
 class MemoryMonitorView(APIView):
-    # Class variable to track the current monitoring thread
-    _monitor_thread = None
-    _stop_event = None
-    
+    """Computer Monitor panel (formerly Memory Monitor; URL kept): POST starts the sampler
+    process, DELETE releases it. All measuring happens in pipeline/computerMonitorWorker.py
+    at low priority; readings reach the panel over ws/memory/ (consumers.MemoryConsumer).
+    Both calls return at once: nothing here waits for a reading."""
+
     def post(self, request):
-        # Stop any existing monitoring thread
-        if self.__class__._monitor_thread and self.__class__._monitor_thread.is_alive():
-            self.__class__._stop_event.set()
-            self.__class__._monitor_thread.join(timeout=1.0)
-            
-        # Create a new stop event
-        self.__class__._stop_event = threading.Event()
-        
-        # Detect platform and check swap availability
-        is_linux = platform.system().lower() == 'linux'
-        has_swap = False
-        swap_total = 0
-        
-        if is_linux:
-            try:
-                swap_info = psutil.swap_memory()
-                has_swap = swap_info.total > 0
-                swap_total = swap_info.total
-                print(f"Linux detected. Swap available: {has_swap}, Total swap: {swap_total / (1024**3):.2f} GB")
-            except Exception as e:
-                print(f"Error checking swap memory: {e}")
-                has_swap = False
-        
-        # Start a thread to monitor the memory usage
-        def monitor_memory(stop_event):
-            while not stop_event.is_set():
-                channel_layer = get_channel_layer()
+        from . import computerMonitor
 
-                # Get memory usage of the current app process
-                current_process = psutil.Process()
-                # Aurora's own memory includes its ANTs worker processes (antsWorker.py).
-                app_memory_usage = current_process.memory_info().rss + antsWorker.worker_memory_bytes()
-
-                # Get total system memory and used memory
-                system_memory_info = psutil.virtual_memory()
-                system_memory_usage = system_memory_info.used - app_memory_usage
-
-                # Initialize swap data
-                swap_memory_usage = 0
-                
-                # Get swap usage for Linux systems
-                if is_linux and has_swap:
-                    try:
-                        swap_info = psutil.swap_memory()
-                        swap_memory_usage = swap_info.used
-                    except Exception as e:
-                        print(f"Error reading swap memory: {e}")
-                        swap_memory_usage = 0
-                        # TODO: Add Windows virtual memory support
-                        # TODO: Add macOS swap support (if different from Linux)
-
-                # Send data to frontend via WebSocket
-                async_to_sync(channel_layer.group_send)(
-                    'memory_group',
-                    {
-                        'type': 'send_memory',
-                        'app_memory_usage': app_memory_usage / (1024**3),
-                        'system_memory_usage': system_memory_usage / (1024**3),
-                        'swap_memory_usage': swap_memory_usage / (1024**3),
-                        'has_swap': is_linux and has_swap,
-                    }
-                )
-                time.sleep(1)
-                
-        # Start the thread
-        self.__class__._monitor_thread = threading.Thread(
-            target=monitor_memory, 
-            args=(self.__class__._stop_event,),
-            daemon=True  # Make thread a daemon so it doesn't block app shutdown
-        )
-        self.__class__._monitor_thread.start()
-
-        # Get and return the total memory capacity of the server
-        memory_capacity = psutil.virtual_memory().total
-        
-        # Prepare response data
-        response_data = {
-            'message': 'Memory monitor running', 
-            'max_memory_gb': memory_capacity / (1024**3),
-            'has_swap': is_linux and has_swap
-        }
-        
-        if is_linux and has_swap:
-            response_data['max_swap_gb'] = swap_total / (1024**3)
-        
-        print("Memory Capacity: {:.2f} GB".format(memory_capacity / (1024**3)))
-        if is_linux and has_swap:
-            print("Swap Capacity: {:.2f} GB".format(swap_total / (1024**3)))
-            
-        return Response(response_data, status=status.HTTP_200_OK)
+        if not computerMonitor.start():
+            return Response({'message': 'Computer monitor could not start'},
+                            status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        return Response({'message': 'Computer monitor running'}, status=status.HTTP_200_OK)
 
     def delete(self, request):
-        if self.__class__._monitor_thread and self.__class__._monitor_thread.is_alive():
-            self.__class__._stop_event.set()
-            self.__class__._monitor_thread.join(timeout=1.0)
+        from . import computerMonitor
 
-        self.__class__._monitor_thread = None
-        self.__class__._stop_event = None
-
-        return Response({'message': 'Memory monitor stopped'}, status=status.HTTP_200_OK)
+        # Another tab or network member may still be watching: the sampler then keeps
+        # running, and stops by itself once the last panel has gone.
+        computerMonitor.stop(force=False)
+        return Response({'message': 'Computer monitor released'}, status=status.HTTP_200_OK)
 
 
 class SaveGuidepointsView(APIView):
@@ -24057,7 +24101,8 @@ class SaveLandmarkGuidepointsView(APIView):
     # Adding a new derivative file? Write it from this method (or a helper it calls)
     # with an atomic_* helper; if it lands in another subject, add that subject to
     # the list the decorator resolves.
-    @crash_safe_view('save_landmark_guidepoints', lambda request: request_subjects(request, 'filename'))
+    @crash_safe_view('save_landmark_guidepoints', lambda request: request_subjects(request, 'filename'),
+                     precheck=marketLink.landmark_lock_precheck('filename'))
     def post(self, request):
         directory = request.data.get('directory')
         filename = request.data.get('filename')
@@ -24080,6 +24125,10 @@ class SaveLandmarkGuidepointsView(APIView):
             scheme_id = resolve_request_scheme(request, directory)
         except LandmarkSchemeError as exc:
             return scheme_error_response(exc)
+        # A Marketplace atlas keeps the landmarks it was published with (marketLink.py).
+        _market_lock = marketLink.subject_landmark_lock(directory, filename, scheme_id)
+        if _market_lock:
+            return marketLink.locked_response(_market_lock)
 
         if filename == "atlas":
             root_path = "atlas"

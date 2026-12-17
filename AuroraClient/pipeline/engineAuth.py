@@ -762,9 +762,58 @@ class EngineSessionMiddleware:
         except Exception as exc:  # noqa: BLE001 - recorded, then raised as before
             error = f"{type(exc).__name__}: {exc}"
             raise
+        except BaseException:
+            # The browser went away while the view ran (page reload, tab closed): Django
+            # cancels the request and, once the view thread is done, the cancellation
+            # surfaces here instead of the response. The view itself finished; its real
+            # outcome was kept by ViewOutcomeMiddleware. Without it the job history said
+            # "Request failed (500)" for work that had completed (batch clean mesh,
+            # 2026-12-09), and a tab reattached to the job showed that as an error.
+            outcome = getattr(request, "_aurora_view_outcome", None)
+            if outcome is not None:
+                status_code, error = outcome
+            raise
         finally:
             engineActivity.request_finished(
                 token, status_code, error or getattr(request, "_aurora_exception", ""))
+
+
+class ViewOutcomeMiddleware:
+    """Keep each view's own outcome (status, error message) on the request, for the job
+    history (EngineSessionMiddleware above).
+
+    Why a view hook and not the response: when the browser leaves during a long request,
+    Django cancels it, and the finished view's response never travels back through the
+    middleware; a cancellation does instead. This hook runs the view itself, in the same
+    worker thread Django would use (process_view of a sync middleware runs there), so the
+    outcome is recorded the moment the view returns, cancelled or not.
+
+    Last in MIDDLEWARE, so every other process_view (CSRF etc.) has run before. Only
+    state-changing requests (where jobs live) and only sync views; everything else, and
+    an exception from the view, goes exactly as before (no project middleware has a
+    process_exception hook; an uncaught error still becomes Django's 500).
+    """
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        return self.get_response(request)
+
+    def process_view(self, request, view_func, view_args, view_kwargs):
+        if request.method in SAFE_METHODS or getattr(request, "aurora_session", None) is None:
+            return None
+        import inspect
+        if inspect.iscoroutinefunction(view_func):
+            return None
+        response = view_func(request, *view_args, **view_kwargs)
+        try:
+            status_code = getattr(response, "status_code", 200)
+            request._aurora_view_outcome = (
+                status_code, _response_error(response) if status_code >= 400 else "")
+        except Exception:  # noqa: BLE001 - bookkeeping must never change the response
+            pass
+        return response
 
 
 def _response_error(response) -> str:

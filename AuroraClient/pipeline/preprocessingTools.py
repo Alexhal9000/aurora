@@ -94,7 +94,7 @@ from multiprocessing import shared_memory
 import math
 import threading
 from multiprocessing import Manager
-from .meshGridTools import patch_subject_json
+from .meshGridTools import patch_subject_json, append_mesh_cleanup_history
 from .registrationTools import RegistrationTools
 from .coordinateFrames import (
     is_preserved_mesh_metadata,
@@ -124,42 +124,24 @@ from .backgroundOffsetEstimation import (
 
 
 def cleanup_memory():
+    """Free memory between the steps of a batch tool and log the system's memory use.
+
+    Garbage collection plus glibc malloc_trim (see _release_scan_memory). Until 2026-12-11
+    this also ran os.sync(), tried to drop the system's file cache and slept 3 s on every
+    call, i.e. several idle seconds per scan in every batch tool that calls it (remove
+    background, histogram matching, batch clean mesh, edge detection, ...). None of that
+    frees memory for the next step: arrays are released as soon as nothing refers to them,
+    the file cache is given up by the system on demand (dropping it only makes the next
+    scan's read slower), and the atomic_* writers fsync the files they write. Results are
+    not affected; only the wait is gone.
+    """
     # --- memory cleanup ---
-    def get_var_size(var):
-        if isinstance(var, np.ndarray):
-            return var.nbytes
-        return sys.getsizeof(var)
-
-    def force_memory_cleanup():
-        # Force multiple garbage collection passes
-        for _ in range(3):
-            gc.collect()
-        
-        # Try to release memory back to the system
-        if hasattr(gc, 'collect'):
-            gc.collect()
-        if hasattr(os, 'sync'):
-            os.sync()
-        
-        # On Linux systems, try to release memory more aggressively
-        if sys.platform.startswith('linux'):
-            try:
-                with open('/proc/sys/vm/drop_caches', 'w') as f:
-                    f.write('1')
-            except:
-                pass
-
-        # Sleep briefly to allow OS to reclaim memory
-        time.sleep(3)
-
     # Log memory usage before cleanup
     total_memory_before = psutil.virtual_memory().used
     print(f"Total memory usage before cleanup: {total_memory_before / (1024 ** 3):.2f} GB")
 
-    
-
-    # Force aggressive cleanup
-    force_memory_cleanup()
+    # Collect garbage and hand freed heap back to the OS
+    _release_scan_memory()
 
     # Total memory usage after cleanup
     total_memory_after = psutil.virtual_memory().used
@@ -953,6 +935,8 @@ class CleanupMeshView(APIView):
                 **beta_cleanup_settings,
             )
             write_subject_json_settings(json_path, 'mesh_cleanup_settings', cleanup_settings, metadata=json_metadata)
+            # Per-edit record so repeated Clean mesh steps are reported one by one.
+            append_mesh_cleanup_history(json_path, output_path, cleanup_settings, metadata=json_metadata, origin='panel')
         except Exception as meta_err:
             print(f"Warning: could not save mesh_cleanup_settings: {meta_err}")
 
@@ -1450,6 +1434,7 @@ class ApplyCleanupRemovalMaskView(APIView):
                     mask_affine,
                     edit_suffix,
                     cleanup_settings=source_cleanup_settings,
+                    source_name=source_filename or None,
                 )
                 if result['status'] == 'success':
                     if linked_op:
@@ -1491,6 +1476,7 @@ class ApplyCleanupRemovalMaskView(APIView):
         mask_affine,
         edit_suffix='cleaned',
         cleanup_settings=None,
+        source_name=None,
     ):
         """Apply removal mask to a single target scan."""
         # Skip preserved meshes
@@ -1607,6 +1593,10 @@ class ApplyCleanupRemovalMaskView(APIView):
             try:
                 write_subject_json_settings(
                     json_path, 'mesh_cleanup_settings', cleanup_settings, metadata=target_metadata
+                )
+                append_mesh_cleanup_history(
+                    json_path, output_path, cleanup_settings, metadata=target_metadata,
+                    origin='linked_replay', linked_source=source_name,
                 )
             except Exception as meta_err:
                 print(f"  Warning: could not save mesh_cleanup_settings for {target_name}: {meta_err}")
@@ -2537,9 +2527,13 @@ class ApplyThresholdView(APIView):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
+        # A Marketplace atlas keeps its published threshold (marketLink.py): it can be the
+        # reference the others are aligned to, but is never a target.
+        from .marketLink import threshold_locked as _market_threshold_locked
         scan_names = [
             scan_name for scan_name in voxel_scan_names
             if not has_elastic_registration(scan_name, directory)
+            and not _market_threshold_locked(metadata_by_scan.get(scan_name))
         ]
 
         if reference in scan_names:
@@ -2559,6 +2553,11 @@ class ApplyThresholdView(APIView):
             if selectedScan in scan_names:
                 scan_names = [selectedScan]
                 print(f"Filtering to apply threshold only to current scan: {selectedScan}")
+            elif _market_threshold_locked(selected_metadata):
+                # The current scan is a Marketplace atlas: say why (same 409 as the other
+                # threshold tools) instead of "not an eligible voxel-based scan".
+                from .marketLink import THRESHOLD_LOCKED_MESSAGE, locked_response
+                return locked_response(THRESHOLD_LOCKED_MESSAGE)
             else:
                 return Response(
                     {"status": "error", "message": f"Selected scan '{selectedScan}' is not an eligible voxel-based scan for thresholding"},
@@ -4216,6 +4215,7 @@ class BatchCleanupMeshView(APIView):
         mask_affine,
         threshold,
         cleanup_settings=None,
+        source_name=None,
     ):
         """
         Apply a removal mask to a same-shape linked sibling scan.
@@ -4330,6 +4330,10 @@ class BatchCleanupMeshView(APIView):
             try:
                 write_subject_json_settings(
                     json_path, 'mesh_cleanup_settings', cleanup_settings, metadata=sibling_metadata
+                )
+                append_mesh_cleanup_history(
+                    json_path, output_path, cleanup_settings, metadata=sibling_metadata,
+                    origin='linked_replay', linked_source=source_name,
                 )
             except Exception as meta_err:
                 print(f"  Warning: could not save mesh_cleanup_settings for {sibling_name}: {meta_err}")
@@ -4676,6 +4680,9 @@ class BatchCleanupMeshView(APIView):
                         write_subject_json_settings(
                             json_path, 'mesh_cleanup_settings', performed_settings, metadata=json_metadata
                         )
+                        append_mesh_cleanup_history(
+                            json_path, output_path, performed_settings, metadata=json_metadata, origin='batch'
+                        )
                     except Exception as meta_err:
                         print(f"Warning: could not save mesh_cleanup_settings for {scan_name}: {meta_err}")
 
@@ -4781,6 +4788,7 @@ class BatchCleanupMeshView(APIView):
                                             nifti_img.affine,
                                             threshold,
                                             cleanup_settings={**voxel_cleanup_settings, **scan_neck_settings},
+                                            source_name=scan_name,
                                         )
                                         sib_top_after = latest_edit_stem_any(directory, sibling_name)
                                         if cleanup_op and sib_top_after != sib_top_before:
@@ -5380,6 +5388,14 @@ class SaveThresholdValuesView(APIView):
         
         for scan_name, scan_values in values.items():
             try:
+                # A Marketplace atlas keeps its published threshold (marketLink.py): refused
+                # before its transaction opens (nothing to roll back or rewrite).
+                if 'threshold' in scan_values:
+                    from .marketLink import subject_threshold_lock
+                    _market_lock = subject_threshold_lock(directory, scan_name)
+                    if _market_lock:
+                        errors.append(f"{scan_name}: {_market_lock}")
+                        continue
                 # Path to the scan's metadata JSON file
                 # CRASH-SAFE PROTOCOL (see pipeline/crashSafety.py): everything written for this
                 # subject is one transaction. A crash or an exception rolls back only this subject;
@@ -5396,6 +5412,13 @@ class SaveThresholdValuesView(APIView):
                     with open(json_path, 'r') as jf:
                         metadata = json.load(jf)
                 
+                    # A Marketplace atlas keeps its published threshold (marketLink.py).
+                    if 'threshold' in scan_values:
+                        from .marketLink import THRESHOLD_LOCKED_MESSAGE, threshold_locked
+                        if threshold_locked(metadata):
+                            errors.append(f"{scan_name}: {THRESHOLD_LOCKED_MESSAGE}")
+                            continue
+
                     # Update threshold value if provided
                     if 'threshold' in scan_values:
                         # Per-edit thresholds: only the newest edit takes the new value;

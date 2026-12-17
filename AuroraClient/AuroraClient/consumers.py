@@ -61,25 +61,38 @@ class FoundationDownloadConsumer(AsyncWebsocketConsumer):
 
 
 class MemoryConsumer(AsyncWebsocketConsumer):
+    """Computer Monitor panel (ui memoryMonitor -> computerMonitor.js). Readings come from
+    the sampler process (pipeline/computerMonitor.py) as ready-made JSON and are sent on
+    unchanged. The panel sends {"detail": true} every few seconds while a detail view is
+    open; the sampler stops by itself once no panel has been connected for a while."""
+
     async def connect(self):
+        from pipeline import computerMonitor
+
         await self.accept()
         await self.channel_layer.group_add('memory_group', self.channel_name)
-    
+        latest = computerMonitor.listener_joined()
+        if latest:
+            await self.send(text_data=latest)
+
     async def disconnect(self, close_code):
+        from pipeline import computerMonitor
+
+        computerMonitor.listener_left()
         await self.channel_layer.group_discard('memory_group', self.channel_name)
-    
+
+    async def receive(self, text_data=None, bytes_data=None):
+        from pipeline import computerMonitor
+
+        try:
+            message = json.loads(text_data or '{}')
+        except ValueError:
+            return
+        if isinstance(message, dict) and message.get('detail'):
+            computerMonitor.request_detail()
+
     async def send_memory(self, event):
-        response_data = {
-            'program_memory_gb': event['app_memory_usage'],
-            'system_memory_gb': event['system_memory_usage'],
-        }
-        
-        # Include swap memory data if available
-        if event.get('has_swap', False):
-            response_data['swap_memory_gb'] = event['swap_memory_usage']
-            response_data['has_swap'] = True
-        else:
-            response_data['has_swap'] = False
-            
-        await self.send(text_data=json.dumps(response_data))
+        raw = event.get('raw')
+        if raw:
+            await self.send(text_data=raw)
         

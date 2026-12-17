@@ -37,6 +37,7 @@ the serial loop already differed.
 from __future__ import annotations
 
 import os
+import threading
 import time
 
 import numpy as np
@@ -45,9 +46,37 @@ import numpy as np
 # own share of the cores in _init_worker so N workers do not each use every core.
 _NN_WORKERS = -1
 
-# Hard cap on worker processes: every worker imports Open3D (~300 MB resident each), and
-# 10 workers run the 40 tries in 4 even rounds; more would add memory for little gain.
-_MAX_WORKERS = 10
+# ALPACA's RANSAC tries per subject (ALPACA._align_landmarks_to_mesh_impl, n_ransac_attempts).
+ALPACA_TRIES = 40
+
+
+def spare_threads(logical):
+    """Logical CPUs left to everything else (the engine, the system, the next subject's
+    preparation of the next subject): 2 from 16 up, 1 from 6 up."""
+    if logical >= 16:
+        return 2
+    if logical >= 6:
+        return 1
+    return 0
+
+
+def even_rounds(n_tasks, most):
+    """The fewest workers (at most `most`) that still finish n_tasks in the fewest rounds:
+    the tries run in equal rounds instead of a full round and a mostly idle last one
+    (40 tries: 30 workers would take 2 rounds, like 20; 20 use less memory and leave the
+    other cores free)."""
+    n_tasks = max(1, int(n_tasks))
+    most = max(1, min(int(most), n_tasks))
+    rounds = -(-n_tasks // most)
+    return -(-n_tasks // rounds)
+
+
+def cpu_workers(n_tasks, logical=None):
+    """Workers for n_tasks tries when memory is no limit: one per logical CPU (a few left
+    free), in even rounds. 32 logical CPUs: 20 workers (2 rounds of 40 tries); 16: 14 (3);
+    12: 10 (4); 8: 7 (6); 4: 4 (10)."""
+    logical = int(logical or os.cpu_count() or 1)
+    return even_rounds(n_tasks, max(1, logical - spare_threads(logical)))
 # Rough resident memory per worker (Python + NumPy + SciPy + Open3D + clouds), used only to
 # keep the pool small on machines that are short of free RAM. This is the floor for small
 # clouds; plan_pool adds the per-point cost below for large ones.
@@ -352,15 +381,102 @@ def plan_pool(n_tasks, n_points=0):
     return workers, threads
 
 
+# ---------------------------------------------------------------------------
+# A pool kept between the subjects of one batch
+# ---------------------------------------------------------------------------
+# Starting a pool costs every worker an Open3D import; a batch that aligns many subjects
+# paid it once per subject. With keep_pool=True (run_ransac_attempts) the pool of one
+# subject is handed to the next one. It is reused only when the next plan asks for the
+# same workers x threads (the threads are fixed when a worker starts), by one alignment
+# at a time, and it never outlives its use by long: the batch closes it when it ends
+# (shutdown_kept_pool), an idle timer closes it otherwise, and its workers end with the
+# engine like every other worker (pipeline/workerGuard.py).
+_KEPT_POOL_IDLE_SECONDS = 120
+_kept_lock = threading.Lock()
+_kept = {"pool": None, "key": None, "busy": False, "timer": None}
+
+
+def _cancel_kept_timer():
+    timer, _kept["timer"] = _kept["timer"], None
+    if timer is not None:
+        timer.cancel()
+
+
+def _kept_idle_workers():
+    """Workers of the kept pool when no alignment is using it (their resting memory is
+    part of what a new plan may count on), else 0."""
+    with _kept_lock:
+        if _kept["pool"] is not None and not _kept["busy"]:
+            return int(_kept["key"][0])
+    return 0
+
+
+def _take_kept_pool(workers, threads):
+    """The kept pool, if it is free and was started as workers x threads; None otherwise.
+    A free kept pool of another size is closed here (the caller starts the right one)."""
+    stale = None
+    with _kept_lock:
+        _cancel_kept_timer()
+        if _kept["pool"] is None or _kept["busy"]:
+            return None
+        if _kept["key"] == (workers, threads):
+            _kept["busy"] = True
+            return _kept["pool"]
+        stale, _kept["pool"], _kept["key"] = _kept["pool"], None, None
+    stale.shutdown(wait=True, cancel_futures=True)
+    return None
+
+
+def _give_kept_pool(pool, workers, threads):
+    """Keep `pool` (healthy, just used) for the next subject. False when another pool is
+    already kept (two alignments at once): the caller closes its own as before."""
+    with _kept_lock:
+        if _kept["pool"] is not None and _kept["pool"] is not pool:
+            return False
+        _cancel_kept_timer()
+        _kept.update(pool=pool, key=(workers, threads), busy=False)
+        timer = threading.Timer(_KEPT_POOL_IDLE_SECONDS, shutdown_kept_pool)
+        timer.daemon = True
+        _kept["timer"] = timer
+        timer.start()
+    return True
+
+
+def _drop_kept_pool(pool):
+    """Forget `pool` if it is the kept one (it broke, or its caller is closing it)."""
+    with _kept_lock:
+        if _kept["pool"] is pool:
+            _cancel_kept_timer()
+            _kept.update(pool=None, key=None, busy=False)
+
+
+def shutdown_kept_pool():
+    """Close the kept pool: the end of a batch, or the idle timer. A pool that an
+    alignment is using right now is left alone; that alignment hands it back when its
+    tries are done and the idle timer closes it then."""
+    with _kept_lock:
+        if _kept["pool"] is None or _kept["busy"]:
+            return
+        _cancel_kept_timer()
+        pool, _kept["pool"], _kept["key"] = _kept["pool"], None, None
+    pool.shutdown(wait=False, cancel_futures=True)
+
+
 def _tries(n):
     return f"{n} RANSAC {'try' if n == 1 else 'tries'}"
 
 
-def plan_pool_with_tier(n_tasks, n_points=0):
+def plan_pool_with_tier(n_tasks, n_points=0, promised_bytes=0):
     """(workers, threads_per_worker, tier) for n_tasks tries on this machine.
 
-    One worker per logical core, capped by _MAX_WORKERS, by free RAM, and by n_tasks; the
-    cores are split evenly between workers (OpenMP threads per worker). n_points is the
+    promised_bytes: memory the caller's governed batch already holds for this pool (its
+    promise counts as used in the governor's reading of free memory, so it is given back
+    here; never beyond what is really free). 0 for a caller without such a promise.
+
+    One worker per logical core (a few left free, spare_threads), capped by free RAM and
+    by n_tasks, then evened out so the tries run in equal rounds (cpu_workers,
+    even_rounds); the cores are split evenly between workers (OpenMP threads per worker).
+    Until 2.0.3 the count was capped at 10 (4 rounds of 40 tries on any larger machine). n_points is the
     number of points one try works on (source + target clouds): each worker's RAM estimate
     grows with it, so a dense subject gets fewer workers instead of running the machine out
     of memory (with a fixed 0.5 GB estimate, 10 workers on a 200k-point subject needed
@@ -378,8 +494,9 @@ def plan_pool_with_tier(n_tasks, n_points=0):
     Only speed differs between levels: every try runs the same code on the same inputs.
     """
     logical = os.cpu_count() or 1
-    # What the cores, the hard cap and the number of tries would allow if RAM were no limit.
-    wanted = max(1, min(_MAX_WORKERS, logical, n_tasks))
+    usable = max(1, logical - spare_threads(logical))
+    # What the cores and the number of tries would allow if RAM were no limit.
+    wanted = cpu_workers(n_tasks, logical)
     memory = None
     forced = os.environ.get("AURORA_ALPACA_WORKERS", "").strip()
     if forced:
@@ -391,7 +508,7 @@ def plan_pool_with_tier(n_tasks, n_points=0):
         level = _TIER_GENEROUS if workers > 1 or n_tasks <= 1 else _TIER_LIMITED
         why = "forced by AURORA_ALPACA_WORKERS"
     else:
-        workers = min(_MAX_WORKERS, logical)
+        workers = wanted
         try:
             import psutil
             free_gb = psutil.virtual_memory().available / 1e9
@@ -400,9 +517,17 @@ def plan_pool_with_tier(n_tasks, n_points=0):
                 from pipeline import resourceGovernor
                 memory = resourceGovernor.host_memory()
                 if memory is not None:
-                    free_gb = memory["available"] / 1e9
+                    available = memory["available"]
+                    if promised_bytes and promised_bytes > 0:
+                        really_free = resourceGovernor.memory_now()
+                        if really_free is not None:
+                            available = min(really_free["available"], available + promised_bytes)
+                    free_gb = available / 1e9
             except Exception:  # noqa: BLE001 - the plain reading above stands
                 pass
+            # A kept pool's resting workers already hold their base memory: it is part
+            # of what this plan's workers will use, not memory taken from them.
+            free_gb += _kept_idle_workers() * _WORKER_BASE_RAM_GB
             worker_gb = max(_WORKER_RAM_GB,
                             _WORKER_BASE_RAM_GB + n_points * _WORKER_RAM_BYTES_PER_POINT / 1e9)
             # Keep one worker's worth free for the engine itself (as before).
@@ -412,10 +537,13 @@ def plan_pool_with_tier(n_tasks, n_points=0):
                       f"{ram_fit} fit in {free_gb:.1f} GB free RAM")
         except Exception:
             memory = "free RAM could not be read"
-        workers = max(1, min(workers, n_tasks))
+        workers = even_rounds(n_tasks, max(1, min(workers, n_tasks)))
         if workers >= wanted:
             if wanted > 1:
-                level, why = _TIER_GENEROUS, f"{logical} logical CPUs, at most {_MAX_WORKERS} at once"
+                rounds = -(-max(1, n_tasks) // wanted)
+                level, why = _TIER_GENEROUS, (f"{logical} logical CPUs, {rounds} even round"
+                                              f"{'s' if rounds != 1 else ''}, "
+                                              f"{spare_threads(logical)} left free")
             elif n_tasks <= 1:
                 level, why = _TIER_GENEROUS, "1 try to run"
             else:
@@ -424,7 +552,7 @@ def plan_pool_with_tier(n_tasks, n_points=0):
             level, why = _TIER_STANDARD, f"RAM-limited below {wanted}"
         else:
             level, why = _TIER_LIMITED, "RAM allows only one"
-    threads = max(1, logical // workers)
+    threads = max(1, usable // workers)
     details = f"{why}; {memory}" if memory else why
     tier = {"level": level, "reason": f"{_tries(workers)} at a time ({details})"}
     return workers, threads, tier
@@ -443,8 +571,14 @@ def _report_tier(tier, on_resource_tier):
 
 
 def run_ransac_attempts(source_points, target_points, plans, max_iteration, confidence,
-                        on_result=None, on_resource_tier=None):
+                        on_result=None, on_resource_tier=None, keep_pool=False,
+                        promised_bytes=0):
     """Run every try in plans and return their results in plan order.
+
+    keep_pool: hand the worker pool to the next call instead of closing it (a batch of
+    subjects; see "A pool kept between the subjects of one batch" above). The caller
+    ends the batch with shutdown_kept_pool(). promised_bytes: see plan_pool_with_tier.
+    Neither changes a try.
 
     on_result(plan, result) is called in plan order as results become available (the
     caller prints each try's log there, so the log keeps its serial order).
@@ -456,7 +590,8 @@ def run_ransac_attempts(source_points, target_points, plans, max_iteration, conf
     target_points = np.ascontiguousarray(target_points, dtype=np.float64)
     results = [None] * len(plans)
     workers, threads, tier = plan_pool_with_tier(len(plans),
-                                                 len(source_points) + len(target_points))
+                                                 len(source_points) + len(target_points),
+                                                 promised_bytes)
     _report_tier(tier, on_resource_tier)
 
     def _done(i, result):
@@ -470,24 +605,46 @@ def run_ransac_attempts(source_points, target_points, plans, max_iteration, conf
         from concurrent.futures import ProcessPoolExecutor
         from concurrent.futures.process import BrokenProcessPool
 
-        print(
-            f"[ALPACA] running {len(plans)} RANSAC tries in {workers} worker processes "
-            f"x {threads} threads ({os.cpu_count()} logical CPUs)",
-            flush=True,
-        )
         t0 = time.perf_counter()
+        args = [(source_points, target_points, plan, max_iteration, confidence)
+                for plan in plans]
         try:
-            with ProcessPoolExecutor(
-                max_workers=workers,
-                mp_context=multiprocessing.get_context("spawn"),
-                initializer=_init_worker,
-                initargs=(threads,),
-            ) as executor:
-                args = [(source_points, target_points, plan, max_iteration, confidence)
-                        for plan in plans]
-                for result in executor.map(_worker_task, args):
-                    _done(next_i, result)
-                    next_i += 1
+            # A kept pool that broke while it rested (a worker ended) fails at once, before
+            # any try ran: it is replaced by a new pool, once. Every other failure is
+            # handled as before (the remaining tries run serially).
+            for last_chance in (False, True):
+                executor = _take_kept_pool(workers, threads) if keep_pool else None
+                reused = executor is not None
+                if executor is None:
+                    executor = ProcessPoolExecutor(
+                        max_workers=workers,
+                        mp_context=multiprocessing.get_context("spawn"),
+                        initializer=_init_worker,
+                        initargs=(threads,),
+                    )
+                print(
+                    f"[ALPACA] running {len(plans)} RANSAC tries in {workers} worker processes "
+                    f"x {threads} threads ({os.cpu_count()} logical CPUs"
+                    f"{'; workers kept from the previous subject' if reused else ''})",
+                    flush=True,
+                )
+                finished = False
+                try:
+                    for result in executor.map(_worker_task, args):
+                        _done(next_i, result)
+                        next_i += 1
+                    finished = True
+                except BrokenProcessPool:
+                    if not (reused and next_i == 0 and not last_chance):
+                        raise
+                    print("[ALPACA] the kept worker pool had stopped; starting a new one.",
+                          flush=True)
+                finally:
+                    if not (finished and keep_pool and _give_kept_pool(executor, workers, threads)):
+                        _drop_kept_pool(executor)
+                        executor.shutdown(wait=True)
+                if finished:
+                    break
             print(f"[ALPACA] {len(plans)} RANSAC tries finished in "
                   f"{time.perf_counter() - t0:.1f} s", flush=True)
         except (BrokenProcessPool, OSError, RuntimeError, MemoryError) as e:

@@ -142,6 +142,9 @@ MIDDLEWARE = [
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
+    # Last: runs the view itself so its outcome reaches the job history even when the
+    # browser left mid-request (pipeline/engineAuth.py, ViewOutcomeMiddleware).
+    'pipeline.engineAuth.ViewOutcomeMiddleware',
 ]
 
 # People opening a shared server from another computer stay inside its shared folders

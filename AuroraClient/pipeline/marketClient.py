@@ -49,7 +49,7 @@ from .aiModels.foundation_download import DownloadError, normalize_lab_origin
 from .atlas_paths import REFERENCE_ATLAS_SUBJECT, reference_atlas_dir
 from .editThresholds import resolve_edit_threshold
 # Landmark schemes: which of the project's landmark sets is offered / uploaded.
-from .landmarkSchemes import MAIN_SCHEME_ID, landmarks_filename, list_schemes, scheme_exists
+from .landmarkSchemes import MAIN_SCHEME_ID, landmarks_filename, list_schemes, scheme_exists, scheme_name
 
 logger = logging.getLogger(__name__)
 
@@ -520,6 +520,9 @@ def start_upload(request_body: dict, scheme_id: str = MAIN_SCHEME_ID):
             "num_landmarks": count,
             "definitions": entry.get("definitions") or [],
             "replaces": entry.get("replaces") or None,
+            # The scheme (code + name) travels with the set, so "Download and add to
+            # current project" can restore the same schemes (marketProjectImport.py).
+            "scheme": {"id": set_scheme, "name": scheme_name(directory, set_scheme)},
         })
     _start_job("upload", _upload_job, token, origin, payload, sources, pages)
 
@@ -747,6 +750,55 @@ def library() -> List[dict]:
             "files": sorted(manifest.get("files", {})),
         })
     return items
+
+
+# Files that are already compressed are stored as-is in the zip (deflating them again only
+# costs time); the small JSON / signature files are deflated.
+_ZIP_STORED_SUFFIXES = (".gz", ".png", ".pdf")
+LIBRARY_ZIP_MAX_ITEMS = 50
+
+
+def _zip_folder_name(title: str, item_uuid: str) -> str:
+    """Readable, filesystem-safe folder name inside the zip: '<title>_<first 8 of uuid>'."""
+    safe = re.sub(r"[^A-Za-z0-9._ -]+", "_", title or "item").strip(" ._") or "item"
+    return f"{safe[:60]}_{item_uuid[:8]}"
+
+
+def library_zip(item_uuids: List[str]):
+    """Anonymous temporary file holding a zip of downloaded items (Browse > Download all).
+
+    Each item becomes one folder with exactly the verified files kept in the library
+    (data, report, preview, manifest.json and manifest.sig, so the signature can still be
+    checked later). Only names from the published set are read and symlinks are skipped.
+    The caller streams the file; it is deleted when closed (tempfile.TemporaryFile).
+    Raises MarketError if any item is not in the library.
+    """
+    import zipfile
+
+    uuids = [u for u in dict.fromkeys(item_uuids or []) if u]
+    if not uuids or len(uuids) > LIBRARY_ZIP_MAX_ITEMS or not all(_UUID_RE.match(u) for u in uuids):
+        raise MarketError("Choose the downloaded items to put in the zip.")
+    root = library_root().resolve()
+    entries = []
+    for item_uuid in uuids:
+        folder = root / item_uuid
+        manifest_path = folder / "manifest.json"
+        if folder.is_symlink() or not manifest_path.is_file():
+            raise MarketError("Download every item first; one of them is not in your Marketplace library.")
+        prefix = _zip_folder_name(_read_json(manifest_path).get("title") or "", item_uuid)
+        for name in sorted(_PUBLISHED_NAMES):
+            path = folder / name
+            if path.is_file() and not path.is_symlink():
+                entries.append((path, f"{prefix}/{name}"))
+    handle = tempfile.TemporaryFile(dir=root)
+    with zipfile.ZipFile(handle, "w", allowZip64=True) as archive:
+        for path, arcname in entries:
+            method = zipfile.ZIP_STORED if path.name.endswith(_ZIP_STORED_SUFFIXES) else zipfile.ZIP_DEFLATED
+            archive.write(path, arcname, compress_type=method)
+    size = handle.tell()
+    handle.seek(0)
+    logger.info("Marketplace zip of %d item(s), %d files, %d bytes", len(uuids), len(entries), size)
+    return handle, size
 
 
 _LIBRARY_FILE_TYPES = {"report.pdf": "application/pdf", "preview.png": "image/png",

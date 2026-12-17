@@ -194,12 +194,33 @@ def _stored_schemes(settings) -> list:
             continue
         seen.add(sid)
         name = entry.get("name")
-        out.append({
+        record = {
             "id": sid,
             "name": name.strip() if isinstance(name, str) and name.strip() else sid,
             "created_at": entry.get("created_at") or "",
-        })
+        }
+        # Scheme that came with a Marketplace atlas (marketProjectImport.py): the link to
+        # the online item is kept on the record, so it survives every settings rewrite.
+        market = _clean_market_link(entry.get(MARKET_KEY))
+        if market:
+            record[MARKET_KEY] = market
+        out.append(record)
     return out
+
+
+MARKET_KEY = "market"
+_MARKET_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def _clean_market_link(value):
+    """{'collection', 'item'} (Marketplace uuids) of a scheme record, or None."""
+    if not isinstance(value, dict):
+        return None
+    collection, item = value.get("collection"), value.get("item")
+    if not (isinstance(collection, str) and _MARKET_UUID_RE.match(collection)
+            and isinstance(item, str) and _MARKET_UUID_RE.match(item)):
+        return None
+    return {"collection": collection, "item": item}
 
 
 def custom_scheme_ids(directory) -> list:
@@ -366,6 +387,54 @@ def create_scheme(directory, name, make_active=True) -> dict:
     return record
 
 
+def free_scheme_name(directory, name, fallback="Marketplace landmarks") -> str:
+    """``name`` cleaned to a valid scheme name that no scheme of the project uses yet
+    (``name (2)``, ``name (3)``, ... on a clash; "main" is never returned)."""
+    base = " ".join(str(name or "").split())[:SCHEME_NAME_MAX_LENGTH - 6].strip() or fallback
+    if base.casefold() == MAIN_SCHEME_NAME:
+        base = fallback
+    taken = {s["name"].casefold() for s in _stored_schemes(load_project_settings(directory))}
+    candidate, n = base, 1
+    while candidate.casefold() in taken:
+        n += 1
+        candidate = f"{base} ({n})"
+    return candidate
+
+
+def add_market_scheme(directory, scheme_id, name, market) -> dict:
+    """Add a custom scheme that came with a Marketplace atlas, keeping its original id.
+
+    ``scheme_id`` must be a valid custom id not used in the project (the caller picks a
+    fresh one with ``generate_scheme_id`` on a clash); ``name`` must be free
+    (``free_scheme_name``). The active scheme is left as it is.
+    """
+    if not is_custom_scheme_id(scheme_id):
+        raise LandmarkSchemeError(f"Invalid landmark scheme id: {scheme_id!r}")
+    cleaned = _clean_name(name)
+    settings = load_project_settings(directory)
+    schemes = _stored_schemes(settings)
+    if any(s["id"] == scheme_id for s in schemes):
+        raise LandmarkSchemeError(f"Landmark scheme {scheme_id!r} already exists")
+    _check_name_free(schemes, cleaned)
+    record = {
+        "id": scheme_id,
+        "name": cleaned,
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    link = _clean_market_link(market)
+    if link:
+        record[MARKET_KEY] = link
+    settings[SCHEMES_KEY] = schemes + [record]
+    save_project_settings(directory, settings)
+    return record
+
+
+def _market_locked_subjects(directory, scheme_id) -> list:
+    """Subjects whose Marketplace link fixes ``scheme_id`` (marketLink.py)."""
+    from .marketLink import subjects_locking_scheme
+    return subjects_locking_scheme(directory, scheme_id)
+
+
 def rename_scheme(directory, scheme_id, name) -> dict:
     """Rename a custom scheme (main is fixed). File names use the id, so nothing moves."""
     if scheme_id == MAIN_SCHEME_ID:
@@ -376,6 +445,9 @@ def rename_scheme(directory, scheme_id, name) -> dict:
     target = next((s for s in schemes if s["id"] == scheme_id), None)
     if target is None:
         raise LandmarkSchemeError(f"Unknown landmark scheme: {scheme_id!r}")
+    # A scheme that came with a Marketplace atlas keeps the name it has online.
+    if target.get(MARKET_KEY) and _market_locked_subjects(directory, scheme_id):
+        raise LandmarkSchemeError("This scheme came with a Marketplace atlas and keeps its name")
     _check_name_free(schemes, cleaned, ignore_id=scheme_id)
     target["name"] = cleaned
     settings[SCHEMES_KEY] = schemes
@@ -426,6 +498,11 @@ def delete_scheme(directory, scheme_id) -> dict:
         raise LandmarkSchemeError("The main scheme cannot be deleted")
     if not is_custom_scheme_id(scheme_id) or scheme_id not in custom_scheme_ids(directory):
         raise LandmarkSchemeError(f"Unknown landmark scheme: {scheme_id!r}")
+    # A Marketplace atlas keeps its schemes: delete that atlas first.
+    locked_by = _market_locked_subjects(directory, scheme_id)
+    if locked_by:
+        raise LandmarkSchemeError(
+            f"This scheme belongs to the Marketplace atlas {locked_by[0]}; delete that atlas first")
 
     removed = []
     for name, folder in _subject_dirs(directory):

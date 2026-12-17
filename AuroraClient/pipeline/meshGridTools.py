@@ -212,6 +212,64 @@ EDIT_PROVENANCE_CLEANUP = (
 )
 
 
+# Per-edit Clean mesh provenance. ``mesh_cleanup_settings`` only holds the latest run, but
+# a scan is often cleaned several times in a row, each with its own method (automatic keep
+# rule, thin-bridge or grey-level splitting, manual selection, batch). Each written cleaned
+# edit gets its own entry here so the scientific report can describe every step in order.
+MESH_CLEANUP_HISTORY_KEY = 'mesh_cleanup_history'
+
+
+def edit_provenance_stem(edit_path):
+    """Edit filename or path -> provenance key (``scan_edit_3_cleaned``: lossy token and extension dropped)."""
+    name = os.path.basename(str(edit_path or ''))
+    name = name.replace('_lossy_edit_', '_edit_')
+    for ext in ('.nii.gz', '.ply'):
+        if name.endswith(ext):
+            return name[:-len(ext)]
+    return name
+
+
+def append_mesh_cleanup_history(json_path, edit_path, settings, metadata=None, **extra):
+    """
+    Record the Clean mesh settings that produced one cleaned edit (upsert by edit stem).
+
+    ``settings`` is the same block written to ``mesh_cleanup_settings``; ``extra`` adds
+    keys that only make sense per edit (``origin``: 'panel' | 'batch' | 'linked_replay',
+    ``linked_source``: the linked main whose removal was replayed). Never raises: report
+    provenance must not break the cleanup itself.
+    """
+    stem = edit_provenance_stem(edit_path)
+    if not stem or not isinstance(settings, dict):
+        return None
+    try:
+        on_disk = load_subject_json(json_path)
+        history = on_disk.get(MESH_CLEANUP_HISTORY_KEY) if isinstance(on_disk, dict) else None
+        if not isinstance(history, list):
+            history = []
+        entry = {'edit': stem, **settings}
+        entry.update({k: v for k, v in extra.items() if v is not None})
+        kept = [e for e in history if not (isinstance(e, dict) and e.get('edit') == stem)]
+        kept.append(entry)
+        return patch_subject_json(json_path, {MESH_CLEANUP_HISTORY_KEY: kept}, metadata=metadata)
+    except Exception as err:  # noqa: BLE001 - provenance is best effort
+        print(f"Warning: could not record mesh_cleanup_history for {stem}: {err}")
+        return None
+
+
+def prune_mesh_cleanup_history(metadata, scan_dir, scan_name, is_preserved_mesh):
+    """Drop history entries whose cleaned edit is no longer on disk (deleted edits)."""
+    history = metadata.get(MESH_CLEANUP_HISTORY_KEY)
+    if not isinstance(history, list):
+        return metadata
+    on_disk = {
+        edit_provenance_stem(name)
+        for name in list_scan_edit_filenames(scan_dir, scan_name, is_preserved_mesh)
+    }
+    kept = [e for e in history if isinstance(e, dict) and e.get('edit') in on_disk]
+    metadata[MESH_CLEANUP_HISTORY_KEY] = kept or None
+    return metadata
+
+
 def clear_orphaned_edit_provenance(metadata, scan_dir, scan_name, is_preserved_mesh):
     """Drop subject-level settings when no on-disk edit of that type remains."""
     if not isinstance(metadata, dict):
@@ -220,6 +278,7 @@ def clear_orphaned_edit_provenance(metadata, scan_dir, scan_name, is_preserved_m
         if any(scan_has_edit_substring(scan_dir, scan_name, is_preserved_mesh, sub) for sub in substrings):
             continue
         metadata[key] = None
+    prune_mesh_cleanup_history(metadata, scan_dir, scan_name, is_preserved_mesh)
     restore_registered_cleanup_metrics(metadata, scan_dir, scan_name)
     return metadata
 

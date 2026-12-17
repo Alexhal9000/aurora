@@ -73,6 +73,7 @@ from .builtinTextureTools import (
 )
 from .meshGridTools import (
     PreservedMeshEditWriter,
+    append_mesh_cleanup_history,
     patch_subject_json,
     proximity_weld_trimesh,
     resolve_latest_preserved_mesh_edit,
@@ -868,6 +869,19 @@ class MeshEditMixin:
             **landmark_details,
             "mesh_summary": self._mesh_summary(cleaned_mesh),
         })
+        # Per-edit record so repeated Clean mesh steps are reported one by one.
+        append_mesh_cleanup_history(json_path, edit_filename, {
+            "mode": "face_percent_threshold" if use_island_volume_threshold else "largest_component",
+            "geometry": "mesh",
+            "use_island_volume_threshold": bool(use_island_volume_threshold),
+            "min_island_volume_percent": (
+                float(min_island_volume_percent) if use_island_volume_threshold else None
+            ),
+            "cleanup_performed": True,
+            "reason": "components_removed",
+            "source_edit": os.path.basename(source_path),
+            "components_found": len(component_stats),
+        }, metadata=metadata)
 
         return {
             "status": "success",

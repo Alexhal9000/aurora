@@ -333,6 +333,82 @@ class BatchTests(GovernorCase):
         self.assertFalse(rg.is_memory_error(ValueError("bad timestamps")))
 
 
+class SideWorkTests(GovernorCase):
+    """Batch.start / try_start / finish / resize: the admission of guard() for a scan that
+    is not one function call and for optional work beside it (pipeline/alpacaAhead.py)."""
+
+    def batch(self, workers=2, peak=2 * GB, shared=0):
+        self.calibrate("s", 1.0)
+        return rg.Batch("s", workers, {"level": "generous", "reason": "planned"}, peak, 4, shared)
+
+    def test_side_work_starts_only_when_it_fits_now(self):
+        # 16 GB, 4 GB used by others, 2 GB reserve: 10 GB usable; promises count x 1.15.
+        with self.batch() as governed:
+            governed.start(4 * GB)                       # the scan itself: always admitted
+            self.assertTrue(governed.try_start(4 * GB))  # 4.6 promised, 5.4 left: fits
+            self.assertEqual(governed.running, 2)
+            self.assertFalse(governed.try_start(1 * GB))  # two already run (limit 2)
+            governed.finish(4 * GB)
+            self.assertFalse(governed.try_start(5 * GB))  # 5.75 needed, 5.4 left
+            self.assertEqual(governed.running, 1)
+            governed.finish(4 * GB)
+            self.assertEqual((governed.running, governed.formula_running), (0, 0.0))
+
+    def test_side_work_never_starts_blind_or_alone_by_right(self):
+        with self.batch() as governed:
+            self.assertFalse(governed.try_start(0))        # unknown size
+            self.assertFalse(governed.try_start(20 * GB))  # nothing runs, but it does not fit
+            self.assertEqual(governed.running, 0)
+            with mock.patch.object(rg, "_memory_reader", lambda: None):
+                self.assertFalse(governed.try_start(1 * GB))   # memory unreadable
+
+    def test_side_work_sees_real_memory_not_only_promises(self):
+        with self.batch() as governed:
+            governed.start(1 * GB)
+            self.machine.batch = int(7 * GB)     # the scan really holds 7 GB: 3 GB usable
+            self.assertFalse(governed.try_start(3 * GB))
+            self.assertTrue(governed.try_start(2 * GB))
+            governed.finish(2 * GB)
+            governed.finish(1 * GB)
+
+    def test_no_side_work_after_stepping_down(self):
+        with self.batch() as governed:
+            governed.start(1 * GB)
+            self.assertTrue(governed.try_start(1 * GB))
+            self.machine.other = int(15.5 * GB)   # free memory under half the reserve
+            rg._sample()
+            self.assertEqual(governed.limit, 1)
+            governed.finish(1 * GB)
+            self.machine.other = int(4 * GB)
+            self.assertFalse(governed.try_start(1 * GB))   # one at a time from now on
+            governed.finish(1 * GB)
+        self.assertEqual(rg.worker_cap("s"), 1)
+
+    def test_resize(self):
+        with self.batch() as governed:
+            governed.start(2 * GB)
+            self.assertTrue(governed.resize(2 * GB, 6 * GB))          # 4.6 more fits in 7.7
+            self.assertEqual(governed.formula_running, 6 * GB)
+            self.assertFalse(governed.resize(6 * GB, 10 * GB))        # 4.6 more, 3.1 left
+            self.assertEqual(governed.formula_running, 6 * GB)
+            self.assertTrue(governed.resize(6 * GB, 10 * GB, force=True))
+            self.assertEqual(governed.formula_running, 10 * GB)
+            self.assertFalse(governed.try_start(1 * GB))              # the promise is seen
+            self.assertTrue(governed.resize(10 * GB, 1 * GB))         # shrinking always works
+            self.assertTrue(governed.try_start(1 * GB))
+            governed.finish(1 * GB)
+            governed.finish(1 * GB)
+            self.assertEqual((governed.running, governed.formula_running), (0, 0.0))
+        self.assertEqual(governed.formula_peak, 10 * GB)
+
+    def test_other_plans_see_the_promises(self):
+        with self.batch(shared=1 * GB) as governed:
+            governed.start(3 * GB)
+            # 10 GB usable - (3 + 1) x 1.15 promised = 5.4 GB for anything else.
+            self.assertAlmostEqual(rg.memory_budget_bytes() / GB, 5.4, places=2)
+            governed.finish(3 * GB)
+
+
 class RecoveryTests(GovernorCase):
     def flight(self, **changes):
         record = {

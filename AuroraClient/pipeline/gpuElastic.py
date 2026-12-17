@@ -210,8 +210,10 @@ GPU_MEMORY_MODEL = {
         ("fused", 1, True): (0.856 * _GIB, 173.1),
         ("fused", 2, True): (1.404 * _GIB, 154.6),
     },
-    # mi / mse (FireANTs' full-volume losses, lean path): not measured, upper estimate.
+    # mi / mse (lean path): not measured, upper estimate. MI runs chunked since 2026-12-17
+    # (its full-volume form was ~1,300 B/voxel); its chunk buffers are the fixed cost below.
     "non_cc_vram": 272,
+    "mi_chunk_fixed_vram": 1.0 * _GIB,
     "fitted": {"date": "2026-12-01", "runs": 22, "voxels_m": [13.4, 120.9],
                "gpu": "RTX 5070 Ti 16 GB", "fireants": "1.5.0",
                "max_error_gb": {"vram": 0.13, "ram": 0.71},
@@ -592,6 +594,8 @@ def gpu_elastic_memory(n_vox, tier, opts, masked, swap_level=0, registration_vox
     a_e, b_e = parts["warp_export"]
     if opts.get("loss_type", "cc") != "cc":
         b_o = b_e = m["non_cc_vram"]
+    if opts.get("loss_type", "cc") == "mi":
+        a_o = a_o + m["mi_chunk_fixed_vram"]
     if opts.get("transform", "syn") != "syn":
         a_e = b_e = 0   # Greedy writes its warp directly (no inverse-consistency step)
     k = VRAM_ALLOCATOR_FACTOR
@@ -850,6 +854,11 @@ def plan_gpu_elastic_batch(grid_shape, spacing, opts, masked, device, scan_name=
     fused_skipped_reason = None
     if requested is not False and not available:
         fused_skipped_reason = f"fused kernels unavailable: {status.get('reason')}"
+    elif use_fused and not is_cc_run:
+        # Explicit "Faster GPU kernels" on an MI / MSE run (2026-12-17): the fused path was only
+        # validated for CC (and the recommendation already turns it off), so these run lean.
+        use_fused = False
+        fused_skipped_reason = "fused kernels validated for the CC similarity only"
     if masked and not mask_ok and (use_fused or (requested is None and available and is_cc_run)):
         # Masked fused only with the gradient fix (2026-12-03). History: from 2026-11-27
         # (diagnosis, n=18 adult skulls, ~/Documents/fireants_fullres_bench_20261127/diag_heatmap)
@@ -1138,6 +1147,16 @@ def recommend_gpu_elastic_settings(grid_shape, spacing, opts, device, mask_neede
                                tier_of(c_fused, c_mask), c_mask,
                                budget, ram_budget, pinned_budget)
         current_eval = dict(cfg, use_mask=c_mask, use_fused_kernels=c_fused, downscale_to_fit=c_down)
+        # Does full resolution fit in GPU memory as is (swap level 0, same mask / kernels)?
+        # Then Downscale to fit would change nothing (solve_gpu_elastic_plan keeps factor 1.0),
+        # so the menu greys it out (2026-12-14). Evaluated with Downscale off whatever its
+        # switch, so the answer does not depend on the switch it controls.
+        full_cfg = cfg if not c_down else _evaluate_config(
+            shape, spacing, dict(opts, downscale_to_fit=False), tier_of(c_fused, c_mask), c_mask,
+            budget, ram_budget, pinned_budget)
+        current_eval["full_resolution_fits_gpu"] = bool(
+            full_cfg["status"] == "ok" and full_cfg["mode"] == "full_resolution"
+            and not full_cfg["swap_level"])
 
     return {
         "recommended": {"use_mask": use_mask, "use_fused_kernels": use_fused, "downscale_to_fit": rec_down},
@@ -1729,10 +1748,11 @@ def make_global_correlation_loss(image_channels_only):
 
 
 def _unmasked_global_mi():
-    """FireANTs' global mutual information, unmasked (the MI runs' affine metric)."""
-    from fireants.losses.mi import GlobalMutualInformationLoss
+    """FireANTs' global mutual information, unmasked (the MI runs' affine metric), evaluated
+    in voxel chunks (gpuElasticLean.make_chunked_mi_loss, same value and gradient; 2026-12-17)."""
+    from .gpuElasticLean import make_chunked_mi_loss
 
-    return GlobalMutualInformationLoss(kernel_type="gaussian", reduction="mean")
+    return make_chunked_mi_loss(masked=False)
 
 
 def _image_channels_loss(inner, image_channels_only):
@@ -2021,7 +2041,9 @@ def _run_gpu_elastic_registration_once(
     import contextlib
 
     from .gpuElasticLean import (fused_cc_gradient_fix, fused_kernels_active, fused_kernels_disabled,
-                                 gaussian_image_pyramid, make_slab_cc_loss, ram_swap_optimizer)
+                                 gaussian_image_pyramid, make_chunked_mi_loss, make_slab_cc_loss,
+                                 ram_swap_optimizer)
+    from .gpuElasticMaskEdge import install_edge_safe_mask, mask_edge_safe_enabled
     from .gpuRigid import _quiet_fireants_library_output
 
     device = ensure_gpu_elastic_cuda()
@@ -2032,6 +2054,7 @@ def _run_gpu_elastic_registration_once(
         raise GpuElasticError("GPU elastic: every pyramid level has 0 iterations.")
 
     masked = fixed_mask is not None or moving_mask is not None
+    mask_edge = None   # set when the edge-safe mask is installed (masked runs)
     if plan is None:
         plan = plan_gpu_elastic_batch(fixed_image.shape, fixed_image.spacing, opts, masked, device, scan_name)
     factor = float(plan["optimization_shrink"])
@@ -2103,6 +2126,12 @@ def _run_gpu_elastic_registration_once(
                 loss_type, cc_implementation = prefix + "custom", "slab"
                 custom_loss = make_slab_cc_loss(int(opts["cc_kernel_size"]), masked=masked,
                                                 smooth_nr=CC_SMOOTH_NR)
+        elif opts["loss_type"] == "mi":
+            # FireANTs' MI holds (voxels x 32 bins) tensors for the whole volume (~1,300 B per
+            # voxel; Bassel 2026-12-16: 55 GB at 45 M voxels on a 16 GB card). Same MI in
+            # voxel chunks, exact up to float rounding (gpuElasticLean, 2026-12-17).
+            loss_type = prefix + "custom"
+            custom_loss = make_chunked_mi_loss(masked=masked)
         else:
             loss_type = prefix + opts["loss_type"]
 
@@ -2113,6 +2142,14 @@ def _run_gpu_elastic_registration_once(
                     transform, lvl_scales, lvl_iters, fixed_batch, moving_batch, opts,
                     loss_type, init_affine, custom_loss=custom_loss,
                 )
+                # Edge-safe mask (2026-12-17, gpuElasticMaskEdge): no gradient through the
+                # warped mask, gradient confined to the mask, Adam steps faded by the mask's
+                # coverage, against spiky warps at manual mask edges. Before ProgressLoss, so
+                # the tracker reports the same loss. AURORA_FIREANTS_MASK_EDGE=0 = FireANTs default.
+                if masked and mask_edge_safe_enabled():
+                    mask_edge = install_edge_safe_mask(reg, float(opts["smooth_grad_sigma"]))
+                    log(scan_name, f"masked run: edge-safe mask ({mask_edge['optimizers']} warps, "
+                                   f"step taper sigma {mask_edge['taper_sigma_voxels']} voxels)")
                 tracker = ProgressLoss(reg.loss_fn, lvl_scales, lvl_iters, _sub(affine_share, 0.97),
                                        metric=metric_name,
                                        foreground_similarity=(not masked and metric_name == "CC"),
@@ -2222,6 +2259,8 @@ def _run_gpu_elastic_registration_once(
         "oom_retry": plan.get("oom_retry"),
         "fused_ops": plan.get("fused_ops"),
         "cc_implementation": cc_implementation,
+        # "chunked" since 2026-12-17 (same MI as FireANTs' GlobalMutualInformationLoss); absent = legacy
+        "mi_implementation": ("chunked" if opts["loss_type"] == "mi" else None),
         "optimization_grid": list(grid_shape),
         "optimization_shrink": round(float(factor), 4),
         "optimization_voxel_size": [float(s) for s in fixed_g.spacing],
@@ -2244,6 +2283,10 @@ def _run_gpu_elastic_registration_once(
         "levels": level_log,
         "affine_initialization": bool(affine_initialization),
         "masked": bool(masked),
+        # Masked runs since 2026-12-17: {"method": "edge-safe 2026-12-17", ...}
+        # (gpuElasticMaskEdge); None = unmasked, or FireANTs' default masked gradient (older runs
+        # have no key, AURORA_FIREANTS_MASK_EDGE=0 stores None).
+        "mask_edge": mask_edge,
         "inverse": "ITK fixed-point inversion of the forward field (initial estimate -u)",
         "regularity": regularity,
         "optimization_seconds": round(seconds_opt, 1),

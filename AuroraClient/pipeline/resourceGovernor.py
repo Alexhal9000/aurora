@@ -65,6 +65,8 @@ If run_one catches its own exceptions, re-raise the ones the governor will retry
             if governed.retry_alone(exc):
                 raise
 and skip per-scan "finished" bookkeeping while ``governed.retrying()`` is true.
+A scan that is not one function call, or optional work beside a scan, books the same
+promises with ``governed.start / try_start / finish / resize`` (see Batch).
 ``peak_of(item)`` is the formula for that one scan (optional; without it every scan
 counts as the largest one, which plans safely but measures mixed sizes too low).
 Pass ``tier`` (the same dict object) to the progress messages: the governor updates
@@ -680,16 +682,20 @@ class Batch:
                     self._alone_waiting -= 1
             if alone:
                 self._alone_running = True
-            self.running += 1
-            # The mark differs from the counter as soon as this scan has run beside
-            # another one: now (it started beside one) or later (one starts beside it).
-            mark = self._overlaps
-            if self.running > 1:
-                self._overlaps += 1
-            self.peak_running = max(self.peak_running, self.running)
-            self.formula_running += item_bytes
-            self.formula_peak = max(self.formula_peak, self.formula_running)
-            return mark
+            return self._count_start(item_bytes)
+
+    def _count_start(self, item_bytes):
+        """Book one more running scan (called with _cond held); returns its overlap mark."""
+        self.running += 1
+        # The mark differs from the counter as soon as this scan has run beside
+        # another one: now (it started beside one) or later (one starts beside it).
+        mark = self._overlaps
+        if self.running > 1:
+            self._overlaps += 1
+        self.peak_running = max(self.peak_running, self.running)
+        self.formula_running += item_bytes
+        self.formula_peak = max(self.formula_peak, self.formula_running)
+        return mark
 
     def _release(self, item_bytes, alone=False, completed=True):
         _sample()
@@ -701,6 +707,61 @@ class Batch:
             if completed:
                 self.finished += 1
             _cond.notify_all()
+
+    # -- work that is not one function call ----------------------------------
+    # guard() wraps a function. A tool whose scan is a long stretch of a loop, or that
+    # does optional work beside its scan (ALPACA prepares the next subject while the
+    # current one aligns: pipeline/alpacaAhead.py), books the same promises with these.
+    # Every start is paired with one finish (try/finally in the caller). No rerun alone
+    # here: the caller decides what a memory error means for it.
+
+    def start(self, item_bytes) -> None:
+        """Admission of one scan, as guard() does it: waits until the rule allows it (a
+        batch may always run one scan)."""
+        self._admit(max(0.0, float(item_bytes or 0)))
+
+    def try_start(self, item_bytes) -> bool:
+        """Admission of optional side work: True (and booked) only if it fits beside what
+        runs, with memory as it is right now. Never waits, and never starts blind: an
+        unknown size or unreadable memory is a no. Unlike a scan, side work gets no
+        "one may always run": it is only worth doing when memory really allows it."""
+        item_bytes = max(0.0, float(item_bytes or 0))
+        if item_bytes <= 0:
+            return False
+        with _cond:
+            if self._alone_running or self._alone_waiting or self.running >= self.limit:
+                return False
+            memory = memory_now()
+            if memory is None:
+                return False
+            if _headroom(memory, engine_rss()) < item_bytes * self.factor:
+                return False
+            self._count_start(item_bytes)
+            return True
+
+    def finish(self, item_bytes, completed=True) -> None:
+        """End of what start() or try_start() booked (`item_bytes` as it is booked now,
+        that is after any resize)."""
+        self._release(max(0.0, float(item_bytes or 0)), completed=completed)
+
+    def resize(self, old_bytes, new_bytes, force=False) -> bool:
+        """A running scan's promise becomes `new_bytes` (it learnt its real size: a mesh's
+        triangle count, a rotation's padding). Shrinking always succeeds. Growing succeeds
+        when the extra fits with memory as it is now; ``force`` books it regardless (the
+        scan has to go on anyway, and the promise should say what it will use). Returns
+        whether the promise is now `new_bytes`."""
+        old_bytes = max(0.0, float(old_bytes or 0))
+        new_bytes = max(0.0, float(new_bytes or 0))
+        with _cond:
+            extra = new_bytes - old_bytes
+            if extra > 0 and not force:
+                memory = memory_now()
+                if memory is None or _headroom(memory, engine_rss()) < extra * self.factor:
+                    return False
+            self.formula_running = max(0.0, self.formula_running + extra)
+            self.formula_peak = max(self.formula_peak, self.formula_running)
+            _cond.notify_all()
+            return True
 
     # -- memory errors ------------------------------------------------------
 

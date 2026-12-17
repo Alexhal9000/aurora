@@ -64,6 +64,9 @@ from .crashSafety import (
     request_subjects,
     atomic_write_json,
 )
+# A Marketplace atlas keeps its landmarks: refused before the transaction (marketLink.py).
+from .marketLink import landmark_lock_precheck as _landmark_lock_precheck
+_market_landmark_lock_precheck = _landmark_lock_precheck('target')
 # Set the number of threads for ITK to utilize
 os.environ["ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS"] = str(psutil.cpu_count(logical=True))
 import ants
@@ -82,7 +85,8 @@ class SmartLandmarkingView(APIView):
     # Adding a new derivative file? Write it from this method (or a helper it calls)
     # with an atomic_* helper; if it lands in another subject, add that subject to
     # the list the decorator resolves.
-    @crash_safe_view('smart_landmarking', lambda request: request_subjects(request, 'target'))
+    @crash_safe_view('smart_landmarking', lambda request: request_subjects(request, 'target'),
+                     precheck=_market_landmark_lock_precheck)
     def post(self, request):
         print("Applying smart landmarking")
         directory = request.data['directory']
@@ -93,6 +97,11 @@ class SmartLandmarkingView(APIView):
             scheme_id = resolve_request_scheme(request, directory)
         except LandmarkSchemeError as exc:
             return scheme_error_response(exc)
+        # A Marketplace atlas keeps the landmarks it was published with (marketLink.py).
+        from . import marketLink
+        _market_lock = marketLink.subject_landmark_lock(directory, target, scheme_id)
+        if _market_lock:
+            return marketLink.locked_response(_market_lock)
 
         # Send progress update before each scan is processed
         channel_layer = get_channel_layer()
