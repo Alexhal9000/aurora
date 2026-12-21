@@ -12478,6 +12478,7 @@
                 "why": "Puts every subject in the same position and orientation as the reference (and optionally the same size), so the same anatomy sits in the same place in every scan. Elastic registration, atlases, transfers and comparisons all depend on this starting point.",
                 "useWhen": [
                   "Before elastic registration, to give every subject its initial position on the reference.",
+                  "With Manual Guidepoints as a quick start (the same number of points on every scan: 3 or more, not in a line, or 2 at the ends of a long bone to match only its axis), then refined with ALPACA or another method.",
                   "Always after extraction and basic cleanup, for any cohort you want to compare."
                 ],
                 "skipWhen": [

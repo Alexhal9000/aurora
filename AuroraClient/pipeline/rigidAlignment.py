@@ -46,6 +46,7 @@ from .linkedScans import (
     load_scan_metadata, new_linked_op, record_linked_edit_op,
 )
 from . import rigidAlignmentQuality  # Dice vs the reference after every rigid alignment (explorer quality score)
+from . import rigidRefinement  # second rigid step on top of a manual guidepoint alignment + guidepoint check
 
 from scipy import ndimage, signal, spatial
 from scipy.ndimage import gaussian_filter
@@ -128,6 +129,7 @@ from .alpacaPrepare import (  # noqa: E402
     zoom_volume_to_scale,
 )
 from . import alpacaPrepare  # noqa: E402
+from . import alpacaLowMemory  # noqa: E402  (ALPACA on scans too large for the normal path)
 
 
 def alpaca_resource_tier_progress(scan_name, idx, total_scans, step=2 / 9):
@@ -450,6 +452,20 @@ def integer_canvas_embed_shift(source_centroid, reference_centroid):
         int(reference_centroid[1]) - int(source_centroid[1]),
         int(reference_centroid[2]) - int(source_centroid[2]),
     ], dtype=np.float64)
+
+
+def is_old_gpu_rigid_record(params, method):
+    """
+    GPU Rigid alignments saved up to 2.0.4: the aligned volume is right, but the stored
+    parameters hold the matrix along the wrong axes and neither the translation nor the padding.
+    """
+    if str(method or "").strip().lower() != "gpu-rigid":
+        return False
+    return (
+        not np.any(params.get("alignment_translation_voxel") or 0)
+        and not np.any(params.get("alignment_padding_low") or 0)
+        and not np.allclose(params["alignment_rotation_matrix"], np.eye(3))
+    )
 
 
 def canvas_embed_shift_from_crop_or_centroids(params, source_centroid=None, reference_centroid=None):
@@ -2219,6 +2235,27 @@ def _score_ants_rigid_transform(fixed_image, moving_image, transform_path):
         return -1.0, 0.0
 
 
+def _score_near_reference(fixed_image, moving_image, transform_path, fixed_mask=None):
+    """
+    NCC after applying a rigid .mat, over the reference's own surroundings only: the scan
+    may hold more than the reference does (one bone of a whole body). Used to compare a
+    refined pose with the one it started from; -1.0 when it cannot be measured.
+    """
+    warped = ants.apply_transforms(
+        fixed=fixed_image, moving=moving_image, transformlist=[transform_path],
+        interpolator="linear", defaultvalue=-1, verbose=False,
+    ).numpy()
+    fixed = np.asarray(fixed_image.numpy(), dtype=np.float32)
+    region = (
+        fixed_mask.numpy() > 0 if fixed_mask is not None
+        else ndimage.binary_dilation(fixed > -0.5, iterations=3)
+    )
+    if region.sum() < 200:
+        return -1.0
+    ncc = float(np.corrcoef(fixed[region], np.asarray(warped, dtype=np.float32)[region])[0, 1])
+    return ncc if np.isfinite(ncc) else -1.0
+
+
 def _ants_rigid_mat_path_from_initial(initial_transform):
     if isinstance(initial_transform, str) and initial_transform.endswith(".mat") and os.path.isfile(initial_transform):
         return initial_transform
@@ -2540,6 +2577,8 @@ def build_alignment_rigid_provenance(
     scale_factor=None,
     compute=None,
     dino_reg_opts=None,
+    surface_mesh_reduction=None,
+    guidepoint_axis=None,
 ):
     """
     Serializable rigid-alignment provenance for Scientific Report Methods and audit trails.
@@ -2553,6 +2592,17 @@ def build_alignment_rigid_provenance(
         "outer_surface": bool(outer_surface),
         "interpolation": str(interpolation or "linear"),
     }
+    if guidepoint_axis is not None:
+        # Two guidepoints: this axis (reference frame) was matched, the turn about it only
+        # estimated from the surfaces (rigidRefinement.axis_alignment, free_axis).
+        provenance["guidepoint_axis"] = [float(value) for value in guidepoint_axis]
+    if surface_mesh_reduction is not None and max(surface_mesh_reduction) > 1:
+        # ALPACA, memory was short: the surfaces the pose was estimated on were taken at
+        # 1/factor resolution (alpacaLowMemory.surface_mesh). The volume is never reduced.
+        provenance["surface_mesh_reduction"] = {
+            "reference": int(surface_mesh_reduction[0]),
+            "subject": int(surface_mesh_reduction[1]),
+        }
     if scaling:
         provenance["scaling_method"] = (
             "guidepoint_centroid_size"
@@ -2839,6 +2889,24 @@ def _alpaca_warp_kept_block(padded, matrix, offset, translation, keep_lo, keep_h
     )
     rotated = None
     return translated[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
+
+
+def _alpaca_pad_and_warp(data, pad_low, pad_high, matrix, offset, translation, keep_lo, keep_hi,
+                         rotate_order, shift_order, out):
+    """Pad a mask or linked scan with 0 like its subject and write its kept block
+    (_alpaca_warp_kept_block, cval 0) into ``out``, a view of its canvas. When the padded
+    copy does not fit in the free memory the same voxels are made in blocks, without it
+    (alpacaLowMemory.warp_in_blocks)."""
+    if alpacaLowMemory.warp_needs_blocks(data, pad_low, pad_high, keep_lo, keep_hi,
+                                         rotate_order, shift_order, alpacaLowMemory.free_room()):
+        alpacaLowMemory.warp_in_blocks(
+            data, pad_low, pad_high, 0, matrix, offset, translation, keep_lo, keep_hi,
+            rotate_order, shift_order, 0, out)
+        return
+    padded = np.pad(data, tuple((int(a), int(b)) for a, b in zip(pad_low, pad_high)),
+                    mode='constant', constant_values=0)
+    out[...] = _alpaca_warp_kept_block(padded, matrix, offset, translation, keep_lo, keep_hi,
+                                       rotate_order, shift_order, 0)
 
 
 class AlignToReferenceView(APIView):
@@ -3259,6 +3327,11 @@ class AlignToReferenceView(APIView):
             ref_paste=ref_paste,
             scan_name=scan_name,
         )
+        # The warp pastes with whole-voxel centroids: give the fraction it drops (up to a voxel
+        # per axis) to the residual, so the volume lands where the pose says.
+        residual_translation = residual_translation + (reference_centroid - scan_centroid) - (
+            integer_canvas_embed_shift(scan_centroid, reference_centroid)
+        )
         is_rigid, ortho_err, det = verify_ants_rigid_transform_mat(mat_path)
         if not is_rigid:
             _ants_rigid_log(
@@ -3343,15 +3416,18 @@ class AlignToReferenceView(APIView):
         original_voxel_size,
         scale_match=1,
         scan_name="",
+        rotation=None,
     ):
         """
         Kabsch rigid warp from homologous point pairs, then pad / rotate / embed
         onto the reference canvas. Shared by manual guidepoints.
+        rotation: row-vector rotation to use instead of Kabsch's, for two point pairs
+        (rigidRefinement.axis_alignment); the points then only give the centroids.
         Returns a result dict, or None if the canvas embed would be invalid.
         """
         subject_pts_mm = np.asarray(subject_pts_mm, dtype=np.float64)
         reference_pts_mm = np.asarray(reference_pts_mm, dtype=np.float64)
-        if subject_pts_mm.shape != reference_pts_mm.shape or subject_pts_mm.shape[0] < 3:
+        if subject_pts_mm.shape != reference_pts_mm.shape or (rotation is None and subject_pts_mm.shape[0] < 3):
             print(f"Point-pair rigid warp skipped for {scan_name}: need matching Nx3 arrays with N>=3")
             return None
 
@@ -3362,12 +3438,13 @@ class AlignToReferenceView(APIView):
 
         subject_voxel = subject_pts_mm / float(voxel_size)
         reference_voxel = reference_pts_mm / float(reference_voxel_size)
-        rotation, _, _ = kabsch_rotation_matrix(
-            subject_voxel,
-            reference_voxel,
-            source_centroid=scan_centroid_voxel,
-            target_centroid=reference_centroid_voxel,
-        )
+        if rotation is None:
+            rotation, _, _ = kabsch_rotation_matrix(
+                subject_voxel,
+                reference_voxel,
+                source_centroid=scan_centroid_voxel,
+                target_centroid=reference_centroid_voxel,
+            )
         print(f"Rotation assuming both scans have their centroid as the origin: {rotation}")
 
         return self._apply_scipy_rigid_volume_warp(
@@ -3552,6 +3629,7 @@ class AlignToReferenceView(APIView):
         transformed_guidepoints=None,
         guidepoints_origin=None,
         alignment_rigid_provenance=None,
+        refine_base=None,
     ):
         base_path = self.get_reference_base_path(directory, scan_name)
         new_edit_number = self._latest_any_edit_number(directory, scan_name) + 1
@@ -3564,6 +3642,8 @@ class AlignToReferenceView(APIView):
         )
         PreservedMeshEditWriter.save(aligned_mesh, output_path)
 
+        # refine_base: the guidepoint step this alignment refines (rigidRefinement.py).
+        rigidRefinement.store_base_step(scan_metadata, refine_base)
         scan_metadata["alignment_to"] = reference
         scan_metadata["alignment_shift"] = 0
         scan_metadata["alignment_method"] = method
@@ -3890,7 +3970,9 @@ class AlignToReferenceView(APIView):
         padded_scan_centroid = embed['padded_scan_centroid']
         reference_centroid_voxel = embed['reference_centroid_voxel']
         reference_shape = np.array(embed['reference_shape'])
-        translation = np.asarray(embed.get('centroid_translation') or [0, 0, 0], dtype=np.float64).reshape(3)
+        # Usually a numpy array, so it cannot be tested with ``or``.
+        translation = embed.get('centroid_translation')
+        translation = np.asarray([0, 0, 0] if translation is None else translation, dtype=np.float64).reshape(3)
         embed_centroid_voxel = np.asarray(
             embed.get('embed_centroid_voxel', padded_scan_centroid + translation),
             dtype=np.float64,
@@ -4028,6 +4110,12 @@ class AlignToReferenceView(APIView):
             allow_cpu = bool(allow_cpu)
         # Linking is the opt-in: children skipped by the batch inherit the main's transform.
         propagate_linked = bool(request.data.get('propagate_linked', True))
+        # Opt-in: subjects aligned with manual guidepoints are aligned once more with this
+        # (non-manual) method, starting from the guidepoint result (rigidRefinement.py).
+        refine_guidepoints = (
+            bool(request.data.get('refine_guidepoints', False))
+            and not is_point_pair_rigid_method(method)
+        )
 
         interpolation = request.data.get('interpolation', 'linear')
         if interpolation == 'nearest':
@@ -4092,6 +4180,7 @@ class AlignToReferenceView(APIView):
         # in the batch so we can catch up linked propagation without re-running ALPACA on the main.
         scans_to_remove = []
         propagate_only_scans = set()
+        refine_scans = set()
         for scan_name in scan_names:
 
             # Remove from scan_names if any geometry edit is already aligned
@@ -4112,6 +4201,12 @@ class AlignToReferenceView(APIView):
                     already_aligned = True
                     break
                 edit_number += 1
+
+            if (already_aligned and refine_guidepoints
+                    and rigidRefinement.is_refinable(directory, scan_name, reference)):
+                print(f"Refining the manual guidepoint alignment of {scan_name} with {method}")
+                refine_scans.add(scan_name)
+                continue
 
             if already_aligned:
                 keep_for_linked_catchup = False
@@ -4253,6 +4348,27 @@ class AlignToReferenceView(APIView):
                 message = 'No eligible moving scans are available for alignment.'
             return Response({'error': message}, status=status.HTTP_400_BAD_REQUEST)
 
+        # Manual guidepoints: checked for the whole batch before anything is loaded or
+        # written. Subjects without matching points used to be skipped one by one, with
+        # only a line in the log.
+        if method_key == 'manual-guidepoints':
+            guidepoints_by_scan = {
+                name: rigidRefinement.load_guidepoints(
+                    self.get_reference_base_path(directory, name), name,
+                    self._latest_any_edit_number(directory, name))
+                for name in [reference] + [n for n in scan_names if n not in propagate_only_scans]
+            }
+            print("Guidepoints per scan: "
+                  + ", ".join(f"{name}: {len(points)}" for name, points in guidepoints_by_scan.items()))
+            guidepoint_problem = rigidRefinement.guidepoint_problem(
+                reference, guidepoints_by_scan.pop(reference), guidepoints_by_scan)
+            if guidepoint_problem:
+                print(f"Manual guidepoint alignment not started: {guidepoint_problem}")
+                return Response(
+                    {'error': guidepoint_problem, 'code': 'guidepoints_invalid'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
         # Initialize WebSocket progress tracking
         total_scans = len(scan_names)
         channel_layer = get_channel_layer()
@@ -4281,6 +4397,8 @@ class AlignToReferenceView(APIView):
         reference_faces = None
 
         reference_vertices_local = None
+        # ALPACA: resolution factor of the reference's surface mesh (1 = full resolution).
+        reference_mesh_factor = 1
         # Rigid alignment quality (rigidAlignmentQuality.py): the reference's thresholded
         # foreground, taken from the raw voxels before the blur below. Stays None for a
         # preserved-mesh reference (no voxel grid), so those subjects get no score.
@@ -4331,7 +4449,12 @@ class AlignToReferenceView(APIView):
 
             if method.lower() == 'alpaca':
                 # Get the reference mesh from the voxel volume via marching cubes.
-                reference_vertices, reference_faces, _, _ = measure.marching_cubes(reference_data, level=reference_threshold, spacing=(reference_voxel_size, reference_voxel_size, reference_voxel_size))
+                # It is counted first and must fit beside a subject of the same size; if not,
+                # it is taken at a lower resolution (alpacaLowMemory.surface_mesh).
+                reference_vertices, reference_faces, reference_mesh_factor = alpacaLowMemory.surface_mesh(
+                    reference_data, reference_threshold, reference_voxel_size, outer_surface,
+                    alpacaLowMemory.free_room, smooth=False, keep_bytes=reference_data.nbytes,
+                )
                 reference_faces = reference_faces[:, ::-1]
 
                 # Decimate if the number of vertices is too high and outer_surface is False
@@ -4372,6 +4495,20 @@ class AlignToReferenceView(APIView):
                     voxel_size=reference_voxel_size,
                 )
 
+        # Two guidepoints fix the axis only: the turn about it comes from the surfaces around
+        # them (rigidRefinement.axis_alignment). None with three or more.
+        guidepoint_axis = None
+        reference_axis_surface = None
+        if method.lower() == 'manual-guidepoints' and rigidRefinement.is_axis_only(reference_guidepoints):
+            guidepoint_axis = rigidRefinement.guidepoint_axis(reference_guidepoints)
+            reference_axis_surface = (
+                rigidRefinement.mesh_surface_points(
+                    reference_vertices, reference_guidepoints, rigidRefinement.AXIS_REFERENCE_MARGIN)
+                if reference_is_preserved_mesh
+                else rigidRefinement.volume_surface_points(
+                    reference_data, reference_threshold, reference_voxel_size,
+                    reference_guidepoints, rigidRefinement.AXIS_REFERENCE_MARGIN)
+            )
 
         # One post-threshold mesh for every voxel subject. Preserved meshes use
         # their vertices directly; manual guidepoints use the points themselves.
@@ -4401,6 +4538,8 @@ class AlignToReferenceView(APIView):
 
         # Track linked-scan propagation results
         linked_propagation_results = []
+        # ALPACA: subjects that need more memory than this computer has free (not aligned).
+        too_large_scans = []
 
         # ALPACA: what every subject of this batch shares. The reference's outer surface is
         # built for the first subject and reused by the others (it was rebuilt, identically,
@@ -4516,6 +4655,18 @@ class AlignToReferenceView(APIView):
                     # Load the scan's metadata
                     scan_metadata = metadata_by_scan.get(scan_name) or self._load_subject_metadata(directory, scan_name)
 
+                    # Refinement: keep the guidepoint step's metadata before this method
+                    # writes its own (None for a first alignment).
+                    refine_base = (
+                        rigidRefinement.snapshot_step(scan_metadata, latest_edit_stem)
+                        if scan_name in refine_scans else None
+                    )
+                    # A guidepoint step that matched the size leaves nothing to scale here.
+                    scan_scaling = scaling and not rigidRefinement.size_already_matched(
+                        (refine_base or {}).get("metadata"))
+                    if scaling and not scan_scaling:
+                        print(f"{scan_name}: keeping the size its guidepoint alignment matched")
+
                     # Already-aligned link main kept only so unaligned children can inherit
                     # the stored rigid transform — do not re-run ALPACA/ANTs on the main.
                     if scan_name in propagate_only_scans:
@@ -4606,27 +4757,18 @@ class AlignToReferenceView(APIView):
                                             )
                                             if scale_match != 1:
                                                 sib_data = ndimage.zoom(sib_data, scale_match, order=interpolation_order, mode='constant', cval=0)
-                                            sib_padded = np.pad(
-                                                sib_data.astype(sib_dtype),
-                                                ((padding_bottom_val[0], padding_top_val[0]),
-                                                 (padding_bottom_val[1], padding_top_val[1]),
-                                                 (padding_bottom_val[2], padding_top_val[2])),
-                                                mode='constant',
-                                                constant_values=0
-                                            ).astype(sib_dtype)
                                             # Rotation + translation (both with the chosen interpolation),
                                             # kept block only, threaded: same voxels as affine_transform +
                                             # shift over the padded canvas (_alpaca_warp_kept_block).
                                             sib_transformed = np.zeros_like(reference_data, dtype=sib_dtype)
-                                            sib_transformed[in_start_x:in_end_x, in_start_y:in_end_y, in_start_z:in_end_z] = (
-                                                _alpaca_warp_kept_block(
-                                                    sib_padded, rotation.T, offset, translation,
-                                                    (out_start_x, out_start_y, out_start_z),
-                                                    (out_end_x, out_end_y, out_end_z),
-                                                    interpolation_order, interpolation_order, 0,
-                                                )
+                                            _alpaca_pad_and_warp(
+                                                sib_data.astype(sib_dtype, copy=False), padding_bottom_val, padding_top_val,
+                                                rotation.T, offset, translation,
+                                                (out_start_x, out_start_y, out_start_z),
+                                                (out_end_x, out_end_y, out_end_z),
+                                                interpolation_order, interpolation_order,
+                                                sib_transformed[in_start_x:in_end_x, in_start_y:in_end_y, in_start_z:in_end_z],
                                             )
-                                            sib_padded = None
                                             sib_background_value = np.array(0, dtype=sib_transformed.dtype)
                                             if sib_transformed.shape[0] > 2 * border_width:
                                                 sib_transformed[:border_width, :, :] = sib_background_value
@@ -4701,6 +4843,11 @@ class AlignToReferenceView(APIView):
                         moving_vertices, moving_faces, _, moving_mesh_path = self._load_preserved_mesh_arrays(
                             directory, scan_name, scan_metadata, latest_edit_stem
                         )
+                        if refine_base is not None and not reference_is_preserved_mesh:
+                            # The guidepoint edit was saved in the display basis (see the swap
+                            # before the save below): back to the reference volume's own axes.
+                            moving_vertices = self._swap_xz_for_voxel_display_basis(moving_vertices)
+                            moving_faces = np.asarray(moving_faces, dtype=np.int64)[:, ::-1]
 
                         ref_prism_corner = None
                         if reference_is_preserved_mesh:
@@ -4716,14 +4863,15 @@ class AlignToReferenceView(APIView):
                                 mesh_vertices_for_prism=moving_vertices,
                                 reference_prism_corner_mm=ref_prism_corner,
                             )
-                        else:
+                        if refine_base is not None or not reference_is_preserved_mesh:
+                            # An aligned edit is already in the reference's shared frame.
                             moving_vertices_for_align = moving_vertices
 
                         guidepoints_origin = None
                         # Initial size match, then rigid alignment. Manual guidepoints
                         # scale from the points themselves further down.
                         if (
-                            scaling
+                            scan_scaling
                             and method.lower() != "manual-guidepoints"
                             and reference_vertices is not None
                         ):
@@ -4754,6 +4902,8 @@ class AlignToReferenceView(APIView):
                                     scan_name, idx, total_scans),
                                 reference_cache=alpaca_reference_cache,
                                 ransac_pool=alpaca_ahead.ransac_pool(),
+                                start_pose_scale=float(scale_match) if refine_base is not None else None,
+                                start_pose_free_axis=rigidRefinement.free_axis(refine_base),
                             )
                             # align_landmarks_to_mesh's 'transformation_matrix' field intentionally
                             # omits the source/target centroid terms (voxel-volume callers add those
@@ -4769,6 +4919,8 @@ class AlignToReferenceView(APIView):
                             )
                             transformed_vertices = alpaca.apply_rigid_transform(moving_vertices_for_align, transformation_matrix)
                             _, source_guidepoints = self._load_guidepoints_for_stem(directory, scan_name, latest_edit_stem)
+                            if source_guidepoints is not None and refine_base is not None and not reference_is_preserved_mesh:
+                                source_guidepoints = self._swap_xz_for_voxel_display_basis(source_guidepoints)
                             if source_guidepoints is not None and float(scale_match) != 1.0:
                                 source_guidepoints = np.asarray(source_guidepoints, dtype=np.float64) * float(scale_match)
                             transformed_guidepoints = (
@@ -4819,12 +4971,19 @@ class AlignToReferenceView(APIView):
 
                             subject_centroid = np.mean(working_guidepoints, axis=0)
                             reference_centroid = np.mean(reference_guidepoints, axis=0)
-                            rotation, _, _ = kabsch_rotation_matrix(
-                                working_guidepoints,
-                                reference_guidepoints,
-                                source_centroid=subject_centroid,
-                                target_centroid=reference_centroid,
-                            )
+                            if guidepoint_axis is not None:
+                                rotation = rigidRefinement.axis_alignment(
+                                    working_guidepoints, reference_guidepoints,
+                                    rigidRefinement.mesh_surface_points(
+                                        working_vertices, working_guidepoints, rigidRefinement.AXIS_SCAN_MARGIN),
+                                    reference_axis_surface, scan_name)
+                            else:
+                                rotation, _, _ = kabsch_rotation_matrix(
+                                    working_guidepoints,
+                                    reference_guidepoints,
+                                    source_centroid=subject_centroid,
+                                    target_centroid=reference_centroid,
+                                )
                             # Preserved meshes are transformed as raw point clouds.
                             # Do not use the voxel-image affine convention here:
                             # volume warp uses affine_transform(matrix=R) for the inverse
@@ -4863,8 +5022,9 @@ class AlignToReferenceView(APIView):
                             )
 
                         alignment_rigid_provenance = build_alignment_rigid_provenance(
-                            method, scaling, outer_surface, interpolation, ants_rigid_opts, ants_initializer_record,
+                            method, scan_scaling, outer_surface, interpolation, ants_rigid_opts, ants_initializer_record,
                             scale_factor=scale_match,
+                            guidepoint_axis=guidepoint_axis,
                         )
 
                         new_edit_number, output_path = self._save_preserved_aligned_mesh(
@@ -4880,6 +5040,7 @@ class AlignToReferenceView(APIView):
                             transformed_guidepoints=output_guidepoints,
                             guidepoints_origin=guidepoints_origin,
                             alignment_rigid_provenance=alignment_rigid_provenance,
+                            refine_base=refine_base,
                         )
                         print(f"Saved preserved mesh aligned edit for {scan_name}: {output_path}")
 
@@ -4910,7 +5071,22 @@ class AlignToReferenceView(APIView):
                                         sib_latest_edit, sib_latest_stem = self._latest_any_edit_stem(
                                             directory, sibling_name
                                         )
-                                        if sib_latest_edit >= 0 and sib_latest_stem and 'aligned' in sib_latest_stem:
+                                        # Refining the main also refines the siblings that
+                                        # share its guidepoint alignment.
+                                        sib_refine_base = (
+                                            rigidRefinement.snapshot_step(sib_metadata, sib_latest_stem)
+                                            if refine_base is not None
+                                            and rigidRefinement.is_refinable(directory, sibling_name, reference)
+                                            else None
+                                        )
+                                        if refine_base is not None and sib_refine_base is None:
+                                            linked_propagation_results.append({
+                                                'scan_name': sibling_name,
+                                                'status': 'skipped',
+                                                'reason': f"does not have {scan_name}'s guidepoint alignment",
+                                            })
+                                            continue
+                                        if sib_refine_base is None and sib_latest_edit >= 0 and sib_latest_stem and 'aligned' in sib_latest_stem:
                                             linked_propagation_results.append({
                                                 'scan_name': sibling_name,
                                                 'status': 'skipped',
@@ -4928,7 +5104,10 @@ class AlignToReferenceView(APIView):
                                         sib_vertices, sib_faces, _, sib_mesh_path = self._load_preserved_mesh_arrays(
                                             directory, sibling_name, sib_metadata, sib_latest_stem
                                         )
-                                        if reference_is_preserved_mesh:
+                                        if sib_refine_base is not None and not reference_is_preserved_mesh:
+                                            sib_vertices = self._swap_xz_for_voxel_display_basis(sib_vertices)
+                                            sib_faces = np.asarray(sib_faces, dtype=np.int64)[:, ::-1]
+                                        if reference_is_preserved_mesh and sib_refine_base is None:
                                             sib_vertices_for_align = mesh_centroid_local_to_reference_prism_mm(
                                                 sib_vertices,
                                                 sib_metadata.get("mesh_metadata"),
@@ -4948,6 +5127,8 @@ class AlignToReferenceView(APIView):
                                             _, sib_gps = self._load_guidepoints_for_stem(
                                                 directory, sibling_name, sib_latest_stem
                                             )
+                                            if sib_gps is not None and sib_refine_base is not None and not reference_is_preserved_mesh:
+                                                sib_gps = self._swap_xz_for_voxel_display_basis(sib_gps)
                                             if sib_gps is not None and float(scale_match) != 1.0:
                                                 sib_gps = np.asarray(sib_gps, dtype=np.float64) * float(scale_match)
                                             sib_transformed_gps = (
@@ -5004,6 +5185,7 @@ class AlignToReferenceView(APIView):
                                             transformed_guidepoints=sib_output_gps,
                                             guidepoints_origin=guidepoints_origin,
                                             alignment_rigid_provenance=alignment_rigid_provenance,
+                                            refine_base=sib_refine_base,
                                         )
                                         linked_propagation_results.append({
                                             'scan_name': sibling_name,
@@ -5043,10 +5225,14 @@ class AlignToReferenceView(APIView):
                         alpaca_prepared = alpaca_ahead.take(scan_name, alpaca_facts)
                         alpaca_prepared_ahead = alpaca_prepared is not None
                         if alpaca_prepared is None and alpaca_facts is not None:
+                            # Refused here rather than freezing the computer.
+                            alpacaLowMemory.check_scan_fits(
+                                scan_name, alpaca_facts, reference_data.size, reference_data.dtype.itemsize)
                             alpaca_prepared = _alpaca_prepare_voxel_subject(
                                 scan_name, alpaca_facts, alpaca_prepare_options,
                                 claim=alpaca_ahead.claim,
                                 progress=alpaca_progress_sender(scan_name, idx),
+                                room=alpaca_ahead.room,
                             )
 
                     if alpaca_prepared is not None:
@@ -5120,7 +5306,7 @@ class AlignToReferenceView(APIView):
                         # Initial size match, after voxel spacing already matches the reference.
                         # Manual guidepoints scale from the points themselves in that branch.
                         # The volume is zoomed once here; later warps must not zoom again.
-                        if scaling and method.lower() != 'manual-guidepoints':
+                        if scan_scaling and method.lower() != 'manual-guidepoints':
                             subject_size_vertices = post_threshold_mesh_vertices(
                                 scan_data,
                                 threshold,
@@ -5162,6 +5348,7 @@ class AlignToReferenceView(APIView):
                         # === ALPACA Method (existing code) ===
 
                         alpaca_subject_outer = None
+                        alpaca_mesh_factor = 1
                         if alpaca_prepared is not None:
                             # Prepared by _alpaca_prepare_voxel_subject (above, or ahead of
                             # this subject's turn): the mesh and its outer surface are ready.
@@ -5170,10 +5357,35 @@ class AlignToReferenceView(APIView):
                             alpaca_subject_outer = alpaca_prepared['outer_surface']
                             alpaca_mesh_seconds = alpaca_prepared['seconds']
                             alpaca_held_bytes = alpaca_prepared['held_bytes']
+                            alpaca_mesh_factor = alpaca_prepared['mesh_factor']
                             alpaca_prepared = None
                             if alpaca_prepared_ahead:
                                 alpaca_progress_sender(scan_name, idx)(
                                     2, f'Calculating rough mesh alignment from {scan_name} to the reference scan...')
+                            # An outer surface that is still to be built must fit now: a
+                            # subject prepared ahead leaves it out when there was no room,
+                            # and the reference's is built beside the first subject.
+                            if (outer_surface and alpaca_subject_outer is None
+                                    and alpaca_mesh_factor < alpacaLowMemory.largest_factor(scan_data.shape)
+                                    and not alpacaLowMemory.fits(
+                                        alpacaAhead.outer_surface_bytes(len(faces)), alpaca_ahead.room())):
+                                vertices = faces = None
+                                _release_scan_memory()
+                                vertices, faces, alpaca_mesh_factor = alpacaLowMemory.surface_mesh(
+                                    scan_data, threshold, reference_voxel_size, outer_surface,
+                                    alpaca_ahead.room, first_factor=alpaca_mesh_factor + 1)
+                                faces = faces[:, ::-1]
+                                alpaca_held_bytes = alpacaAhead.held_bytes(scan_data, vertices, faces)
+                            if (outer_surface and 'outer_surface' not in alpaca_reference_cache
+                                    and not reference_is_preserved_mesh
+                                    and reference_mesh_factor < alpacaLowMemory.largest_factor(reference_data.shape)
+                                    and not alpacaLowMemory.fits(
+                                        alpacaAhead.outer_surface_bytes(len(reference_faces)), alpaca_ahead.room())):
+                                reference_vertices, reference_faces, reference_mesh_factor = alpacaLowMemory.surface_mesh(
+                                    reference_data, reference_threshold, reference_voxel_size, outer_surface,
+                                    alpaca_ahead.room, smooth=False, first_factor=reference_mesh_factor + 1)
+                                reference_faces = reference_faces[:, ::-1]
+                                alpaca_prepare_options['reference_vertices'] = reference_vertices
                             # What the alignment still has to build in the engine: the outer
                             # surfaces that are not ready yet (the governor's promise).
                             alpaca_align_bytes = alpaca_held_bytes
@@ -5277,8 +5489,14 @@ class AlignToReferenceView(APIView):
                             reference_cache=alpaca_reference_cache,
                             # Subject outer surface: built with the mesh (same arrays).
                             target_outer_surface=alpaca_subject_outer,
+                            # Resolution of the two surfaces (1, 1 unless memory was short).
+                            mesh_reduction=(reference_mesh_factor, alpaca_mesh_factor),
                             # RANSAC workers kept between subjects when memory allows.
                             ransac_pool=alpaca_ahead.ransac_pool(),
+                            # Refinement: only poses close to the guidepoint result compete.
+                            start_pose_scale=float(scale_match) if refine_base is not None else None,
+                            # ... with any turn about the axis of a two-guidepoint alignment.
+                            start_pose_free_axis=rigidRefinement.free_axis(refine_base),
                         )
                         alpaca_subject_outer = None
                         alpaca_align_seconds = time.perf_counter() - alpaca_step_t0
@@ -5344,20 +5562,37 @@ class AlignToReferenceView(APIView):
                             reference_data.size, reference_data.dtype.itemsize,
                         ))
 
-                        # Pad the scan data (copy=False: the scan already has this type, and
-                        # np.pad returns a new array; the two extra full copies are not made)
-                        padded_scan_data = np.pad(
-                            scan_data.astype(original_dtype, copy=False), 
-                            ((padding_bottom_val[0], padding_top_val[0]), 
-                             (padding_bottom_val[1], padding_top_val[1]), 
-                             (padding_bottom_val[2], padding_top_val[2])),
-                            mode='constant',
-                            constant_values=background_value
-                        ).astype(original_dtype, copy=False)
-
+                        # The kept block can be at most the reference canvas (its exact limits
+                        # are worked out below). If the padded copy does not fit beside it,
+                        # the same voxels are made in blocks without that copy.
+                        warp_volume = scan_data.astype(original_dtype, copy=False)
                         scan_data = None
+                        alpaca_warp_blocks = alpacaLowMemory.warp_needs_blocks(
+                            warp_volume, padding_bottom_val, padding_top_val,
+                            (0, 0, 0), reference_shape, interpolation_order, 0,
+                            alpaca_ahead.room(),
+                        )
+                        # shape of the full padded (= rotated + translated) array
+                        warped_shape = tuple(
+                            int(n) + int(low) + int(high) for n, low, high in zip(
+                                warp_volume.shape, padding_bottom_val, padding_top_val))
+                        if alpaca_warp_blocks:
+                            print(f"[ALPACA memory] {scan_name}: volume warp in blocks "
+                                  f"(the padded copy does not fit in the free memory)")
+                        else:
+                            # Pad the scan data (copy=False: the scan already has this type, and
+                            # np.pad returns a new array; the two extra full copies are not made)
+                            padded_scan_data = np.pad(
+                                warp_volume,
+                                ((padding_bottom_val[0], padding_top_val[0]), 
+                                 (padding_bottom_val[1], padding_top_val[1]), 
+                                 (padding_bottom_val[2], padding_top_val[2])),
+                                mode='constant',
+                                constant_values=background_value
+                            ).astype(original_dtype, copy=False)
+                            warp_volume = None
                         _release_scan_memory()
-                    
+
                         # Update the centroid coordinates; the rotation is applied below
                         padded_target_centroid = target_centroid + padding_bottom_val
                         offset = padded_target_centroid - np.dot(rotation.T, padded_target_centroid)
@@ -5369,7 +5604,7 @@ class AlignToReferenceView(APIView):
                         # first (they depend on shapes and centroids alone) and that block is
                         # resampled below, on every free core: _alpaca_warp_kept_block, the
                         # same voxels bit for bit.
-                        warped_shape = padded_scan_data.shape  # shape of the full rotated + translated array
+                        # (warped_shape, above, is the shape of the full rotated + translated array.)
 
                         # --- Create a canvas to store the transformed data ---
                         transformed_data_canvas = np.full_like(reference_data, background_value)
@@ -5405,15 +5640,25 @@ class AlignToReferenceView(APIView):
                             continue
 
                         # Rotate + translate the valid portion of the data and copy it
-                        transformed_data_canvas[
-                            in_start_x:in_end_x,                     
-                            in_start_y:in_end_y, 
-                            in_start_z:in_end_z] = _alpaca_warp_kept_block(
-                                                        padded_scan_data, rotation.T, offset, translation,
-                                                        (out_start_x, out_start_y, out_start_z),
-                                                        (out_end_x, out_end_y, out_end_z),
-                                                        interpolation_order, 0, background_value,
-                                                    )
+                        kept_canvas = transformed_data_canvas[
+                            in_start_x:in_end_x, in_start_y:in_end_y, in_start_z:in_end_z]
+                        if alpaca_warp_blocks:
+                            alpacaLowMemory.warp_in_blocks(
+                                warp_volume, padding_bottom_val, padding_top_val, background_value,
+                                rotation.T, offset, translation,
+                                (out_start_x, out_start_y, out_start_z),
+                                (out_end_x, out_end_y, out_end_z),
+                                interpolation_order, 0, background_value, kept_canvas,
+                            )
+                        else:
+                            kept_canvas[...] = _alpaca_warp_kept_block(
+                                padded_scan_data, rotation.T, offset, translation,
+                                (out_start_x, out_start_y, out_start_z),
+                                (out_end_x, out_end_y, out_end_z),
+                                interpolation_order, 0, background_value,
+                            )
+                        kept_canvas = None
+                        warp_volume = None
 
                         padded_scan_data = None
                         transformed_data = transformed_data_canvas
@@ -5506,6 +5751,11 @@ class AlignToReferenceView(APIView):
 
                         reference_centroid = _centroid_of_mask(reference_content_mask)
                         scan_centroid = _centroid_of_mask(scan_content_mask)
+                        if refine_base is not None:
+                            # Refinement: the scan is on the reference grid already and stays
+                            # where the guidepoints put it. Its own centroid would move it, far
+                            # when it holds more than the reference (one bone of a whole body).
+                            scan_centroid = np.asarray(reference_centroid, dtype=np.float64) * float(scale_match)
                         ref_content_low, ref_content_high = _mask_bbox(reference_content_mask)
                         mov_content_low, mov_content_high = _mask_bbox(scan_content_mask)
 
@@ -5736,7 +5986,8 @@ class AlignToReferenceView(APIView):
                                 gpu_result = run_gpu_rigid_registration(
                                     fixed_image_data,
                                     moving_image_data,
-                                    gpu_rigid_opts,
+                                    # Refinement: start from the guidepoint orientation, not moments.
+                                    dict(gpu_rigid_opts, refine_from_current=refine_base is not None),
                                     scan_name=scan_name,
                                     fixed_mask=fixed_image_mask,
                                     moving_mask=moving_image_mask,
@@ -5759,6 +6010,21 @@ class AlignToReferenceView(APIView):
                             mat_path = gpu_result["mat_path"]
                             gpu_rigid_R = gpu_result.get("R")
                             gpu_rigid_t = gpu_result.get("t")
+                            if refine_base is not None and gpu_rigid_R is not None and gpu_rigid_t is not None:
+                                # Never end up worse than the guidepoint pose it started from.
+                                start_score, refined_score = (
+                                    _score_near_reference(fixed_image_data, moving_image_data, path, fixed_image_mask)
+                                    for path in (_write_ants_rigid_mat(np.eye(3), np.zeros(3)),
+                                                 _write_ants_rigid_mat(gpu_rigid_R, gpu_rigid_t))
+                                )
+                                _ants_rigid_log(
+                                    scan_name,
+                                    f"refinement: ncc near the reference {start_score:.4f} -> {refined_score:.4f}"
+                                    + ("" if refined_score > start_score else "; keeping the guidepoint pose"),
+                                )
+                                if refined_score <= start_score:
+                                    gpu_rigid_R, gpu_rigid_t = np.eye(3), np.zeros(3)
+                                    mat_path = _write_ants_rigid_mat(gpu_rigid_R, gpu_rigid_t)
                             rigid_transform = {"fwdtransforms": [mat_path]}
                             _log_ants_rigid_transform_summary(scan_name, mat_path)
                         else:
@@ -5772,7 +6038,12 @@ class AlignToReferenceView(APIView):
 
                             # affine_initializer → Affine registration → project to rigid (R,t only).
                             initial_transform, ants_initializer_record = compute_ants_rigid_initial_transform(
-                                fixed_image_data, moving_image_data, ants_rigid_opts, scan_name=scan_name
+                                fixed_image_data, moving_image_data,
+                                # Refinement: start from the guidepoint orientation (Identity here)
+                                # instead of the spherical search over all orientations.
+                                dict(ants_rigid_opts, use_affine_initializer=False, use_voxel_patch_init=False)
+                                if refine_base is not None else ants_rigid_opts,
+                                scan_name=scan_name
                             )
                             if isinstance(initial_transform, str):
                                 _ants_rigid_log(scan_name, f"Affine registration initial_transform file: {initial_transform}")
@@ -5839,6 +6110,35 @@ class AlignToReferenceView(APIView):
                                 affine_reg, scan_name=scan_name, pivot_physical=ants_rigid_pivot_physical
                             )
                             ok, mat_path, reg_ncc, reg_iou = _registration_quality_ok_from_mat(mat_path)
+                            if refine_base is not None:
+                                # Refinement: the best of this result, one without masks when this
+                                # one is no improvement, and the guidepoint pose it started from.
+                                start_mat = _write_ants_rigid_mat(np.eye(3), np.zeros(3))
+                                start_score = _score_near_reference(
+                                    fixed_image_data, moving_image_data, start_mat, fixed_image_mask)
+                                refined_score = -1.0 if not mat_path else _score_near_reference(
+                                    fixed_image_data, moving_image_data, mat_path, fixed_image_mask)
+                                if refined_score <= start_score and fixed_image_mask is not None:
+                                    affine_reg = _ants_run_with_heartbeat(
+                                        scan_name,
+                                        "ants.registration (Affine, no masks)",
+                                        lambda: _run_affine_registration(initial_transform, use_masks=False),
+                                        interval_sec=45.0,
+                                    )
+                                    rigid_transform, mat_path = project_affine_mat_path_to_rigid_transform(
+                                        affine_reg, scan_name=scan_name, pivot_physical=ants_rigid_pivot_physical
+                                    )
+                                    refined_score = -1.0 if not mat_path else _score_near_reference(
+                                        fixed_image_data, moving_image_data, mat_path, fixed_image_mask)
+                                _ants_rigid_log(
+                                    scan_name,
+                                    f"refinement: ncc near the reference {start_score:.4f} -> {refined_score:.4f}"
+                                    + ("" if refined_score > start_score else "; keeping the guidepoint pose"),
+                                )
+                                if refined_score <= start_score:
+                                    mat_path = start_mat
+                                    rigid_transform = {"fwdtransforms": [start_mat]}
+                                ok = True  # settled: none of the retries below
                             if not ok and fixed_image_mask is not None:
                                 _ants_rigid_log(
                                     scan_name,
@@ -5898,9 +6198,8 @@ class AlignToReferenceView(APIView):
                         moving_image_mask = None
                         reference_mask_on_canvas = None
                         moving_mask_on_canvas = None
-                        if method.lower() != "gpu-rigid":
-                            reference_on_canvas = None
-                            moving_on_canvas = None
+                        reference_on_canvas = None
+                        moving_on_canvas = None
                         if method.lower() == "gpu-rigid":
                             try:
                                 import torch
@@ -5912,150 +6211,87 @@ class AlignToReferenceView(APIView):
 
                         print("Rigid transformation complete")
 
-                        if method.lower() == "gpu-rigid":
-                            if gpu_rigid_R is None or gpu_rigid_t is None:
-                                print(f"GPU Rigid missing R/t for {scan_name}, skipping")
-                                continue
-                            _ants_rigid_log(
-                                scan_name,
-                                "Applying GPU pose on union canvas (same frame as estimation/debug)",
-                            )
-                            warped_canvas = apply_rigid_rt_on_union_canvas(
-                                moving_on_canvas,
-                                gpu_rigid_R,
-                                gpu_rigid_t,
-                                spacing=fixed_image_spacing,
-                                reference_origin=fixed_image_origin,
-                                direction=fixed_image_direction,
-                                ref_paste=ref_paste,
-                                reference_canvas=reference_on_canvas,
-                                defaultvalue=background_value,
-                            )
-                            reference_on_canvas = None
-                            moving_on_canvas = None
-                            _release_scan_memory()
-                            transformed_data = crop_registration_canvas_to_reference(
-                                warped_canvas, ref_paste, reference_shape
-                            )
-                            del warped_canvas
-                            rotation = np.asarray(gpu_rigid_R, dtype=np.float64).T
-                            padding_low = np.zeros(3, dtype=np.int64)
-                            padding_high = np.zeros(3, dtype=np.int64)
-                            offset = np.zeros(3, dtype=np.float64)
-                            centroid_translation = np.zeros(3, dtype=np.float64)
-                            padded_scan_centroid = np.asarray(scan_centroid, dtype=np.float64)
-                            reference_centroid_voxel = np.asarray(reference_centroid, dtype=np.float64)
-                            rs = tuple(int(s) for s in reference_shape)
-                            in_start_x, in_end_x = 0, rs[0]
-                            in_start_y, in_end_y = 0, rs[1]
-                            in_start_z, in_end_z = 0, rs[2]
-                            out_start_x, out_end_x = 0, rs[0]
-                            out_start_y, out_end_y = 0, rs[1]
-                            out_start_z, out_end_z = 0, rs[2]
-                            padding_bottom_val = padding_low
-                            padding_top_val = padding_high
-                            translation = centroid_translation
-                            print(
-                                f"After GPU canvas apply: {np.min(transformed_data)} to {np.max(transformed_data)}"
-                            )
-                            self.store_alignment_embedding(
-                                method,
-                                {
-                                    "padding_low": padding_low,
-                                    "padding_high": padding_high,
-                                    "rotation": rotation,
-                                    "offset": offset,
-                                    "centroid_translation": centroid_translation,
-                                    "padded_scan_centroid": padded_scan_centroid,
-                                    "reference_centroid_voxel": reference_centroid_voxel,
-                                    "crop_indices": {
-                                        "x": (in_start_x, in_end_x),
-                                        "y": (in_start_y, in_end_y),
-                                        "z": (in_start_z, in_end_z),
-                                    },
-                                    "reference_shape": reference_shape,
-                                    "reference_voxel_size": reference_voxel_size,
-                                    "original_voxel_size": original_voxel_size,
-                                    "scale_match": float(scale_match),
-                                },
-                            )
-                            scan_data = None
-                            _release_scan_memory()
-                        else:
-                            print("Projecting ANTs pose into scipy rigid and applying on reference FOV")
+                        if method.lower() == "gpu-rigid" and (gpu_rigid_R is None or gpu_rigid_t is None):
+                            print(f"GPU Rigid missing R/t for {scan_name}, skipping")
+                            continue
 
-                            ants_mat_path = mat_path
-                            if not ants_mat_path or not os.path.isfile(ants_mat_path):
-                                for candidate in (
-                                    list(rigid_transform.get('fwdtransforms') or [])
-                                    + list(rigid_transform.get('invtransforms') or [])
-                                ):
-                                    if isinstance(candidate, str) and candidate.endswith('.mat') and os.path.isfile(candidate):
-                                        ants_mat_path = candidate
-                                        break
-                            if not ants_mat_path:
-                                print(f"No GenericAffine .mat from registration for {scan_name}, skipping")
-                                continue
+                        # ANTs and GPU Rigid are applied the same way: the geometry left in the
+                        # variables below is what the landmarks, masks, linked scans and the saved
+                        # alignment parameters use, so it must be the one the volume was warped with.
+                        print(f"Projecting {method_label} pose into scipy rigid and applying on reference FOV")
 
-                            _ants_rigid_log(
-                                scan_name,
-                                f"scipy rigid apply starting — reference_shape={reference_shape}",
-                            )
-                            # scan_data is already scale-matched in-place when ``scaling`` is enabled.
-                            warp = self._apply_scipy_rigid_from_ants_mat(
-                                scan_data,
-                                reference_data,
-                                ants_mat_path,
-                                scan_centroid_voxel=scan_centroid,
-                                reference_centroid_voxel=reference_centroid,
-                                rotation_center_voxel=ants_rotation_center_voxel,
-                                fixed_spacing=fixed_image_spacing,
-                                fixed_origin=fixed_image_origin,
-                                fixed_direction=fixed_image_direction,
-                                mov_paste=mov_paste,
-                                ref_paste=ref_paste,
-                                reference_shape=reference_shape,
-                                background_value=background_value,
-                                interpolation_order=interpolation_order,
-                                border_width=border_width,
-                                original_voxel_size=original_voxel_size,
-                                reference_voxel_size=reference_voxel_size,
-                                scale_match=1.0,
-                                foreground_threshold=threshold,
-                                scan_name=scan_name,
-                            )
-                            if warp is None:
-                                print(f"Scipy rigid warp failed for {scan_name}, skipping")
-                                continue
+                        ants_mat_path = mat_path
+                        if not ants_mat_path or not os.path.isfile(ants_mat_path):
+                            for candidate in (
+                                list(rigid_transform.get('fwdtransforms') or [])
+                                + list(rigid_transform.get('invtransforms') or [])
+                            ):
+                                if isinstance(candidate, str) and candidate.endswith('.mat') and os.path.isfile(candidate):
+                                    ants_mat_path = candidate
+                                    break
+                        if not ants_mat_path:
+                            print(f"No GenericAffine .mat from registration for {scan_name}, skipping")
+                            continue
 
-                            transformed_data = warp['transformed_data']
-                            rotation = warp['rotation']
-                            offset = warp['offset']
-                            padding_low = warp['padding_low']
-                            padding_high = warp['padding_high']
-                            centroid_translation = warp['centroid_translation']
-                            padded_scan_centroid = warp['padded_scan_centroid']
-                            reference_centroid_voxel = warp['reference_centroid_voxel']
-                            in_start_x, in_end_x = warp['in_start_x'], warp['in_end_x']
-                            in_start_y, in_end_y = warp['in_start_y'], warp['in_end_y']
-                            in_start_z, in_end_z = warp['in_start_z'], warp['in_end_z']
-                            out_start_x, out_end_x = warp['out_start_x'], warp['out_end_x']
-                            out_start_y, out_end_y = warp['out_start_y'], warp['out_end_y']
-                            out_start_z, out_end_z = warp['out_start_z'], warp['out_end_z']
-                            padding_bottom_val = padding_low
-                            padding_top_val = padding_high
-                            translation = centroid_translation
+                        _ants_rigid_log(
+                            scan_name,
+                            f"scipy rigid apply starting — reference_shape={reference_shape}",
+                        )
+                        # scan_data is already scale-matched in-place when ``scaling`` is enabled.
+                        warp = self._apply_scipy_rigid_from_ants_mat(
+                            scan_data,
+                            reference_data,
+                            ants_mat_path,
+                            scan_centroid_voxel=scan_centroid,
+                            reference_centroid_voxel=reference_centroid,
+                            rotation_center_voxel=ants_rotation_center_voxel,
+                            fixed_spacing=fixed_image_spacing,
+                            fixed_origin=fixed_image_origin,
+                            fixed_direction=fixed_image_direction,
+                            mov_paste=mov_paste,
+                            ref_paste=ref_paste,
+                            reference_shape=reference_shape,
+                            background_value=background_value,
+                            interpolation_order=interpolation_order,
+                            border_width=border_width,
+                            original_voxel_size=original_voxel_size,
+                            reference_voxel_size=reference_voxel_size,
+                            scale_match=1.0,
+                            foreground_threshold=threshold,
+                            scan_name=scan_name,
+                        )
+                        if warp is None:
+                            print(f"Scipy rigid warp failed for {scan_name}, skipping")
+                            continue
 
-                            scan_data = None
-                            _release_scan_memory()
+                        transformed_data = warp['transformed_data']
+                        rotation = warp['rotation']
+                        offset = warp['offset']
+                        padding_low = warp['padding_low']
+                        padding_high = warp['padding_high']
+                        centroid_translation = warp['centroid_translation']
+                        padded_scan_centroid = warp['padded_scan_centroid']
+                        reference_centroid_voxel = warp['reference_centroid_voxel']
+                        in_start_x, in_end_x = warp['in_start_x'], warp['in_end_x']
+                        in_start_y, in_end_y = warp['in_start_y'], warp['in_end_y']
+                        in_start_z, in_end_z = warp['in_start_z'], warp['in_end_z']
+                        out_start_x, out_end_x = warp['out_start_x'], warp['out_end_x']
+                        out_start_y, out_end_y = warp['out_start_y'], warp['out_end_y']
+                        out_start_z, out_end_z = warp['out_start_z'], warp['out_end_z']
+                        padding_bottom_val = padding_low
+                        padding_top_val = padding_high
+                        translation = centroid_translation
 
-                            print(f"After scipy rigid warp: {np.min(transformed_data)} to {np.max(transformed_data)}")
+                        scan_data = None
+                        _release_scan_memory()
 
-                            # Volume was size-matched before registration, so the warp
-                            # itself did not zoom. Record that factor for landmarks.
-                            if isinstance(warp.get('embed'), dict):
-                                warp['embed']['scale_match'] = float(scale_match)
-                            self.store_alignment_embedding(method, warp['embed'])
+                        print(f"After scipy rigid warp: {np.min(transformed_data)} to {np.max(transformed_data)}")
+
+                        # Volume was size-matched before registration, so the warp
+                        # itself did not zoom. Record that factor for landmarks.
+                        if isinstance(warp.get('embed'), dict):
+                            warp['embed']['scale_match'] = float(scale_match)
+                        self.store_alignment_embedding(method, warp['embed'])
 
                     # -------------------------------------------------------------------------------------------------------
                     # -------------------------------------- Manual Guidepoints Method --------------------------------------
@@ -6123,6 +6359,15 @@ class AlignToReferenceView(APIView):
                                 }
                             )
 
+                        axis_rotation = None
+                        if guidepoint_axis is not None:
+                            axis_rotation = rigidRefinement.axis_alignment(
+                                subject_guidepoints, reference_guidepoints,
+                                rigidRefinement.volume_surface_points(
+                                    scan_data, threshold, voxel_size,
+                                    subject_guidepoints, rigidRefinement.AXIS_SCAN_MARGIN),
+                                reference_axis_surface, scan_name)
+
                         # Points and volume are already scaled. Passing the factor
                         # again would zoom the volume a second time.
                         warp = self._apply_rigid_warp_from_point_pairs(
@@ -6139,6 +6384,7 @@ class AlignToReferenceView(APIView):
                             original_voxel_size,
                             scale_match=1.0,
                             scan_name=scan_name,
+                            rotation=axis_rotation,
                         )
                         if warp is None:
                             continue
@@ -6532,12 +6778,13 @@ class AlignToReferenceView(APIView):
                         scan_name=scan_name,
                     )
                     scan_metadata['threshold'] = int(scan_metadata['threshold']) + int(alignment_shift)
+                    rigidRefinement.store_base_step(scan_metadata, refine_base)
                     scan_metadata['alignment_to'] = reference
                     scan_metadata['alignment_shift'] = float(alignment_shift)
                     scan_metadata['alignment_method'] = method  # Add method information to metadata
                     scan_metadata['alignment_rigid_provenance'] = build_alignment_rigid_provenance(
                         method,
-                        scaling,
+                        scan_scaling,
                         outer_surface,
                         interpolation,
                         ants_rigid_opts,
@@ -6548,9 +6795,14 @@ class AlignToReferenceView(APIView):
                         scale_factor=scale_match,
                         compute=rigid_compute_record,
                         dino_reg_opts=dino_reg_opts if method.lower() == 'dino-reg' else None,
+                        surface_mesh_reduction=(
+                            (reference_mesh_factor, alpaca_mesh_factor) if method.lower() == 'alpaca' else None),
+                        guidepoint_axis=guidepoint_axis,
                     )
                     # Use original_voxel_size: voxel_size may have been overwritten when resampling to reference spacing
-                    scan_metadata['alignment_previous_voxel_size'] = original_voxel_size
+                    # (a refinement keeps the native spacing stored by the guidepoint step)
+                    if refine_base is None or not scan_metadata.get('alignment_previous_voxel_size'):
+                        scan_metadata['alignment_previous_voxel_size'] = original_voxel_size
                     scan_metadata['voxel_size'] = reference_voxel_size
                     if scale_match != 1:
                         scan_metadata['alignment_scale'] = float(scale_match)
@@ -6699,32 +6951,24 @@ class AlignToReferenceView(APIView):
                                     constant_values=0  # Use 0 for mask background
                                 )
                             
-                                # 3. Apply rotation with nearest neighbor (same matrix as volume)
+                                # 3. Rotation and residual translation (ANTs / DINO / GPU physical
+                                # pose) in one nearest-neighbor step: a separate order-0 shift would
+                                # round the residual to whole voxels.
+                                residual = np.asarray(
+                                    centroid_translation if centroid_translation is not None else [0, 0, 0],
+                                    dtype=np.float64,
+                                ).reshape(3)
                                 mask_rotated = ndimage.affine_transform(
                                     mask_padded,
                                     rotation,
-                                    offset=offset,  # Same offset as scan data
+                                    offset=offset - np.dot(rotation, residual),
                                     output_shape=mask_padded.shape,
                                     order=0,  # Nearest neighbor for binary mask
                                     mode='constant',
                                     cval=0
                                 )
 
-                                # 4. Residual translation (ANTs / DINO physical pose)
-                                residual = np.asarray(
-                                    centroid_translation if centroid_translation is not None else [0, 0, 0],
-                                    dtype=np.float64,
-                                ).reshape(3)
-                                if np.any(residual):
-                                    mask_rotated = ndimage.shift(
-                                        mask_rotated,
-                                        shift=residual,
-                                        order=0,
-                                        mode='constant',
-                                        cval=0,
-                                    )
-                            
-                                # 5. Create canvas and crop same as scan data
+                                # 4. Create canvas and crop same as scan data
                                 mask_transformed_canvas = np.zeros_like(reference_data, dtype=mask_dtype)
                             
                                 # Use same crop indices as calculated for scan data
@@ -6749,17 +6993,7 @@ class AlignToReferenceView(APIView):
                                 if scale_match != 1:
                                     mask_data = ndimage.zoom(mask_data, scale_match, order=0, mode='constant', cval=0)
                             
-                                # 2. Apply same padding as scan data (using same padding values)
-                                mask_padded = np.pad(
-                                    mask_data.astype(mask_dtype), 
-                                    ((padding_bottom_val[0], padding_top_val[0]), 
-                                    (padding_bottom_val[1], padding_top_val[1]), 
-                                    (padding_bottom_val[2], padding_top_val[2])),
-                                    mode='constant',
-                                    constant_values=0
-                                ).astype(mask_dtype)
-                            
-                                # 3.-4. Rotation and translation with nearest neighbour (same offset
+                                # 2.-4. Same padding as the scan data, rotation and translation with nearest neighbour (same offset
                                 # and translation as the scan data), then
                                 # 5. canvas and crop with the scan data's crop indices. Only the
                                 # kept block is resampled, threaded: _alpaca_warp_kept_block gives
@@ -6767,15 +7001,14 @@ class AlignToReferenceView(APIView):
                                 mask_transformed_canvas = np.zeros_like(reference_data, dtype=mask_dtype)
                             
                                 # Use same crop indices as calculated for scan data (ALPACA uses different variable names)
-                                mask_transformed_canvas[
-                                    in_start_x:in_end_x,                     
-                                    in_start_y:in_end_y, 
-                                    in_start_z:in_end_z] = _alpaca_warp_kept_block(
-                                                                mask_padded, rotation.T, offset, translation,
-                                                                (out_start_x, out_start_y, out_start_z),
-                                                                (out_end_x, out_end_y, out_end_z),
-                                                                0, 0, 0,
-                                                            )
+                                _alpaca_pad_and_warp(
+                                    mask_data.astype(mask_dtype, copy=False), padding_bottom_val, padding_top_val,
+                                    rotation.T, offset, translation,
+                                    (out_start_x, out_start_y, out_start_z),
+                                    (out_end_x, out_end_y, out_end_z),
+                                    0, 0,
+                                    mask_transformed_canvas[in_start_x:in_end_x, in_start_y:in_end_y, in_start_z:in_end_z],
+                                )
                             
                                 mask_transformed = mask_transformed_canvas
 
@@ -6847,7 +7080,10 @@ class AlignToReferenceView(APIView):
                                         sib_latest_edit, sib_latest_stem = self._latest_any_edit_stem(directory, sibling_name)
                                         if sib_latest_edit >= 0:
                                             sib_edit_files = glob.glob(os.path.join(directory, "extracted", sibling_name, f"{sibling_name}_edit_{sib_latest_edit}_*.nii.gz"))
-                                            if sib_edit_files and 'aligned' in os.path.basename(sib_edit_files[0]):
+                                            # Refining the main also refines the siblings that share its
+                                            # guidepoint alignment (check_linked_edit_in_sync below).
+                                            if (sib_edit_files and 'aligned' in os.path.basename(sib_edit_files[0])
+                                                    and not (refine_base is not None and rigidRefinement.is_refinable(directory, sibling_name, reference))):
                                                 linked_propagation_results.append({'scan_name': sibling_name, 'status': 'skipped', 'reason': 'already aligned'})
                                                 print(f"  Sibling {sibling_name} already aligned, skipping")
                                                 continue
@@ -6900,32 +7136,19 @@ class AlignToReferenceView(APIView):
                                             if scale_match != 1:
                                                 sib_data = ndimage.zoom(sib_data, scale_match, order=interpolation_order, mode='constant', cval=0)
                                         
-                                            # Pad
-                                            sib_padded = np.pad(
-                                                sib_data.astype(sib_dtype),
-                                                ((padding_bottom_val[0], padding_top_val[0]),
-                                                 (padding_bottom_val[1], padding_top_val[1]),
-                                                 (padding_bottom_val[2], padding_top_val[2])),
-                                                mode='constant',
-                                                constant_values=0
-                                            ).astype(sib_dtype)
-                                        
-                                            # Rotate + translate (both with the chosen interpolation),
+                                            # Pad, rotate + translate (both with the chosen interpolation),
                                             # then canvas and crop. Only the kept block is resampled,
                                             # threaded: same voxels as affine_transform + shift over the
                                             # padded canvas (_alpaca_warp_kept_block).
                                             sib_canvas = np.zeros_like(reference_data, dtype=sib_dtype)
-                                            sib_canvas[
-                                                in_start_x:in_end_x,
-                                                in_start_y:in_end_y,
-                                                in_start_z:in_end_z
-                                            ] = _alpaca_warp_kept_block(
-                                                sib_padded, rotation.T, offset, translation,
+                                            _alpaca_pad_and_warp(
+                                                sib_data.astype(sib_dtype, copy=False), padding_bottom_val, padding_top_val,
+                                                rotation.T, offset, translation,
                                                 (out_start_x, out_start_y, out_start_z),
                                                 (out_end_x, out_end_y, out_end_z),
-                                                interpolation_order, interpolation_order, 0,
+                                                interpolation_order, interpolation_order,
+                                                sib_canvas[in_start_x:in_end_x, in_start_y:in_end_y, in_start_z:in_end_z],
                                             )
-                                            sib_padded = None
                                             sib_transformed = sib_canvas
                                         
                                         elif uses_scipy_centroid_embed_rigid(method):
@@ -7007,10 +7230,16 @@ class AlignToReferenceView(APIView):
                                         atomic_nib_save_parallel(sib_nifti, sib_output_path)
                                     
                                         # Update sibling metadata: copy alignment fields from main
+                                        rigidRefinement.store_base_step(
+                                            sib_metadata,
+                                            rigidRefinement.snapshot_step(sib_metadata, sib_latest_stem)
+                                            if refine_base is not None else None,
+                                        )
                                         sib_metadata['alignment_to'] = reference
                                         sib_metadata['alignment_shift'] = 0
                                         sib_metadata['alignment_method'] = method
-                                        if sib_metadata.get('voxel_size') is not None:
+                                        if sib_metadata.get('voxel_size') is not None and (
+                                                refine_base is None or not sib_metadata.get('alignment_previous_voxel_size')):
                                             sib_metadata['alignment_previous_voxel_size'] = sib_metadata['voxel_size']
                                         sib_metadata['voxel_size'] = reference_voxel_size
                                         if scale_match != 1:
@@ -7059,26 +7288,16 @@ class AlignToReferenceView(APIView):
                                                 sib_mask_data = _match_reference_spacing(sib_mask_data, original_voxel_size, reference_voxel_size, order=0)
                                                 if scale_match != 1:
                                                     sib_mask_data = ndimage.zoom(sib_mask_data, scale_match, order=0, mode='constant', cval=0)
-                                                sib_mask_padded = np.pad(
-                                                    sib_mask_data.astype(sib_mask_dtype),
-                                                    ((padding_bottom_val[0], padding_top_val[0]),
-                                                     (padding_bottom_val[1], padding_top_val[1]),
-                                                     (padding_bottom_val[2], padding_top_val[2])),
-                                                    mode='constant',
-                                                    constant_values=0
-                                                ).astype(sib_mask_dtype)
                                                 # Nearest-neighbour rotation + translation, kept block
                                                 # only, threaded (_alpaca_warp_kept_block: same voxels).
                                                 sib_mask_canvas = np.zeros_like(reference_data, dtype=sib_mask_dtype)
-                                                sib_mask_canvas[
-                                                    in_start_x:in_end_x,
-                                                    in_start_y:in_end_y,
-                                                    in_start_z:in_end_z
-                                                ] = _alpaca_warp_kept_block(
-                                                    sib_mask_padded, rotation.T, offset, translation,
+                                                _alpaca_pad_and_warp(
+                                                    sib_mask_data.astype(sib_mask_dtype, copy=False), padding_bottom_val, padding_top_val,
+                                                    rotation.T, offset, translation,
                                                     (out_start_x, out_start_y, out_start_z),
                                                     (out_end_x, out_end_y, out_end_z),
-                                                    0, 0, 0,
+                                                    0, 0,
+                                                    sib_mask_canvas[in_start_x:in_end_x, in_start_y:in_end_y, in_start_z:in_end_z],
                                                 )
                                                 sib_mask_transformed = sib_mask_canvas
                                             elif uses_scipy_centroid_embed_rigid(method):
@@ -7095,27 +7314,20 @@ class AlignToReferenceView(APIView):
                                                     mode='constant',
                                                     constant_values=0
                                                 )
+                                                # One nearest-neighbor step, as for the main's mask.
+                                                residual = np.asarray(
+                                                    centroid_translation if centroid_translation is not None else [0, 0, 0],
+                                                    dtype=np.float64,
+                                                ).reshape(3)
                                                 sib_mask_rotated = ndimage.affine_transform(
                                                     sib_mask_padded,
                                                     rotation,
-                                                    offset=offset,
+                                                    offset=offset - np.dot(rotation, residual),
                                                     output_shape=sib_mask_padded.shape,
                                                     order=0,
                                                     mode='constant',
                                                     cval=0
                                                 )
-                                                residual = np.asarray(
-                                                    centroid_translation if centroid_translation is not None else [0, 0, 0],
-                                                    dtype=np.float64,
-                                                ).reshape(3)
-                                                if np.any(residual):
-                                                    sib_mask_rotated = ndimage.shift(
-                                                        sib_mask_rotated,
-                                                        shift=residual,
-                                                        order=0,
-                                                        mode='constant',
-                                                        cval=0,
-                                                    )
                                                 sib_mask_canvas = np.zeros_like(reference_data, dtype=sib_mask_dtype)
                                                 sib_mask_canvas[
                                                     in_start_x:in_end_x,
@@ -7204,6 +7416,8 @@ class AlignToReferenceView(APIView):
                 # (rolled back by its transaction) is aligned once more, alone.
                 if alpaca_ahead.retry_alone(e):
                     continue
+                if isinstance(e, alpacaLowMemory.ScanTooLargeError):
+                    too_large_scans.append(scan_name)
                 print(f"Error processing scan {scan_name}: {str(e)}")
                 continue
 
@@ -7232,8 +7446,12 @@ class AlignToReferenceView(APIView):
                 }
             )
 
+        message = f'Alignment complete using {method} method'
+        if too_large_scans:
+            message += (f". Not aligned, too large for this computer's free memory: "
+                        f"{', '.join(too_large_scans)}")
         return Response({
-            'message': f'Alignment complete using {method} method',
+            'message': message,
             'linked_propagation': linked_propagation_results if propagate_linked else None
         }, status=status.HTTP_200_OK)
 
@@ -7583,12 +7801,24 @@ class InvertAlignmentLandmarksView(APIView):
             return _skip('landmark file is empty')
 
         # --- Apply inverse transform ---
-        inverted_mm = self._invert_landmarks(
-            landmarks_mm, params, metadata,
-            scan_dir=scan_dir,
-            scan_name=scan_name,
-            alignment_method=metadata.get('alignment_method'),
-        )
+        # A refined guidepoint alignment is two rigid steps (rigidRefinement.py): undo the
+        # refinement first (unless these landmarks sit on the guidepoint edit itself), then
+        # the guidepoint step. The voxel spacing is the reference's in both.
+        base_edit_num, base_params = rigidRefinement.base_step(metadata)
+        steps = [metadata]
+        if base_params is not None:
+            guidepoint_step = rigidRefinement.base_step_view(metadata)
+            if not guidepoint_step.get('alignment_calculated_parameters'):
+                return _skip('no alignment_calculated_parameters for the guidepoint step')
+            steps = [guidepoint_step] if latest_edit_num <= base_edit_num else [metadata, guidepoint_step]
+        inverted_mm = landmarks_mm
+        for step in steps:
+            inverted_mm = self._invert_landmarks(
+                inverted_mm, step['alignment_calculated_parameters'], step,
+                scan_dir=scan_dir,
+                scan_name=scan_name,
+                alignment_method=step.get('alignment_method'),
+            )
 
         write_info = self._write_pre_alignment_landmarks(
             scan_dir, scan_name, inverted_mm, overwrite_existing,
@@ -7635,7 +7865,8 @@ class InvertAlignmentLandmarksView(APIView):
 
     def _recover_alignment_translation_voxel(self, scan_dir, scan_name, params, metadata):
         """
-        Recover ALPACA residual translation when it was not persisted.
+        Recover the residual translation of an ALPACA or old GPU Rigid alignment that did not
+        persist it. ``alignment_rotation_matrix`` in params is the column-vector R used below.
 
         Replays the known inverse mapping for many aligned-canvas FG samples and
         maximises intensity correlation with the pre-alignment volume:
@@ -7803,7 +8034,31 @@ class InvertAlignmentLandmarksView(APIView):
                 landmarks_mm, params, metadata, scan_dir=scan_dir, scan_name=scan_name
             )
 
+        old_gpu_rigid = is_old_gpu_rigid_record(params, method)
+        if old_gpu_rigid:
+            if rigidRefinement.base_step(metadata)[1] is not None:
+                raise ValueError("this GPU Rigid refinement was saved without its translation; "
+                                 "delete it and run it again")
+            # Same record in today's convention: the matrix was stored along ANTs' physical axes
+            # (LPS) instead of the voxel axes. The lost translation is recovered below.
+            aligned_path = self._resolve_aligned_volume_path(scan_dir, scan_name)
+            if not aligned_path:
+                raise ValueError("the aligned volume of this old GPU Rigid alignment was not found")
+            axes = nib.load(aligned_path).affine[:3, :3]
+            axes = np.diag([-1.0, -1.0, 1.0]) @ (axes / np.linalg.norm(axes, axis=0))
+            column_rotation = axes.T @ np.array(params['alignment_rotation_matrix'], dtype=float) @ axes
+            params = {
+                **params,
+                'alignment_rotation_matrix': column_rotation.T.tolist(),
+                'alignment_crop_indices': None,
+                'alignment_translation_voxel': None,
+            }
         R               = np.array(params['alignment_rotation_matrix'], dtype=float)
+        if uses_scipy_centroid_embed_rigid(method):
+            # Guidepoints, ANTs, DINO-Reg and GPU Rigid store the row-vector matrix
+            # (rotated = centered @ R, see _transform_landmarks_guidepoints): R in the
+            # equations above is its transpose.
+            R = R.T
         rotation_center = np.array(params['alignment_rotation_center_voxel'], dtype=float)
         canvas_centroid = np.array(params['alignment_canvas_centroid_voxel'], dtype=float)
         padding_low     = np.array(params['alignment_padding_low'], dtype=float)
@@ -7815,10 +8070,10 @@ class InvertAlignmentLandmarksView(APIView):
         recovered = False
         if 'alignment_translation_voxel' in params and params['alignment_translation_voxel'] is not None:
             translation = np.array(params['alignment_translation_voxel'], dtype=float)
-        elif method == 'alpaca' and scan_dir and scan_name:
-            # Missing on older ALPACA projects — recover from before/after volumes.
+        elif (method == 'alpaca' or old_gpu_rigid) and scan_dir and scan_name:
+            # Missing on older ALPACA and GPU Rigid projects — recover from before/after volumes.
             translation = self._recover_alignment_translation_voxel(
-                scan_dir, scan_name, params, metadata,
+                scan_dir, scan_name, {**params, 'alignment_rotation_matrix': R}, metadata,
             )
             recovered = True
         else:
@@ -7830,7 +8085,7 @@ class InvertAlignmentLandmarksView(APIView):
                 json_path = os.path.join(scan_dir, f'{scan_name}.json')
                 with open(json_path, 'r') as jf:
                     meta_out = json.load(jf)
-                acp = dict(meta_out.get('alignment_calculated_parameters') or params)
+                acp = dict(params if old_gpu_rigid else meta_out.get('alignment_calculated_parameters') or params)
                 acp['alignment_translation_voxel'] = translation.tolist()
                 acp['alignment_translation_recovered'] = True
                 meta_out['alignment_calculated_parameters'] = acp

@@ -27,7 +27,9 @@ from scipy.ndimage import gaussian_filter, zoom
 from skimage import measure
 
 from . import alpacaAhead
+from . import alpacaLowMemory
 from . import parallelVolumeOps
+from . import rigidRefinement
 from .ALPACA import ALPACA
 from .niftiVoxels import nifti_voxels
 
@@ -52,33 +54,46 @@ def _release_scan_memory():
 
 
 def alpaca_background_value(scan_data, threshold):
-    """AlignToReferenceView.get_background_value (moved here unchanged; the view's
-    method calls it): the most common background grey value below the threshold."""
-    # Get values below threshold
-    background_values = scan_data[scan_data < threshold]
-    
+    """AlignToReferenceView.get_background_value (moved here; the view's method
+    calls it): the most common background grey value below the threshold."""
+    # In slabs along the first axis: the values below the threshold used to be copied out
+    # twice (near-full copies of a scan that is mostly background). Counts are integers, so
+    # the sums over the slabs are the same numbers.
+    rows = max(1, int(16_000_000 // max(1, scan_data[:1].size)))
+    slabs = [scan_data[start:start + rows] for start in range(0, scan_data.shape[0], rows)]
+
     # Get the minimum value
     min_value = np.min(scan_data)
-    
-    # Count occurrences of minimum value
-    min_count = np.sum(background_values == min_value)
-    
-    # Create bins for other background values (excluding min_value)
-    other_background = background_values[background_values > min_value]
-    
-    if len(other_background) > 0:
-        bins = np.arange(np.min(other_background), threshold, 100)
+
+    # Count occurrences of the minimum value below the threshold, and find the lowest other
+    # background value
+    min_count = 0
+    other_min = None
+    for slab in slabs:
+        if min_value < threshold:
+            min_count += int(np.count_nonzero(slab == min_value))
+        others = slab[(slab < threshold) & (slab > min_value)]
+        if others.size:
+            lowest = np.min(others)
+            other_min = lowest if other_min is None or lowest < other_min else other_min
+
+    if other_min is not None:
+        # Create bins for other background values (excluding min_value)
+        bins = np.arange(other_min, threshold, 100)
         # Ensure we have at least 2 bins
         if len(bins) < 2:
-            bins = np.linspace(np.min(other_background), threshold, 2)
-        
+            bins = np.linspace(other_min, threshold, 2)
+
         # Calculate histogram of non-minimum background values
-        hist, bin_edges = np.histogram(other_background, bins=bins)
-        
+        hist = np.zeros(len(bins) - 1, dtype=np.int64)
+        for slab in slabs:
+            hist += np.histogram(slab[(slab < threshold) & (slab > min_value)], bins=bins)[0]
+        bin_edges = bins
+
         # If count of min_value is greater than any other bin, return min_value
         if min_count > np.max(hist):
             return min_value
-        
+
         # Otherwise return the mode
         bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
         return bin_centers[np.argmax(hist)]
@@ -130,12 +145,16 @@ def _alpaca_subject_facts(scan_path, scan_metadata, options):
         'voxels': int(np.prod(shape, dtype=np.int64)),
         'itemsize': itemsize,
         'zoom': zoom_factor,
+        # Refinement of a guidepoint alignment that already matched the size: no size step.
+        'keep_size': rigidRefinement.size_already_matched(scan_metadata),
         'key': (scan_path, int(file_stat.st_size), int(file_stat.st_mtime_ns),
-                repr(threshold), repr(voxel_size), options['key']),
+                repr(threshold), repr(voxel_size),
+                rigidRefinement.size_already_matched(scan_metadata), options['key']),
     }
 
 
-def _alpaca_prepare_voxel_subject(scan_name, facts, options, claim=None, log=print, progress=None):
+def _alpaca_prepare_voxel_subject(scan_name, facts, options, claim=None, log=print, progress=None,
+                                  room=None):
     """Everything the ALPACA branch needs from a voxel subject before its alignment: the
     scan (resampled to the reference voxel size and, with scaling, to the reference's
     centroid size), its background value, its surface mesh and, with outer_surface, that
@@ -155,6 +174,10 @@ def _alpaca_prepare_voxel_subject(scan_name, facts, options, claim=None, log=pri
     in total (alpacaAhead's formulas); False means there is no room for it now: a scaled
     volume stops the preparation (alpacaAhead.NotNow), the outer surface is left to the
     alignment. log: print-like. progress(ninths, message): the loop's progress messages.
+    room() -> bytes: given by the loop when it prepares the subject itself; the surface is
+    then taken at a lower resolution if the full one does not fit (pipeline/
+    alpacaLowMemory.py; 'mesh_factor' in the result). Without it (the subject is prepared
+    ahead, which the governor allows only when it fits) always at full resolution.
     """
     claim = claim or (lambda _bytes: True)
     started = time.perf_counter()
@@ -211,7 +234,7 @@ def _alpaca_prepare_voxel_subject(scan_name, facts, options, claim=None, log=pri
     # Initial size match, after voxel spacing already matches the reference.
     # The volume is zoomed once here; later warps must not zoom again.
     scale_match = 1.0
-    if options['scaling']:
+    if options['scaling'] and not facts.get('keep_size'):
         subject_size_vertices = post_threshold_mesh_vertices(
             scan_data,
             threshold,
@@ -260,13 +283,19 @@ def _alpaca_prepare_voxel_subject(scan_name, facts, options, claim=None, log=pri
 
     # Marching cubes to get the surface mesh
     # (blur: same array as scipy's gaussian_filter, in threaded slabs)
-    volume = parallelVolumeOps.gaussian_filter(scan_data, 1.0)
+    mesh_factor = 1
+    if room is not None:
+        # Prepared by the loop: the mesh is counted first and must fit (alpacaLowMemory).
+        vertices, faces, mesh_factor = alpacaLowMemory.surface_mesh(
+            scan_data, threshold, reference_voxel_size, outer_surface, room, log=log)
+    else:
+        volume = parallelVolumeOps.gaussian_filter(scan_data, 1.0)
 
-    # Print signal to noise ratio after gaussian filtering
-    log("Signal to noise ratio after gaussian filtering: ", alpacaAhead.mean_over_std(volume))
+        # Print signal to noise ratio after gaussian filtering
+        log("Signal to noise ratio after gaussian filtering: ", alpacaAhead.mean_over_std(volume))
 
-    # Apply the Marching Cubes algorithm to extract the mesh's vertices and faces from the volume data
-    vertices, faces, _, _ = measure.marching_cubes(volume, level=threshold, spacing=(reference_voxel_size, reference_voxel_size, reference_voxel_size))
+        # Apply the Marching Cubes algorithm to extract the mesh's vertices and faces from the volume data
+        vertices, faces, _, _ = measure.marching_cubes(volume, level=threshold, spacing=(reference_voxel_size, reference_voxel_size, reference_voxel_size))
 
     # Invert the faces
     faces = faces[:, ::-1]
@@ -318,6 +347,7 @@ def _alpaca_prepare_voxel_subject(scan_name, facts, options, claim=None, log=pri
         'vertices': vertices,
         'faces': faces,
         'outer_surface': subject_outer,
+        'mesh_factor': mesh_factor,
         'seconds': time.perf_counter() - started,
     }
 

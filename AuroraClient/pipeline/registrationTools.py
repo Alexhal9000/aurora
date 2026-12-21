@@ -623,7 +623,13 @@ class RegistrationTools():
         # (bit-identical for integer volumes, in threaded slabs without the padded copy;
         # other dtypes run exactly those two calls).
         sf = resolution_factor
-        downscaled_volume = block_mean_padded(image_data, sf)
+        if sf == 1 and (image_data.dtype == np.float32 or (
+                np.issubdtype(image_data.dtype, np.integer) and image_data.dtype.itemsize <= 4)):
+            # A full-resolution copy: the mean of one voxel is the voxel. Straight to the
+            # float32 used below, without a float64 volume (8 bytes per voxel) in between.
+            downscaled_volume = np.asarray(image_data).astype(np.float32)
+        else:
+            downscaled_volume = block_mean_padded(image_data, sf)
         #downscaled_volume = gaussian_filter(downscaled_volume, sigma=0.3)  # optional post-pool blur for JPEG size; comment out to disable
         image_data = None
         gc.collect()
@@ -636,13 +642,16 @@ class RegistrationTools():
         if data_max > data_min:
             scale_factor = (data_max - data_min) / 255.0
             zero_point_shift = data_min
-            normalized = (downscaled_volume - zero_point_shift) / scale_factor
+            # Row by row: the same values as one expression over the volume, without its two
+            # extra float32 volumes.
+            image_data_8bit = np.empty(downscaled_volume.shape, dtype=np.uint8)
+            for row in range(downscaled_volume.shape[0]):
+                normalized = (downscaled_volume[row] - zero_point_shift) / scale_factor
+                image_data_8bit[row] = np.clip(normalized, 0, 255).astype(np.uint8)
         else:
             scale_factor = 1.0
             zero_point_shift = data_min
-            normalized = np.zeros_like(downscaled_volume, dtype=np.float32)
-
-        image_data_8bit = np.clip(normalized, 0, 255).astype(np.uint8)
+            image_data_8bit = np.zeros(downscaled_volume.shape, dtype=np.uint8)
 
         downscaled_volume = None
         normalized = None

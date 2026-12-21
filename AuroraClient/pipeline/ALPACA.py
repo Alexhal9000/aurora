@@ -34,6 +34,11 @@ from . import parallelVolumeOps
 
 # Fixed Poisson-disk budget for alignment: reference always uses this many samples; the
 # subject uses the same count scaled by incoming vertex ratio (target_vertices/source_vertices).
+# Refinement of a manual guidepoint alignment (start_pose_scale): RANSAC poses turned more
+# than this from the guidepoint one are left out. Wide enough for roughly placed points,
+# narrow enough to rule out the flips a (near) symmetric shape allows.
+REFINE_MAX_TURN_DEGREES = 45.0
+
 ALIGNMENT_REFERENCE_POISSON_POINTS = 5000
 
 # Closest-point scenes kept for reuse inside ALPACA.reuse_mesh_scenes() (per thread, so
@@ -1232,12 +1237,26 @@ class ALPACA:
         reference_cache=None,
         target_outer_surface=None,
         ransac_pool=None,
+        start_pose_scale=None,
+        start_pose_free_axis=None,
+        mesh_reduction=(1, 1),
     ):
         # target_outer_surface: optional result of subject_outer_surface() for these very
         # target arrays, built before this call (None = build it here, as before).
         # ransac_pool: optional {"keep": bool, "promised_bytes": int} for the worker pool of
         # the RANSAC tries (alpacaRansacWorker.run_ransac_attempts); None = a pool per call.
         # Neither changes the alignment.
+        # mesh_reduction: (reference, subject) factors at which the two surfaces were taken
+        # (alpacaLowMemory.surface_mesh; 1 = full resolution).
+        #
+        # start_pose_scale: None = free search over all orientations (as always). A number
+        # means both meshes are already roughly aligned in one shared frame and this is a
+        # refinement; the number is the size factor the target was multiplied by (about the
+        # origin) since then, 1.0 if none. The current pose then joins the RANSAC candidates
+        # and those turned more than REFINE_MAX_TURN_DEGREES from it are dropped.
+        # start_pose_free_axis: with start_pose_scale, a unit vector about which the current
+        # pose is not settled (two guidepoints): a RANSAC pose may turn freely about it, only
+        # the tilt of the axis is limited.
         #
         # resource_tier_callback(tier): optional; receives the RANSAC pool's resource tier
         # {"level", "reason"} (alpacaRansacWorker.plan_pool_with_tier) so the engine can show
@@ -1616,6 +1635,10 @@ class ALPACA:
         else:
             source_count = len(source_vertices)
             vertex_ratio = len(target_vertices) / max(source_count, 1)
+            # A surface taken at 1/f resolution has about 1/f^2 of the vertices: compare the
+            # two as if both were at full resolution.
+            if mesh_reduction[0] != mesh_reduction[1]:
+                vertex_ratio *= (mesh_reduction[1] / mesh_reduction[0]) ** 2
             print("vertex_ratio: ", vertex_ratio)
             n_landmarks_target = max(
                 1, int(round(ALIGNMENT_REFERENCE_POISSON_POINTS * vertex_ratio))
@@ -1894,6 +1917,33 @@ class ALPACA:
         )
         print(f"RANSAC tries done in {time.time() - _ransac_t0:.1f} s.")
         stage_clock.lap(f"{len(ransac_plans)} RANSAC tries")
+
+        if start_pose_scale is not None:
+            # Current pose in the normalized frame (each cloud about its own centroid): no
+            # turn, and the offset left between the centroids. The target's scaling about
+            # the origin is taken out of its centroid, so scaling does not move the pose.
+            start_pose = np.eye(4)
+            start_pose[:3, 3] = (
+                np.asarray(source_centroid) - np.asarray(target_centroid) / float(start_pose_scale)
+            ) / scale_factor
+            if start_pose_free_axis is None:
+                turn_cosines = [(np.trace(T[:3, :3]) - 1.0) / 2.0 for T in candidate_transforms]
+            else:
+                axis = np.asarray(start_pose_free_axis, dtype=np.float64)
+                turn_cosines = [axis @ T[:3, :3] @ axis for T in candidate_transforms]
+            turns = [float(np.degrees(np.arccos(np.clip(c, -1.0, 1.0)))) for c in turn_cosines]
+            near = [i for i, turn in enumerate(turns) if turn <= REFINE_MAX_TURN_DEGREES]
+            burn_in_distances = np.column_stack(
+                [burn_in_distances[:, near], collect_nn_distances_for_transform(start_pose)]
+            )
+            candidate_transforms = [candidate_transforms[i] for i in near] + [start_pose]
+            print(
+                f"Refining the current pose: {len(near)}/{len(turns)} RANSAC poses within "
+                f"{REFINE_MAX_TURN_DEGREES:.0f} degrees of it "
+                f"{'' if start_pose_free_axis is None else '(any turn about the guidepoint axis) '}"
+                f"are kept (renumbered below); "
+                f"the current pose is candidate {len(candidate_transforms)}."
+            )
 
         # Scoring and ICP below read normals from these clouds; the serial loop left them at
         # the last try's settings, so recompute exactly those (scoring and point-to-plane ICP
@@ -2253,12 +2303,20 @@ class ALPACA:
         reference_cache=None,
         target_outer_surface=None,
         ransac_pool=None,
+        start_pose_scale=None,
+        start_pose_free_axis=None,
+        mesh_reduction=(1, 1),
     ):
         """Align reference mesh to subject mesh (standard scan-to-reference rigid registration).
 
         target_outer_surface: optional result of subject_outer_surface() for these target
         arrays (built ahead by the caller). ransac_pool: optional worker-pool options of a
         batch. See _align_landmarks_to_mesh_impl; results do not depend on either.
+        mesh_reduction: (reference, subject) resolution factors of the two surfaces when
+        memory was short (alpacaLowMemory.surface_mesh).
+
+        start_pose_scale: optional, refines the pose the meshes already have instead of
+        searching all orientations (see _align_landmarks_to_mesh_impl).
 
         resource_tier_callback: optional callable(tier) for the "Optimized" progress capsule
         (see _align_landmarks_to_mesh_impl); results do not depend on it.
@@ -2280,6 +2338,9 @@ class ALPACA:
             reference_cache=reference_cache,
             target_outer_surface=target_outer_surface,
             ransac_pool=ransac_pool,
+            start_pose_scale=start_pose_scale,
+            start_pose_free_axis=start_pose_free_axis,
+            mesh_reduction=mesh_reduction,
         )
 
     def align_pointcloud_to_mesh(

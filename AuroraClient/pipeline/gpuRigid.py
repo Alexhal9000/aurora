@@ -702,7 +702,14 @@ def _run_gpu_rigid_registration(
         init_moment_tensor = None
         init_translation_tensor = None
 
-        if opts.get("initializer", "moments") != "identity":
+        # refine_from_current: the pair is already roughly aligned (refinement of a manual
+        # guidepoint alignment), so the rigid refine starts from the pasted pose. Moments
+        # could turn a near-symmetric shape around.
+        refine_from_current = bool(opts.get("refine_from_current", False))
+        if refine_from_current:
+            init_moment_tensor = torch.eye(3, dtype=torch.float32, device=device).unsqueeze(0)
+            init_translation_tensor = torch.zeros((1, 3), dtype=torch.float32, device=device)
+        elif opts.get("initializer", "moments") != "identity":
             _notify(
                 f"FireANTs moments at scale={moments_scale} "
                 f"(intensity-only, transl_mode={transl_mode})"
@@ -826,11 +833,11 @@ def _run_gpu_rigid_registration(
             "ncc": metrics["ncc"],
             "iou": metrics["iou"],
             "initializer_record": {
-                "path": opts.get("initializer", "moments"),
+                "path": "identity" if refine_from_current else opts.get("initializer", "moments"),
                 "stage": stage,
                 "direction": direction,
             },
-            "initializer_used": opts.get("initializer", "moments"),
+            "initializer_used": "identity" if refine_from_current else opts.get("initializer", "moments"),
             "success": True,
             "debug_dir": debug_dir,
             "compute": compute_provenance(device, "float32"),

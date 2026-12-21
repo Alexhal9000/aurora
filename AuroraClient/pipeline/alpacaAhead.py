@@ -110,8 +110,8 @@ _PADDING_GUESS = 2.5
 _WARP_THREAD_BYTES = int(0.045 * GB)
 _VOLUME_THREADS = 16
 # Saves after the warp: the aligned volume, its copy for the parallel gzip writer, and the
-# lossy preview copy (up to 17 bytes per reference voxel at full resolution).
-_LOSSY_BYTES_PER_VOXEL = 17
+# lossy preview copy (float32 and 8-bit volumes at full resolution; less when it is reduced).
+_LOSSY_BYTES_PER_VOXEL = 5
 _LATE_FIXED_BYTES = int(0.3 * GB)
 # Room the volume threads (smoothing, warp, gzip) keep for themselves: they size
 # themselves from the governor's budget, which already has this batch's promises taken
@@ -599,6 +599,21 @@ class AheadBatch:
         return result
 
     # -- the subject being aligned ----------------------------------------------------
+
+    def room(self):
+        """Bytes the subject being aligned may still use now, above the reserve and what
+        the work ahead was promised; None when memory cannot be read. What the subject
+        already holds is not free any more, so it is not counted twice."""
+        memory = resourceGovernor.memory_now()
+        if memory is None:
+            return None
+        if not self.active or self._governed is None:
+            return resourceGovernor.memory_budget_bytes()
+        room = memory["available"] - resourceGovernor.reserve_bytes(memory["total"])
+        job = self._job
+        if job is not None:
+            room -= job.bytes * self._governed.factor
+        return max(0.0, float(room))
 
     def claim(self, new_bytes):
         """The subject being aligned will use `new_bytes` from here on (it runs in any

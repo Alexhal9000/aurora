@@ -201,6 +201,7 @@ from .rigidAlignment import (
 from .resampleAnisotropicVoxels import DeformationBasedMRIInterpolator
 from . import isotropicResampling  # anisotropic voxels the registration-based path does not cover
 from .averagePooling import apply_extract_scaling, normalize_scaling_factor
+from . import rigidRefinement  # guidepoint alignment refined by a second rigid step (undo, export scale)
 from . import marketLink  # Marketplace atlas: fixed threshold + landmark sets
 from . import parallelVolumeOps  # exact threaded blur/block mean for the extraction threshold
 from . import resourceGovernor  # how many scans run at once, re-checked while a batch runs (2.0.3)
@@ -7966,8 +7967,19 @@ class MarchingCubesView(APIView):
                     if full_resolution:
                         ref_resolution_factor = 1
                         ref_voxel_size = ref_metadata['voxel_size']
-                        # Same iso level as the subject mesh (already computed for this request)
-                        ref_threshold = np.clip(threshold, np.min(ref_volume), np.max(ref_volume))
+                        # The reference's own threshold for the edit read (as the lossy branch
+                        # below), never the subject's: subject and reference can be on different
+                        # intensity scales (e.g. a 0-100 shape image vs a 0-16534 atlas), and the
+                        # subject's iso level then cut the reference at background, so every
+                        # vertex measured far away and the full-res heatmap was all red while
+                        # the lossy one looked right (Andreas, 2026-12-18).
+                        ref_threshold = resolve_edit_threshold(
+                            ref_metadata, os.path.dirname(ref_json_path), elastic_to,
+                            os.path.basename(latest_edit_path),
+                        )
+                        if ref_threshold is None:
+                            ref_threshold = threshold
+                        ref_threshold = np.clip(float(ref_threshold), np.min(ref_volume), np.max(ref_volume))
                     else:
                         ref_lossy_params = ref_metadata.get('lossy_compression', [])
                         if isinstance(ref_lossy_params, dict):
@@ -14871,10 +14883,16 @@ class DeleteEditView(APIView):
                     # Restore the native spacing saved by the alignment. Only a real value:
                     # the key stays in the metadata as null after an earlier restore (or a
                     # second aligned edit), and copying that null wiped voxel_size.
-                    previous_voxel_size = scan_metadata.get('alignment_previous_voxel_size')
-                    if isinstance(previous_voxel_size, (int, float)) and previous_voxel_size > 0:
-                        scan_metadata['voxel_size'] = previous_voxel_size
-                    scan_metadata['alignment_previous_voxel_size'] = None
+                    # A deleted refinement leaves the guidepoint alignment under it, on the
+                    # same spacing: its metadata comes back instead (rigidRefinement.py).
+                    remaining_edits = {
+                        edit_number_and_kind(filename, stem)[0] for stem in list_edit_stems(directory, filename)
+                    }
+                    if not rigidRefinement.restore_base_step(scan_metadata, remaining_edits):
+                        previous_voxel_size = scan_metadata.get('alignment_previous_voxel_size')
+                        if isinstance(previous_voxel_size, (int, float)) and previous_voxel_size > 0:
+                            scan_metadata['voxel_size'] = previous_voxel_size
+                        scan_metadata['alignment_previous_voxel_size'] = None
                     # Subject-level ANTs/GPU rigid sidecar is not edit-numbered; remove it
                     # with the aligned edit so a later re-align cannot reuse a stale .mat.
                     for ants_mat in (
@@ -17512,7 +17530,9 @@ def _apply_main_elastic_to_linked_child(directory, child, main_name, main_elasti
     large = int(np.prod(moving_numpy.shape)) > 512 ** 3
     if not large:
         try:
-            import nibabel as nib
+            # Module-level nib: a local import here made nib a local name for the whole
+            # function, so scans above 512^3 (this block skipped) crashed with
+            # UnboundLocalError at the save below (Andreas, 2026-12-18).
             for _t in (transforms or []):
                 if isinstance(_t, str) and _t.endswith(('.nii', '.nii.gz')) and os.path.isfile(_t):
                     if tuple(int(n) for n in nib.load(_t).header.get_data_shape()[:3]) != tuple(fixed_shape):
@@ -23499,6 +23519,11 @@ class SaveGuidepointsView(APIView):
                 guidepoints_path = os.path.join(directory, root_path, filename + "_guidepoints.json")
             tracked_remove(guidepoints_path)
             return Response({'message': 'Guidepoints deleted successfully'}, status=status.HTTP_200_OK)
+        if len(guidepoints) < rigidRefinement.MIN_GUIDEPOINTS:
+            return Response(
+                {'error': f'At least {rigidRefinement.MIN_GUIDEPOINTS} guidepoints are needed (3 or more recommended).'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         # Restructure the guidepoints to be a list of [x, y, z] rows
         guidepoints = [[point['position']['x'], point['position']['y'], point['position']['z']] for point in guidepoints]
 
@@ -27620,14 +27645,9 @@ def landmark_export_alignment_scale(scan_dir, scan_name, metadata, landmarks_pat
     (elastic included) are that many times the specimen's real size. Raw landmarks
     (``<scan>_landmarks.json``) and edits before the first ``_aligned`` edit are still at
     native size. If no ``_aligned`` edit is left on disk (intermediates cleared keeps only
-    the last edits), edit landmarks are taken as post-alignment.
+    the last edits), edit landmarks are taken as post-alignment. A refined guidepoint
+    alignment has two factors, one per rigid step (rigidRefinement.alignment_scale_at_edit).
     """
-    try:
-        scale = float(metadata.get('alignment_scale') or 1.0)
-    except (TypeError, ValueError):
-        return 1.0
-    if not np.isfinite(scale) or scale <= 0.0 or scale == 1.0:
-        return 1.0
     base = os.path.basename(landmarks_path)
     if base.startswith(scan_name):
         base = base[len(scan_name):]
@@ -27637,7 +27657,7 @@ def landmark_export_alignment_scale(scan_dir, scan_name, metadata, landmarks_pat
     first_aligned = first_aligned_edit_number(scan_dir, scan_name)
     if first_aligned is not None and int(m.group(1)) < first_aligned:
         return 1.0
-    return scale
+    return rigidRefinement.alignment_scale_at_edit(metadata, int(m.group(1)))
 
 
 def rescale_landmarks_to_real_size(landmarks_dict, scale):
